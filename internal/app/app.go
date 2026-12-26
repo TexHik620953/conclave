@@ -38,6 +38,7 @@ type App struct {
 	store           *store.Store
 	bus             *event.Bus
 	session         *domain.Session
+	previous        map[domain.Mode]*domain.Session
 	cwd             string
 	clients         map[string]llm.Client
 	clientMu        sync.Mutex
@@ -53,6 +54,8 @@ type App struct {
 }
 
 type SessionInfo struct {
+	HasChat   bool        `json:"has_chat"`
+	HasTeam   bool        `json:"has_team"`
 	ID        string      `json:"id"`
 	Title     string      `json:"title"`
 	Mode      domain.Mode `json:"mode"`
@@ -121,6 +124,8 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		st.Close()
 		return nil, err
 	}
+	// No agent is waiting for an in-chat question after a restart.
+	_ = qsvc.CleanupPendingInteractive(ctx)
 	a := &App{
 		cfg: cfg, profile: profile, profileName: profileName, profileOverride: profileOverride, store: st, bus: bus,
 		cwd: abs, clients: map[string]llm.Client{},
@@ -165,6 +170,12 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		}
 	}
 	repairSession(sess)
+	// The team service loads its initial transcript from storage. Save repaired
+	// messages before creating it, while leaving empty startup drafts unsaved.
+	if err := a.persist(ctx); err != nil {
+		st.Close()
+		return nil, err
+	}
 	a.ensureConclave()
 	_ = tr.RefreshAllDependencyBlockers(context.Background())
 	recovered, _ := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
@@ -173,11 +184,6 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 	}
 	if recovered > 0 || tr.QueueRunning(ctx) {
 		_ = a.queue.Start(context.Background())
-	}
-	// Do not persist an empty startup draft; it enters history on the first message.
-	if err := a.persist(ctx); err != nil {
-		st.Close()
-		return nil, err
 	}
 	return a, nil
 }
@@ -266,6 +272,10 @@ func (a *App) SetProfile(name string) error {
 	return a.persist(context.Background())
 }
 
+func (a *App) BoardRuns(ctx context.Context) ([]store.RunSummary, error) {
+	return a.store.BoardRuns(ctx)
+}
+
 func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	list, err := a.store.ListSessions(ctx, 100)
 	if err != nil {
@@ -279,7 +289,7 @@ func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	a.mu.Unlock()
 	out := make([]SessionInfo, 0, len(list))
 	for _, s := range list {
-		out = append(out, SessionInfo{ID: s.ID, Title: s.Title, Mode: s.Mode, Model: s.Model, UpdatedAt: s.UpdatedAt, Active: s.ID == active})
+		out = append(out, SessionInfo{ID: s.ID, Title: s.Title, Mode: s.Mode, Model: s.Model, UpdatedAt: s.UpdatedAt, Active: s.ID == active, HasChat: s.HasChat, HasTeam: s.HasTeam})
 	}
 	return out, nil
 }
@@ -294,19 +304,82 @@ func (a *App) ActiveSessionID() string {
 }
 
 func (a *App) OpenSession(ctx context.Context, id string) error {
-	a.mu.Lock()
-	if a.busy || (a.concl != nil && a.concl.Busy()) {
-		a.mu.Unlock()
-		return fmt.Errorf("cannot switch session while an agent or Conclave run is active")
+	if id == "" {
+		return fmt.Errorf("session id is required")
 	}
-	if a.session != nil && a.session.ID == id {
-		a.mu.Unlock()
+	return a.OpenConversation(ctx, id, "", false)
+}
+
+// OpenConversation selects a conversation without converting its stored mode.
+// An empty ID resumes the last conversation of that type, including a draft.
+func (a *App) OpenConversation(ctx context.Context, id string, mode domain.Mode, fresh bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.openConversationLocked(ctx, id, mode, fresh)
+}
+
+func (a *App) NewTeamDraft(ctx context.Context, source string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if source == "" || source != a.session.ID || a.session.Mode != domain.ModeBuild || len(a.session.Messages) == 0 {
+		return fmt.Errorf("reopen the source chat before sending to Team")
+	}
+	if err := a.openConversationLocked(ctx, "", domain.ModeConclave, true); err != nil {
+		return err
+	}
+	a.session.SourceSessionID = source
+	return nil
+}
+
+func (a *App) openConversationLocked(ctx context.Context, id string, mode domain.Mode, fresh bool) error {
+	if mode == "" && id == "" {
+		mode = a.session.Mode
+	}
+	if mode != "" && mode != domain.ModeBuild && mode != domain.ModeConclave {
+		return fmt.Errorf("unknown conversation type %q", mode)
+	}
+	if !fresh && (id == "" || id == a.session.ID) && (mode == "" || mode == a.session.Mode) {
 		return nil
 	}
-	a.mu.Unlock()
-	sess, err := a.store.LoadSession(ctx, id)
-	if err != nil {
-		return err
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("wait for the agent to finish or pause the team run before switching conversations")
+	}
+	if a.previous == nil {
+		a.previous = make(map[domain.Mode]*domain.Session)
+	}
+	var sess *domain.Session
+	if !fresh {
+		for typ, prev := range a.previous {
+			if (id == "" && typ == mode) || (id != "" && prev.ID == id && (mode == "" || mode == typ)) {
+				id = prev.ID
+				if len(prev.Messages)+len(prev.ConclaveMessages) == 0 {
+					sess = prev
+				}
+				break
+			}
+		}
+		if id == "" {
+			var err error
+			id, err = a.store.LatestConversationID(ctx, a.cwd, mode)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if sess == nil && id != "" {
+		var err error
+		sess, err = a.store.LoadSession(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	if sess == nil {
+		settings := a.session
+		if mode != settings.Mode {
+			settings = a.previous[mode]
+		}
+		sess = a.draftSession(settings)
+		sess.Mode = mode
 	}
 	if sess.Mode == domain.ModePlan {
 		sess.Mode = domain.ModeBuild
@@ -314,20 +387,29 @@ func (a *App) OpenSession(ctx context.Context, id string) error {
 	}
 	before := len(sess.Messages) + len(sess.ConclaveMessages)
 	repairSession(sess)
-	repaired := len(sess.Messages)+len(sess.ConclaveMessages) != before
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	changed := repaired
+	changed := len(sess.Messages)+len(sess.ConclaveMessages) != before
 	if _, err := a.cfg.ResolveModel(sess.Model); err != nil {
 		sess.Model = a.profile.Agent.Model
 		changed = true
 	}
+	if changed && before > 0 {
+		if err := a.store.SaveSession(ctx, sess); err != nil {
+			return err
+		}
+	}
+	// Legacy sessions can contain both transcripts. A stale URL must never
+	// convert a single-transcript session or mutate an unrelated conversation.
+	if mode != "" && mode != sess.Mode {
+		if (mode == domain.ModeBuild && len(sess.Messages) == 0) || (mode == domain.ModeConclave && len(sess.ConclaveMessages) == 0) {
+			return fmt.Errorf("conversation not found in this section")
+		}
+		sess.Mode = mode
+	}
+	a.previous[a.session.Mode] = a.session
+	delete(a.previous, sess.Mode)
 	a.session = sess
 	a.conclKey = ""
 	a.ensureConclave()
-	if changed {
-		return a.store.SaveSession(ctx, sess)
-	}
 	return nil
 }
 
@@ -346,7 +428,7 @@ func (a *App) RenameSession(ctx context.Context, id, title string) error {
 	}
 	if a.session != nil && a.session.ID == id {
 		a.session.Title = title
-		a.mu.Unlock()
+		defer a.mu.Unlock()
 		// A draft is not written to the store until it has messages.
 		return a.persist(ctx)
 	}
@@ -373,6 +455,11 @@ func (a *App) DeleteSession(ctx context.Context, id string) error {
 	previous := a.session
 	if err := a.store.DeleteSession(ctx, id); err != nil {
 		return err
+	}
+	for mode, prev := range a.previous {
+		if prev.ID == id {
+			delete(a.previous, mode)
+		}
 	}
 	if !wasActive {
 		return nil
@@ -433,6 +520,9 @@ func (a *App) State() State {
 	if concl != nil && concl.Busy() {
 		busy = true
 	}
+	if concl != nil && sess.Mode == domain.ModeConclave {
+		sess.ConclaveMessages = concl.Messages()
+	}
 	model, err := cfg.ResolveModel(sess.Model)
 	info := llm.Model{}
 	limit := 0
@@ -484,25 +574,55 @@ func (a *App) clientUnlocked(ref string) (llm.Client, llm.Model, error) {
 }
 
 func (a *App) Send(ctx context.Context, text string) error {
-	return a.send(ctx, text, true)
+	return a.SendTo(ctx, text, "", "")
 }
 
-func (a *App) send(ctx context.Context, text string, appendUser bool) error {
+func (a *App) SendTo(ctx context.Context, text, id string, mode domain.Mode) error {
+	return a.send(ctx, text, true, id, mode)
+}
+
+func (a *App) send(ctx context.Context, text string, appendUser bool, id string, mode domain.Mode) error {
 	text = strings.TrimSpace(text)
 	if appendUser && text == "" {
 		return nil
 	}
 	a.mu.Lock()
+	if (id != "" && a.session.ID != id) || (mode != "" && a.session.Mode != mode) {
+		a.mu.Unlock()
+		return fmt.Errorf("active conversation changed; reopen your conversation before sending")
+	}
 	if a.busy {
 		a.mu.Unlock()
 		return fmt.Errorf("agent is busy")
 	}
 	if a.session.Mode == domain.ModeConclave {
-		a.mu.Unlock()
-		if appendUser {
-			return a.Conclave().Send(ctx, text)
+		if !appendUser {
+			a.mu.Unlock()
+			return fmt.Errorf("team history regeneration requires an index")
 		}
-		return fmt.Errorf("conclave history regeneration is not available without an index")
+		a.ensureConclave()
+		svc := a.concl
+		if svc.Busy() {
+			a.mu.Unlock()
+			return fmt.Errorf("team is busy")
+		}
+		if a.session.Title == "" || a.session.Title == "New session" {
+			a.session.Title = shortTitle(text)
+		}
+		a.busy = true
+		var draft *domain.Session
+		if len(a.session.ConclaveMessages) == 0 {
+			draft = cloneSession(a.session)
+		}
+		a.mu.Unlock()
+		err := svc.SendWithDraft(ctx, text, draft)
+		msgs := svc.Messages()
+		a.mu.Lock()
+		a.session.ConclaveMessages = msgs
+		a.session.UpdatedAt = time.Now()
+		a.busy = false
+		a.mu.Unlock()
+		return err
 	}
 	a.busy = true
 	sess := a.session
@@ -517,7 +637,7 @@ func (a *App) send(ctx context.Context, text string, appendUser bool) error {
 		}
 	}
 	history := append([]domain.Message(nil), sess.Messages...)
-	mode := sess.Mode
+	mode = sess.Mode
 	planOnly := sess.PlanOnly
 	modelRef := sess.Model
 	effort := sess.Effort
@@ -620,13 +740,10 @@ func (a *App) SetMode(mode domain.Mode) error {
 	if a.busy {
 		return fmt.Errorf("cannot switch mode while the agent is running")
 	}
-	if a.concl != nil && a.concl.Running() {
-		return fmt.Errorf("cannot switch mode while a Conclave run is active")
+	if a.concl != nil && a.concl.Busy() {
+		return fmt.Errorf("cannot switch mode while a team run is active")
 	}
 	a.session.Mode = mode
-	if mode == domain.ModeBuild {
-		// plan_only remains a separate permission toggle.
-	}
 	if mode == domain.ModeConclave {
 		a.ensureConclave()
 	}
@@ -640,7 +757,7 @@ func (a *App) SetPlanOnly(v bool) error {
 		return fmt.Errorf("cannot change plan mode while the agent is running")
 	}
 	if a.session.Mode == domain.ModeConclave {
-		return fmt.Errorf("Conclave master is already read-only")
+		return fmt.Errorf("the team coordinator is already read-only")
 	}
 	a.session.PlanOnly = v
 	return a.persist(context.Background())
@@ -649,6 +766,9 @@ func (a *App) SetPlanOnly(v bool) error {
 func (a *App) SetModel(ref string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("cannot change model while the agent is running")
+	}
 	if _, err := a.cfg.ResolveModel(ref); err != nil {
 		return err
 	}
@@ -664,6 +784,9 @@ func (a *App) SetEffort(effort string) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("cannot change effort while the agent is running")
+	}
 	a.session.Effort = effort
 	return a.persist(context.Background())
 }
@@ -706,6 +829,7 @@ func (a *App) Chdir(path string) error {
 	a.profileName = profileName
 	a.profileOverride = ""
 	a.cwd = abs
+	a.previous = nil
 	a.track = newTracker
 	a.conclKey = ""
 	a.session.Cwd = abs
@@ -774,6 +898,9 @@ func (a *App) persist(ctx context.Context) error {
 	if a.session == nil {
 		return nil
 	}
+	if a.concl != nil && a.conclKey == a.session.ID+"|"+a.cwd {
+		a.session.ConclaveMessages = a.concl.Messages()
+	}
 	if len(a.session.Messages) == 0 && len(a.session.ConclaveMessages) == 0 {
 		return nil
 	}
@@ -792,8 +919,7 @@ func (a *App) Revert(ctx context.Context, keep int) error {
 		if concl == nil || concl.Busy() {
 			return fmt.Errorf("cannot revert while Conclave is running")
 		}
-		concl.Revert(keep)
-		return nil
+		return concl.Revert(keep)
 	}
 	defer a.mu.Unlock()
 	if keep < 0 {
@@ -803,10 +929,21 @@ func (a *App) Revert(ctx context.Context, keep int) error {
 		keep = len(a.session.Messages)
 	}
 	a.session.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
-	a.session.Truncated = true
-	a.session.UpdatedAt = time.Now()
 	a.conclKey = ""
 	a.ensureConclave()
+	if len(a.session.Messages) == 0 && len(a.session.ConclaveMessages) == 0 {
+		// Reverting the first prompt leaves an unsaved draft again.
+		a.session.Title = "New session"
+		a.session.Truncated = false
+		a.session.Cancelled = false
+		a.session.Usage = domain.Usage{}
+		a.session.Ledger = domain.UsageLedger{}
+		a.session.ContextTokens = 0
+		a.session.UpdatedAt = time.Now()
+		return a.store.DeleteSession(ctx, a.session.ID)
+	}
+	a.session.Truncated = true
+	a.session.UpdatedAt = time.Now()
 	return a.store.SaveSession(ctx, a.session)
 }
 
@@ -827,6 +964,7 @@ func (a *App) Fork(ctx context.Context, keep int) error {
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if a.session.Mode == domain.ModeConclave {
+		a.session.ConclaveMessages = a.concl.Messages()
 		if keep > len(a.session.ConclaveMessages) {
 			keep = len(a.session.ConclaveMessages)
 		}
@@ -837,11 +975,13 @@ func (a *App) Fork(ctx context.Context, keep int) error {
 		}
 		fork.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
 	}
-	_ = a.store.SaveSession(ctx, a.session)
+	if err := a.store.SaveSession(ctx, fork); err != nil {
+		return err
+	}
 	a.session = fork
 	a.conclKey = ""
 	a.ensureConclave()
-	return a.store.SaveSession(ctx, fork)
+	return nil
 }
 
 func (a *App) Continue(ctx context.Context) error {
@@ -900,16 +1040,23 @@ func (a *App) RegenerateAt(ctx context.Context, index int) error {
 	a.session.UpdatedAt = time.Now()
 	_ = a.store.SaveSession(ctx, a.session)
 	a.mu.Unlock()
-	return a.send(ctx, "", false)
+	return a.send(ctx, "", false, "", "")
 }
 
 func (a *App) Compact(ctx context.Context) error {
 	a.mu.Lock()
-	if a.busy || len(a.session.Messages) < 4 {
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		a.mu.Unlock()
-		return fmt.Errorf("not enough conversation to compact, or agent is busy")
+		return fmt.Errorf("cannot compact while the agent or Conclave run is active")
 	}
-	mode := a.session.Mode
+	if a.session.Mode == domain.ModeConclave {
+		a.mu.Unlock()
+		return fmt.Errorf("Conclave history is managed by the team session")
+	}
+	if len(a.session.Messages) < 4 {
+		a.mu.Unlock()
+		return fmt.Errorf("not enough conversation to compact (need at least 4 messages)")
+	}
 	modelRef := a.session.Model
 	history := append([]domain.Message(nil), a.session.Messages...)
 	sess := a.session
@@ -951,10 +1098,13 @@ func (a *App) Compact(ctx context.Context) error {
 			Requests: res.Usage.Requests, LastContext: res.Usage.PromptTokens, ContextWindow: model.Context,
 		})
 	}
-	sess.ContextTokens = res.Usage.PromptTokens
-	if mode == domain.ModeConclave {
-		// The Conclave master conversation is owned by its service.
+	// The meter reflects the new history size, not the size of the
+	// summarisation prompt (or the model's hidden reasoning tokens).
+	contextTokens := len([]rune(summary.Content)) / 4
+	if contextTokens < 1 {
+		contextTokens = 1
 	}
+	sess.ContextTokens = contextTokens
 	a.mu.Unlock()
 	return a.store.SaveSession(context.Background(), sess)
 }
@@ -1153,8 +1303,8 @@ func expandHome(path string) string {
 
 func shortTitle(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 60 {
-		return s[:60] + "…"
+	if r := []rune(s); len(r) > 60 {
+		return string(r[:60]) + "…"
 	}
 	return s
 }

@@ -45,7 +45,7 @@ export const api = {
     method: 'POST', body: JSON.stringify({ path, create }),
   }),
   state: (id) => request('/api/state?id=' + encodeURIComponent(id)),
-  send: (id, text) => request('/api/message', { method: 'POST', body: JSON.stringify({ id, text }) }),
+  send: (id, text, session) => request('/api/message', { method: 'POST', body: JSON.stringify({ id, text, session_id: session?.id, mode: session?.mode }) }),
   cancel: (id) => request('/api/cancel', { method: 'POST', body: JSON.stringify({ id }) }),
   revert: (id, index) => request('/api/chat/revert', { method: 'POST', body: JSON.stringify({ id, index }) }),
   fork: (id, index) => request('/api/chat/fork', { method: 'POST', body: JSON.stringify({ id, index }) }),
@@ -57,8 +57,8 @@ export const api = {
   setModelRef: (id, provider, value) => request('/api/model', { method: 'POST', body: JSON.stringify({ id, provider, value }) }),
   setEffort: (id, effort) => request('/api/effort', { method: 'POST', body: JSON.stringify({ id, effort }) }),
   setPlanOnly: (id, value) => request('/api/plan-only', { method: 'POST', body: JSON.stringify({ id, plan_only: value }) }),
-  newSession: (id) => request('/api/session/new', { method: 'POST', body: JSON.stringify({ id }) }),
-  openSession: (id, sessionId) => request('/api/sessions/open', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId }) }),
+  newSession: (id, mode, session_id) => request('/api/session/new', { method: 'POST', body: JSON.stringify({ id, mode, session_id }) }),
+  openSession: (id, sessionId, mode) => request('/api/sessions/open', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId, mode }) }),
   deleteSession: (id, sessionId) => request('/api/session/delete', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId }) }),
   renameSession: (id, sessionId, title) => request('/api/session/rename', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId, title }) }),
   compact: (id) => request('/api/compact', { method: 'POST', body: JSON.stringify({ id }) }),
@@ -75,7 +75,7 @@ export const api = {
   taskDetail: (id, taskId) => request('/api/board/task/detail?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId)),
   taskLogs: (id, taskId, attemptId) => request('/api/board/task/logs?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId) + '&attempt=' + encodeURIComponent(attemptId)),
   queue: (id, action) => request('/api/board/queue', { method: 'POST', body: JSON.stringify({ id, action }) }),
-  conclave: (id, action) => request('/api/conclave/action', { method: 'POST', body: JSON.stringify({ id, action }) }),
+  conclave: (id, action, run_id) => request('/api/conclave/action', { method: 'POST', body: JSON.stringify({ id, action, run_id }) }),
 }
 
 function subscribe(path, handlers, onStatus) {

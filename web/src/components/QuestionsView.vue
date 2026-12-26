@@ -3,6 +3,7 @@ import { CircleCheck } from '@lucide/vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { openSession, store, toast } from '../store'
+import { modeLabel, titleOf } from '../conversations'
 
 const sets = ref([])
 const loading = ref(false)
@@ -12,7 +13,7 @@ const deleteArmed = ref('')
 
 const columns = [
   { key: 'needs_answer', label: 'Needs answer', hint: 'waiting for you' },
-  { key: 'master_review', label: 'Master review', hint: 'AI is reviewing' },
+  { key: 'master_review', label: 'Coordinator review', hint: 'AI is reviewing' },
   { key: 'answered_me', label: 'Answered by me', hint: 'resolved' },
   { key: 'answered_ai', label: 'Answered by AI', hint: 'resolved automatically' },
 ]
@@ -39,7 +40,13 @@ function sourceSession(set) {
   return set.session_id ? store.sessions.find(s => s.id === set.session_id) : null
 }
 async function openConversation(set) {
-  if (await openSession(set.session_id)) store.view = 'chat'
+  if (await openSession(set.session_id, sourceMode(set))) store.view = 'chat'
+}
+function sourceMode(set) {
+  const s = sourceSession(set)
+  if (s?.has_team && (set.agent_id === 'master' || set.agent_id === 'master-review' || set.task_id)) return 'conclave'
+  if (s?.has_chat && set.agent_id === 'main') return 'build'
+  return s?.mode
 }
 function openTask(set) {
   store.openTaskId = set.task_id
@@ -110,7 +117,7 @@ function answerText(q) {
   return selected.filter(Boolean).join(', ') || 'No answer'
 }
 function statusLabel(s) {
-  return ({ pending_human: 'Needs human', pending_answer: 'Needs answer', pending_master: 'Master review', answered: 'Resolved' })[s] || s
+  return ({ pending_human: 'Needs human', pending_answer: 'Needs answer', pending_master: 'Coordinator review', answered: 'Resolved' })[s] || s
 }
 function dateLabel(value) {
   return value ? new Date(value).toLocaleString() : ''
@@ -121,14 +128,14 @@ const total = computed(() => sets.value.length)
 <template>
   <section class="questions-shell">
     <header class="page-head">
-      <div><h2>Questions</h2><p>Questions from interactive and autonomous agents · {{ total }} total</p></div>
+      <div><h2>Questions</h2><p>Questions from background workers and tasks · {{ total }} total</p></div>
       <button class="btn small ghost" :disabled="loading" @click="load">Refresh</button>
     </header>
 
     <div v-if="!total && !loading" class="agents-empty">
       <CircleCheck/>
       <h3>No questions yet</h3>
-      <p>When an agent needs your input, you can answer here.</p>
+      <p>When a background worker needs your input, its question lands here.</p>
     </div>
     <div v-else class="questions-board">
       <section v-for="col in columns" :key="col.key" class="question-column">
@@ -147,7 +154,7 @@ const total = computed(() => sets.value.length)
             </div>
             <div v-if="open === s.id" class="question-body">
               <div v-if="sourceSession(s) || s.task_id || s.agent_id" class="question-source">
-                <span v-if="sourceSession(s)">{{ sourceSession(s).mode === 'conclave' ? 'Conclave' : 'Chat' }} ? {{ sourceSession(s).title }}</span>
+                <span v-if="sourceSession(s)">{{ modeLabel(sourceMode(s)) }} · {{ titleOf(sourceSession(s)) }}</span>
                 <span v-else-if="s.agent_id">Agent {{ s.agent_id }}</span>
                 <button v-if="sourceSession(s)" class="btn small ghost" @click="openConversation(s)">Open conversation</button>
                 <button v-if="s.task_id" class="btn small ghost" @click="openTask(s)">Open board task</button>
@@ -173,7 +180,7 @@ const total = computed(() => sets.value.length)
                       <em v-if="opt.recommended">recommended</em>
                     </label>
                   </div>
-                  <input v-if="q.allow_custom" v-model="answers[q.id].custom_text" class="custom-answer" placeholder="Your answer…" />
+                  <input v-if="q.allow_custom || q.type === 'text'" v-model="answers[q.id].custom_text" class="custom-answer" placeholder="Your answer…" />
                 </div>
                 <div class="question-submit"><button class="btn primary" type="submit">Submit answers</button></div>
               </form>

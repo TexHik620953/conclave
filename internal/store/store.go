@@ -20,12 +20,15 @@ type Store struct {
 	dbPath string
 }
 
+var ErrSessionNotFound = errors.New("session not found")
+
 type SessionSummary struct {
-	ID        string
-	Title     string
-	Mode      domain.Mode
-	Model     string
-	UpdatedAt time.Time
+	HasChat, HasTeam bool
+	ID               string
+	Title            string
+	Mode             domain.Mode
+	Model            string
+	UpdatedAt        time.Time
 }
 
 func DefaultPath() string {
@@ -125,7 +128,7 @@ func (s *Store) LoadSession(ctx context.Context, id string) (*domain.Session, er
 	var data []byte
 	err := s.db.QueryRowContext(ctx, `SELECT data FROM sessions WHERE id=?`, id).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("session %s not found", id)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 	if err != nil {
 		return nil, err
@@ -173,11 +176,28 @@ func (s *Store) LatestSession(ctx context.Context, cwd string) (*domain.Session,
 	return &sess, nil
 }
 
+func (s *Store) LatestConversationID(ctx context.Context, cwd string, mode domain.Mode) (string, error) {
+	field := "$.messages"
+	if mode == domain.ModeConclave {
+		field = "$.conclave_messages"
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM sessions WHERE cwd=? AND
+		json_array_length(CAST(data AS TEXT),?)>0 ORDER BY updated_at DESC LIMIT 1`, cwd, field).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at,
+		coalesce(json_array_length(CAST(data AS TEXT),'$.messages'),0)>0,
+		coalesce(json_array_length(CAST(data AS TEXT),'$.conclave_messages'),0)>0
+		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +206,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 	for rows.Next() {
 		var x SessionSummary
 		var mode, updated string
-		if err := rows.Scan(&x.ID, &x.Title, &mode, &x.Model, &updated); err != nil {
+		if err := rows.Scan(&x.ID, &x.Title, &mode, &x.Model, &updated, &x.HasChat, &x.HasTeam); err != nil {
 			return nil, err
 		}
 		x.Mode = domain.Mode(mode)
@@ -194,6 +214,36 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 		out = append(out, x)
 	}
 	return out, rows.Err()
+}
+
+type RunSummary struct {
+	ID        string          `json:"id"`
+	SessionID string          `json:"session_id"`
+	Phase     domain.RunPhase `json:"phase"`
+	Title     string          `json:"title"`
+}
+
+// BoardRuns lists the current actionable run for each saved conversation.
+func (s *Store) BoardRuns(ctx context.Context) ([]RunSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.session_id,r.phase,s.title
+		FROM runs r JOIN sessions s ON s.id=r.session_id
+		WHERE r.phase IN (?,?,?,?,?) AND r.id=(SELECT id FROM runs
+		WHERE session_id=r.session_id ORDER BY updated_at DESC LIMIT 1)
+		ORDER BY r.updated_at DESC`,
+		domain.RunApproval, domain.RunPaused, domain.RunFailed, domain.RunRunning, domain.RunReviewing)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []RunSummary
+	for rows.Next() {
+		var run RunSummary
+		if err := rows.Scan(&run.ID, &run.SessionID, &run.Phase, &run.Title); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
 }
 
 func (s *Store) SaveRun(ctx context.Context, run *domain.Run) error {

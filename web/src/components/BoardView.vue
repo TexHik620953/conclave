@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight, MessageSquare } from '@lucide/vue'
 import { api } from '../api'
 import { highlight } from '../highlight'
 import { store, toast, refreshBoard, refreshState, conclaveAction, openSession } from '../store'
+import { modeLabel, titleOf } from '../conversations'
 
 const columns = [
   ['backlog', 'Backlog'],
@@ -153,6 +154,10 @@ function drop(status, e) {
   if (task) move(task, status)
   setTimeout(() => { suppressClick = false }, 180)
 }
+const otherRuns = computed(() => (store.board.team_runs || []).filter(r => r.id !== store.conclave?.run?.id))
+async function openTeam(id) {
+  if (await openSession(id, 'conclave')) store.view = 'chat'
+}
 async function approvePlan() {
   await conclaveAction('approve')
   await refreshBoard()
@@ -225,10 +230,11 @@ async function queue(action) {
 }
 const detailTask = computed(() => detail.value?.task)
 const originSession = computed(() => detailTask.value?.origin_session_id ? store.sessions.find(s => s.id === detailTask.value.origin_session_id) : null)
+const originMode = computed(() => detailTask.value?.created_by === 'master' ? 'conclave' : originSession.value?.mode)
 async function openOrigin() {
   const id = detailTask.value?.origin_session_id
   if (!id) return
-  if (await openSession(id)) { closeDetail(); store.view = 'chat' }
+  if (await openSession(id, originMode.value)) { closeDetail(); store.view = 'chat' }
 }
 const results = computed(() => detail.value?.results || [])
 const pendingResult = computed(() => results.value.find(r => r.verdict === 'pending') || null)
@@ -330,12 +336,16 @@ const stats = computed(() => {
       </footer>
     </aside>
 
+    <div v-for="run in otherRuns" :key="run.id" class="plan-approval-banner">
+      <div><b>Team · {{ run.title }}</b><p>{{ run.phase.replaceAll('_', ' ') }}</p></div>
+      <button class="btn" :disabled="store.busy" @click="openTeam(run.session_id)">Open team session</button>
+    </div>
     <div v-if="store.conclave?.pending_plan && store.conclave?.run?.phase === 'awaiting_approval'" class="plan-approval-banner">
       <div>
-        <b>Conclave plan awaiting approval</b>
+        <b>Team plan awaiting approval · {{ store.conclave.pending_plan.goal }}</b>
         <p>{{ store.conclave.pending_plan.tasks?.length || 0 }} tasks are in Backlog as a draft. Approve the plan to move them to Ready and start workers.</p>
       </div>
-      <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Master is finishing…' : 'Approve & start' }}</button>
+      <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Coordinator is finishing…' : 'Approve & start' }}</button>
     </div>
 
     <div ref="lanes" class="board-columns" @scroll="measureLanes">
@@ -554,7 +564,7 @@ const stats = computed(() => {
             </div>
             <div v-if="originSession" class="side-block">
               <span class="side-label">Origin</span>
-              <button class="origin-link" @click="openOrigin"><MessageSquare/>{{ originSession.mode === 'conclave' ? 'Conclave' : 'Chat' }} ? {{ originSession.title }}</button>
+              <button class="origin-link" @click="openOrigin"><MessageSquare/>{{ modeLabel(originMode) }} · {{ titleOf(originSession) }}</button>
             </div>
             <div v-if="detailTask.branch || detailTask.commit" class="side-block">
               <span class="side-label">Execution</span>

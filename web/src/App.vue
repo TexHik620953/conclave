@@ -2,13 +2,14 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowUp, ArrowUpRight, Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Cpu, Folder, FolderOpen, History, House, Kanban, Menu, MessageSquare, Plus, Search, Settings2, SquareTerminal, Users, X } from '@lucide/vue'
 import { readRoute, routePath } from './routes'
+import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
 import Mark from './components/Mark.vue'
 import ModelStatus from './components/ModelStatus.vue'
 import { api, connectGlobalEvents } from './api'
 import {
   applyPayload, closeWorkspace, compactSession, newSession, openSession, openWorkspace,
-  openLogs, refreshBoard, store, switchEffort, switchMode, toast,
+  openLogs, refreshBoard, store, switchEffort, toast,
 } from './store'
 
 const ChatView = defineAsyncComponent(() => import('./components/ChatView.vue'))
@@ -30,7 +31,7 @@ const forgetArmed = ref('')
 const globalConfigOpen = ref(false)
 const foldersOpen = ref(false)
 const pages = [
-  ['chat', 'Chat', MessageSquare], ['conclave', 'Conclave', Users], ['board', 'Board', Kanban],
+  ['chat', modeLabel('build'), MessageSquare], ['conclave', modeLabel('conclave'), Users], ['board', 'Board', Kanban],
   ['questions', 'Questions', CircleHelp], ['agents', 'Agents', Bot],
   ['usage', 'Usage', ChartNoAxesColumn],
 ]
@@ -81,16 +82,13 @@ async function navigate(key) {
   const mode = key === 'chat' ? 'build' : 'conclave'
   if (session.value?.mode !== mode) {
     changingPage.value = true
-    try { if (!await switchMode(mode)) return }
+    try { if (!await openSession('', mode)) return }
     finally { changingPage.value = false }
   }
   store.view = 'chat'
 }
-const effectiveModel = computed(() => isConclave.value ? (store.profile?.master?.model || '') : (session.value?.model || ''))
-const sessionTitle = computed(() => {
-  const title = session.value?.title || ''
-  return !title || title === 'New session' ? 'Untitled chat' : title
-})
+const effectiveModel = computed(() => isConclave.value ? (store.profile?.master?.model || store.profile?.agent?.model || '') : (session.value?.model || ''))
+const sessionTitle = computed(() => titleOf(session.value))
 const modelName = computed(() => {
   const ref = effectiveModel.value || ''
   return ref.split('/').slice(1).join('/') || ref
@@ -149,12 +147,10 @@ async function restoreRoute() {
       if (!path) throw new Error('Workspace not found. Open its folder to reconnect.')
       await openWorkspace(path, false)
     }
-    if (route.session && route.session !== session.value?.id) {
-      // Keep the workspace usable if the linked chat no longer exists; the
-      // current session is used and the URL is canonicalised in finally.
-      await openSession(route.session)
+    const mode = ['build', 'conclave'].includes(route.mode) ? route.mode : ''
+    if ((route.session && route.session !== session.value?.id) || (mode && mode !== session.value?.mode)) {
+      if (!await openSession(route.session, mode)) return
     }
-    if (['build', 'conclave'].includes(route.mode) && session.value?.mode !== route.mode) await switchMode(route.mode)
     store.view = route.view
   } catch (e) {
     toast(e.message, 'error')
@@ -262,7 +258,7 @@ function onCommand(ev) {
   else if (text.startsWith('/usage')) store.view = 'usage'
   else if (text.startsWith('/new')) newSession()
   else if (text.startsWith('/compact')) compactSession()
-  else if (text.startsWith('/help')) toast('Commands: /models /board /usage /new /compact')
+  else if (text.startsWith('/help')) toast('Enter sends · Shift+Enter adds a new line · type / for commands')
   else toast('Unknown command. Try /models, /board, /usage, /new, /compact')
 }
 
@@ -283,7 +279,55 @@ async function chooseModel(model) {
     applyPayload(payload, false)
   } catch (e) { toast(e.message, 'error') }
 }
-async function changeEffort(e) { await switchEffort(e.target.value) }
+const efforts = ['low', 'medium', 'high', 'ultra']
+const effortOpen = ref(false)
+const effortButton = ref(null)
+const effortMenu = ref(null)
+async function toggleEffort() {
+  if (store.busy) return
+  if (effortOpen.value) {
+    effortOpen.value = false
+    return
+  }
+  effortOpen.value = true
+  await nextTick()
+  effortMenu.value?.querySelector('.effort-option.active, .effort-option')?.focus()
+}
+function closeEffort(restore = false) {
+  if (!effortOpen.value) return
+  effortOpen.value = false
+  if (restore) nextTick(() => effortButton.value?.focus())
+}
+async function chooseEffort(value) {
+  closeEffort()
+  effortButton.value?.focus()
+  if (value === session.value?.effort) return
+  await switchEffort(value)
+}
+function onEffortFocusOut(event) {
+  if (!event.currentTarget.contains(event.relatedTarget)) closeEffort()
+}
+function onEffortKeydown(event) {
+  if (event.key === 'Escape' && effortOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeEffort(true)
+    return
+  }
+  if (!effortOpen.value) return
+  const items = [...(effortMenu.value?.querySelectorAll('.effort-option') || [])]
+  if (!items.length) return
+  const index = items.indexOf(document.activeElement)
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    items[(index + step + items.length) % items.length]?.focus()
+  } else if (event.key === 'Home' || event.key === 'End') {
+    event.preventDefault()
+    items[event.key === 'Home' ? 0 : items.length - 1]?.focus()
+  }
+}
+watch(() => store.busy, busy => { if (busy) closeEffort() })
 </script>
 
 <template>
@@ -411,7 +455,7 @@ async function changeEffort(e) { await switchEffort(e.target.value) }
         </div>
         <div class="topbar-controls" v-if="store.view === 'chat'">
           <button class="btn ghost history-trigger" aria-label="History" title="History" @click="historyPanel.show()"><History/> History</button>
-          <button class="btn new-chat" :disabled="store.busy || changingPage || restoring" @click="newSession"><Plus/> {{ isConclave ? 'New session' : 'New chat' }}</button>
+          <button class="btn new-chat" :disabled="store.busy || changingPage || restoring" @click="newSession()"><Plus/> {{ newLabel(session?.mode) }}</button>
         </div>
       </header>
 
@@ -421,12 +465,23 @@ async function changeEffort(e) { await switchEffort(e.target.value) }
             <ModelStatus v-if="effectiveModel.includes('/')" :workspace="store.workspace.id" :model="effectiveModel"/>
           </template>
           <template #default>
-          <button class="model-btn" :disabled="store.busy" aria-haspopup="dialog" :title="isConclave ? 'Configure the team model in Profiles' : 'Choose chat model'" @click="openModels">
-            <Cpu/><span><b>{{ modelName || 'Choose model' }}</b></span><ChevronDown/>
+          <button class="model-btn" :disabled="store.busy" :aria-haspopup="isConclave ? undefined : 'dialog'" :title="isConclave ? 'Configure the team in Profiles' : 'Choose chat model'" @click="openModels">
+            <Cpu/><span><b>{{ isConclave ? `Team settings · ${modelName || 'Choose model'}` : modelName || 'Choose model' }}</b></span><Settings2 v-if="isConclave"/><ChevronDown v-else/>
           </button>
-          <select v-if="!isConclave" class="effort" aria-label="Reasoning effort" title="Reasoning effort" :disabled="store.busy" :value="session?.effort" @change="changeEffort">
-            <option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="ultra">ultra</option>
-          </select>
+          <div v-if="!isConclave" class="effort-wrap" @focusout="onEffortFocusOut" @keydown="onEffortKeydown">
+            <button ref="effortButton" type="button" class="effort" aria-label="Reasoning effort" title="Reasoning effort"
+              aria-haspopup="listbox" :aria-expanded="effortOpen" :disabled="store.busy" @click="toggleEffort">
+              <span>{{ session?.effort || 'medium' }}</span><ChevronDown class="effort-chevron"/>
+            </button>
+            <div v-if="effortOpen" ref="effortMenu" class="effort-menu" role="listbox" aria-label="Reasoning effort">
+              <button v-for="value in efforts" :key="value" type="button" role="option"
+                :class="['effort-option', { active: session?.effort === value }]" :aria-selected="session?.effort === value"
+                @click="chooseEffort(value)">
+                <span>{{ value }}</span>
+                <Check v-if="session?.effort === value"/>
+              </button>
+            </div>
+          </div>
           </template>
         </ChatView>
         <BoardView v-else-if="store.view === 'board'" />

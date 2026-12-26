@@ -3,6 +3,7 @@ package conclave
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -125,13 +126,12 @@ func New(deps Deps) *Service {
 	if s.run.Phase == domain.RunRunning || s.run.Phase == domain.RunReviewing {
 		s.run.Phase = domain.RunPaused
 		s.run.Error = "server restarted; resume the run to continue"
+		s.save()
 	}
 	s.runIDValue.Store(s.run.ID)
 	if sess, err := deps.Store.LoadSession(context.Background(), deps.SessionID); err == nil && sess != nil {
 		s.messages = append([]domain.Message(nil), sess.ConclaveMessages...)
 	}
-	s.save()
-	s.publish("run.phase_changed", "", map[string]any{"phase": s.run.Phase, "run_id": s.run.ID})
 	return s
 }
 
@@ -197,27 +197,42 @@ func (s *Service) recordUsage(rec domain.UsageRecord, agentID string) {
 	})
 }
 
-func (s *Service) persistMessagesLocked() {
+func (s *Service) Messages() []domain.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]domain.Message(nil), s.messages...)
+}
+
+func (s *Service) persistMessagesLocked(draft *domain.Session) error {
 	if s.store == nil {
-		return
+		return nil
 	}
 	sess, err := s.store.LoadSession(context.Background(), s.sessionID)
-	if err != nil || sess == nil {
-		return
+	if errors.Is(err, store.ErrSessionNotFound) {
+		sess = &domain.Session{ID: s.sessionID, Cwd: s.cwd, Mode: domain.ModeConclave, CreatedAt: time.Now(), Model: s.profile.Agent.Model}
+		if draft != nil {
+			*sess = *draft
+		}
+	} else if err != nil {
+		return err
 	}
 	sess.ConclaveMessages = append([]domain.Message(nil), s.messages...)
-	_ = s.store.SaveSession(context.Background(), sess)
+	sess.UpdatedAt = time.Now()
+	return s.store.SaveSession(context.Background(), sess)
 }
 
-func (s *Service) persistMessages() {
+func (s *Service) persistMessages() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.persistMessagesLocked()
+	return s.persistMessagesLocked(nil)
 }
 
-func (s *Service) Revert(keep int) {
+func (s *Service) Revert(keep int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.busy || s.running {
+		return fmt.Errorf("team is busy")
+	}
 	if keep < 0 {
 		keep = 0
 	}
@@ -225,11 +240,15 @@ func (s *Service) Revert(keep int) {
 		keep = len(s.messages)
 	}
 	s.messages = append([]domain.Message(nil), s.messages[:keep]...)
-	s.persistMessagesLocked()
+	return s.persistMessagesLocked(nil)
 }
 
 func (s *Service) RegenerateAt(ctx context.Context, index int) error {
 	s.mu.Lock()
+	if s.busy || s.running {
+		s.mu.Unlock()
+		return fmt.Errorf("team is busy")
+	}
 	if index < 0 {
 		for i := len(s.messages) - 1; i >= 0; i-- {
 			if s.messages[i].Role == domain.RoleUser {
@@ -243,14 +262,17 @@ func (s *Service) RegenerateAt(ctx context.Context, index int) error {
 		return fmt.Errorf("no message to regenerate")
 	}
 	s.messages = append([]domain.Message(nil), s.messages[:index]...)
-	s.persistMessagesLocked()
+	if err := s.persistMessagesLocked(nil); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.mu.Unlock()
 	return s.Send(ctx, "Regenerate the last response from the current context. Do not restart completed work.")
 }
 
 func (s *Service) Regenerate(ctx context.Context) error {
 	s.mu.Lock()
-	if s.busy {
+	if s.busy || s.running {
 		s.mu.Unlock()
 		return fmt.Errorf("conclave is busy")
 	}
@@ -268,7 +290,10 @@ func (s *Service) Regenerate(ctx context.Context) error {
 		return fmt.Errorf("no user message to regenerate")
 	}
 	s.messages = append([]domain.Message(nil), s.messages[:idx]...)
-	s.persistMessagesLocked()
+	if err := s.persistMessagesLocked(nil); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.mu.Unlock()
 	return s.Send(ctx, prompt)
 }
@@ -302,10 +327,15 @@ func (s *Service) Snapshot() Snapshot {
 }
 
 func (s *Service) Send(ctx context.Context, text string) error {
+	return s.SendWithDraft(ctx, text, nil)
+}
+
+// SendWithDraft persists a new session together with its first user message.
+func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.Session) error {
 	s.mu.Lock()
 	if s.busy || s.running {
 		s.mu.Unlock()
-		return fmt.Errorf("conclave is busy; wait for the current step or use /pause")
+		return fmt.Errorf("team is busy; wait for the current step or pause the run")
 	}
 	if s.run.Phase == domain.RunCompleted || s.run.Phase == domain.RunCancelled || s.run.Phase == domain.RunFailed {
 		newRun := &domain.Run{
@@ -317,13 +347,18 @@ func (s *Service) Send(ctx context.Context, text string) error {
 		}
 		s.run = newRun
 		s.runIDValue.Store(newRun.ID)
-		s.messages = nil
 		s.pendingPlan = nil
 	}
 	s.busy = true
 	s.messages = append(s.messages, domain.Message{ID: domain.NewID("msg"), Role: domain.RoleUser, Content: text, CreatedAt: time.Now()})
 	history := append([]domain.Message(nil), s.messages...)
-	s.persistMessagesLocked()
+	saveErr := s.persistMessagesLocked(draft)
+	if saveErr != nil {
+		s.messages = s.messages[:len(s.messages)-1]
+		s.busy = false
+		s.mu.Unlock()
+		return saveErr
+	}
 	masterRef := s.MasterModel()
 	s.mu.Unlock()
 	defer func() {
@@ -364,7 +399,7 @@ func (s *Service) Send(ctx context.Context, text string) error {
 			streamed = true
 			s.mu.Lock()
 			s.messages = append(s.messages, msg)
-			s.persistMessagesLocked()
+			_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
 			s.mu.Unlock()
 		},
 	})
@@ -382,7 +417,7 @@ func (s *Service) Send(ctx context.Context, text string) error {
 		s.run.Phase = domain.RunApproval
 	}
 	s.mu.Unlock()
-	s.persistMessages()
+	err = errors.Join(err, s.persistMessages())
 	s.save()
 	if err != nil {
 		if ctx.Err() == nil {
@@ -641,7 +676,7 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 				Complexity: maxInt(complexity, 1), Priority: maxInt(priority, 1), Status: tracker.StatusBacklog,
 				Component: "", Labels: nil, Epic: "",
 				WriteScope: t.WriteScope, Acceptance: t.Acceptance,
-				CreatedBy: "master",
+				CreatedBy: "master", OriginSessionID: s.sessionID,
 			}, "master")
 			if err != nil {
 				return err
@@ -1455,7 +1490,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 			streamed = true
 			s.mu.Lock()
 			s.messages = append(s.messages, msg)
-			s.persistMessagesLocked()
+			_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
 			s.mu.Unlock()
 		},
 	})
@@ -1477,7 +1512,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		s.recordUsage(rec, rec.AgentID)
 	}
 	s.mu.Unlock()
-	s.persistMessages()
+	err = errors.Join(err, s.persistMessages())
 	s.save()
 	return err
 }

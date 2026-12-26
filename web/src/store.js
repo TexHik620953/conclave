@@ -24,6 +24,7 @@ export const store = reactive({
   requestStartedAt: 0,
   lastEventAt: 0,
   lastError: '',
+  compacting: false,
   pendingQuestion: null,
   toasts: [],
   connected: false,
@@ -110,6 +111,7 @@ export function applyPayload(payload, resetChat = true) {
   store.profiles = payload.profiles || []
   store.counters = payload.counters || store.counters
   store.conclave = payload.conclave || null
+  store.pendingQuestion = payload.pending_question || null
   store.ledger = payload.state?.session?.ledger || store.ledger
   if (resetChat || (store.busy && !payload.state?.busy)) syncChat()
   store.busy = !!payload.state?.busy
@@ -150,6 +152,7 @@ export function closeWorkspace() {
   store.logsOpen = false
   store.requestStartedAt = 0
   store.lastError = ''
+  store.compacting = false
   store.pendingQuestion = null
   store.openTaskId = ''
   store.openQuestionId = ''
@@ -175,7 +178,7 @@ export async function refreshBoard() {
 }
 
 export async function sendMessage(text) {
-  if (!text.trim() || store.busy) return
+  if (!text.trim() || store.busy || store.compacting) return false
   store.busy = true
   store.phase = 'waiting for model…'
   store.lastError = ''
@@ -185,7 +188,7 @@ export async function sendMessage(text) {
   const pending = { kind: 'user', content: text }
   store.chat.push(pending)
   const version = workspaceVersion
-  try { await api.send(store.workspace.id, text) }
+  try { await api.send(store.workspace.id, text, store.state?.session) }
   catch (e) {
     if (version !== workspaceVersion) return
     const index = store.chat.indexOf(pending)
@@ -281,7 +284,7 @@ function handleEvent(ev) {
     }
     case 'agent.started':
       if (ev.agent_id === 'main') { store.busy = true; armWatchdog() }
-      if (ev.agent_id === 'master' || ev.agent_id === 'master-review') { store.busy = true; store.phase = 'master is thinking…'; store.requestStartedAt = Date.now(); armWatchdog() }
+      if (ev.agent_id === 'master' || ev.agent_id === 'master-review') { store.busy = true; store.phase = 'Coordinator is thinking…'; store.requestStartedAt = Date.now(); armWatchdog() }
       break
     case 'agent.finished':
       if (ev.agent_id === 'master' || ev.agent_id === 'master-review') refreshState(true).catch(() => {})
@@ -316,8 +319,8 @@ function handleEvent(ev) {
       refreshState(false).catch(() => {})
       break
     case 'question.created':
-      if (ev.session_id && ev.session_id === store.state?.session?.id) {
-        store.pendingQuestion = { id: ev.payload?.id || '', title: ev.text || ev.payload?.title || 'Agent needs input' }
+      if (!ev.task_id && ev.payload?.id && ev.session_id && ev.session_id === store.state?.session?.id) {
+        store.pendingQuestion = ev.payload
       }
       refreshState(false).catch(() => {})
       break
@@ -330,16 +333,29 @@ function handleEvent(ev) {
       refreshState(false).catch(() => {})
       break
     case 'plan.ready':
-      toast('Conclave plan is ready for approval')
+      toast('Team plan is ready for approval')
       if (store.state) refreshState(true).catch(() => {})
       break
     case 'run.phase_changed':
+      if (store.view === 'board') refreshBoard().catch(() => {})
       if (ev.payload?.phase === 'paused' || ev.payload?.phase === 'cancelled') store.lastError = ''
       if (store.state) refreshState(!store.busy).catch(() => {})
       break
     case 'job.finished':
       toast(ev.text || 'background job finished')
       break
+  }
+}
+
+export async function answerQuestion(id, answers) {
+  if (!store.workspace || !id) return false
+  try {
+    await api.answerQuestions(store.workspace.id, id, answers)
+    await refreshState(false).catch(() => {})
+    return true
+  } catch (e) {
+    toast(e.message, 'error')
+    return false
   }
 }
 
@@ -373,22 +389,24 @@ export async function regenerate(index = -1) {
   catch (e) { clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message; toast(e.message, 'error') }
 }
 
-export async function revertTo(index) {
-  try { applyPayload(await api.revert(store.workspace.id, index + 1), true); toast('reverted') } catch (e) { toast(e.message, 'error') }
+export async function revertTo(index, text = '') {
+  if (!store.workspace) return false
+  try {
+    const payload = await api.revert(store.workspace.id, index)
+    applyPayload(payload, true)
+    const session = payload.state?.session
+    if (session?.id && text) chatDrafts.set(`${store.workspace.id}:${session.id}:${session.mode}`, text)
+    toast('Prompt moved to input')
+    return true
+  } catch (e) {
+    toast(e.message, 'error')
+    return false
+  }
 }
 export async function forkAt(index) {
   try { applyPayload(await api.fork(store.workspace.id, index + 1), true); toast('forked') } catch (e) { toast(e.message, 'error') }
 }
 
-export async function switchMode(mode) {
-  const version = workspaceVersion
-  try {
-    const payload = await api.setMode(store.workspace.id, mode)
-    if (version !== workspaceVersion) return false
-    applyPayload(payload, false)
-    return true
-  } catch (e) { toast(e.message, 'error'); return false }
-}
 export async function switchModel(model) {
   try { applyPayload(await api.setModel(store.workspace.id, model), false); toast('model: ' + model) } catch (e) { toast(e.message, 'error') }
 }
@@ -402,27 +420,44 @@ export async function switchPlanOnly(value) {
   try { applyPayload(await api.setPlanOnly(store.workspace.id, value), false); return true }
   catch (e) { toast(e.message, 'error'); return false }
 }
-export async function newSession() {
+export async function newSession(mode = store.state?.session?.mode) {
   const session = store.state?.session
   // An unsent draft already is a new chat: keep its id and input instead of
   // minting another empty session.
   const draft = session && !store.sessions.some(s => s.id === session.id) &&
     !(session.messages?.length) && !(session.conclave_messages?.length)
-  if (draft) {
+  if (draft && session.mode === mode) {
     window.dispatchEvent(new CustomEvent('conclave-focus-composer'))
     return
   }
   const version = workspaceVersion
   try {
-    const payload = await api.newSession(store.workspace.id)
+    const payload = await api.newSession(store.workspace.id, mode)
     if (version === workspaceVersion) applyPayload(payload, true)
   } catch (e) { toast(e.message, 'error') }
 }
-export async function openSession(id) {
+export async function sendToTeam(text) {
+  if (store.busy || !text?.trim() || store.state?.session?.mode !== 'build') return
+  const version = workspaceVersion
+  const source = store.state.session.id
+  try {
+    const payload = await api.newSession(store.workspace.id, 'conclave', source)
+    if (version !== workspaceVersion) return
+    const key = `${store.workspace.id}:${payload.state.session.id}:conclave`
+    chatDrafts.set(key, text)
+    applyPayload(payload, true)
+  } catch (e) { toast(e.message, 'error') }
+}
+
+export async function openSession(id, mode) {
   try {
     const version = workspaceVersion
-    const payload = await api.openSession(store.workspace.id, id)
-    if (version !== workspaceVersion || payload?.missing) return false
+    const payload = await api.openSession(store.workspace.id, id, mode)
+    if (version !== workspaceVersion) return false
+    if (payload?.missing) {
+      toast('Conversation not found. The current conversation is unchanged.', 'error')
+      return false
+    }
     applyPayload(payload, true)
     return true
   } catch (e) {
@@ -454,7 +489,23 @@ export async function deleteSession(id) {
   catch (e) { toast(e.message, 'error'); return false }
 }
 export async function compactSession() {
-  try { applyPayload(await api.compact(store.workspace.id), true); toast('context compacted') } catch (e) { toast(e.message, 'error') }
+  if (!store.workspace || store.busy || store.compacting) return
+  if ((store.state?.session?.messages?.length || 0) < 4) {
+    toast('Compaction becomes available after at least 4 messages', 'error')
+    return
+  }
+  const version = workspaceVersion
+  store.compacting = true
+  try {
+    const payload = await api.compact(store.workspace.id)
+    if (version !== workspaceVersion) return
+    applyPayload(payload, true)
+    toast('Context compacted')
+  } catch (e) {
+    if (version === workspaceVersion) toast(e.message, 'error')
+  } finally {
+    if (version === workspaceVersion) store.compacting = false
+  }
 }
 export async function clearWorkspace(mode) {
   try {
@@ -467,5 +518,5 @@ export async function openLogs() {
   try { store.logs = (await api.logs()).logs || []; store.logsOpen = true } catch (e) { toast(e.message, 'error') }
 }
 export async function conclaveAction(action) {
-  try { applyPayload(await api.conclave(store.workspace.id, action), false); toast('conclave: ' + action) } catch (e) { toast(e.message, 'error') }
+  try { applyPayload(await api.conclave(store.workspace.id, action, store.conclave?.run?.id), false); toast('Team: ' + action) } catch (e) { toast(e.message, 'error') }
 }

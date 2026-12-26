@@ -2,11 +2,14 @@ package questions
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/store"
+	"github.com/texhik/conclave/internal/tools"
 	"github.com/texhik/conclave/internal/tracker"
 )
 
@@ -50,5 +53,123 @@ func TestAutonomousQuestionBlocksAndUnblocksTask(t *testing.T) {
 	}
 	if answered.Status != "answered" || answered.AnsweredBy != "human" {
 		t.Fatalf("answer metadata = status %s by %q", answered.Status, answered.AnsweredBy)
+	}
+}
+
+func TestInteractiveQuestionsStayOutOfProjectBoard(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tr, err := tracker.New(st.DB(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := New(st.DB(), tr, event.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	interactive, err := q.Create(ctx, Set{
+		SessionID: "ses_1", AgentID: "main", Title: "Fruit?",
+		Questions: []Question{{ID: "q1", Text: "Fruit?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "Apple"}}}},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if interactive.Status != "pending_answer" {
+		t.Fatalf("interactive status = %q", interactive.Status)
+	}
+	all, _ := q.List(ctx, "")
+	if len(all) != 1 || all[0].ID != interactive.ID {
+		t.Fatalf("all questions = %+v", all)
+	}
+	if board, _ := q.ListAutonomous(ctx, ""); len(board) != 0 {
+		t.Fatalf("interactive question leaked into Questions: %+v", board)
+	}
+	if n, _ := q.Count(ctx); n != 0 {
+		t.Fatalf("interactive question counted on Questions badge: %d", n)
+	}
+	pending, err := q.PendingForSession(ctx, "ses_1")
+	if err != nil || pending == nil || pending.ID != interactive.ID {
+		t.Fatalf("pending question = %+v, err %v", pending, err)
+	}
+	if other, _ := q.PendingForSession(ctx, "ses_2"); other != nil {
+		t.Fatalf("pending question leaked to another session: %+v", other)
+	}
+	if _, err := q.Answer(ctx, interactive.ID, map[string]Question{"q1": {ID: "q1", Selected: []string{"a"}}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := q.PendingForSession(ctx, "ses_1"); pending != nil {
+		t.Fatalf("answered question still pending: %+v", pending)
+	}
+
+	task, err := tr.Create(ctx, tracker.CreateInput{Title: "task", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker"}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	autonomous, err := q.Create(ctx, Set{
+		SessionID: "board", TaskID: task.ID, AgentID: "worker", Title: "Need decision",
+		Questions: []Question{{ID: "q1", Text: "Which?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "A"}}}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	board, _ := q.ListAutonomous(ctx, "")
+	if len(board) != 1 || board[0].ID != autonomous.ID {
+		t.Fatalf("autonomous questions = %+v", board)
+	}
+	if n, _ := q.Count(ctx); n != 1 {
+		t.Fatalf("autonomous question count = %d", n)
+	}
+}
+
+func TestAskToolCleansUpInteractiveQuestionAfterAnswer(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tr, err := tracker.New(st.DB(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := New(st.DB(), tr, event.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := json.RawMessage(`{"title":"Fruit?","questions":[{"id":"q1","text":"Fruit?","type":"single","required":true,"options":[{"id":"a","label":"Apple"},{"id":"b","label":"Banana"}]}]}`)
+	done := make(chan error, 1)
+	go func() {
+		_, err := (AskTool{Svc: q}).Run(ctx, tools.Env{SessionID: "ses_1", AgentID: "main"}, args)
+		done <- err
+	}()
+	var set *Set
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sets, _ := q.List(ctx, ""); len(sets) == 1 {
+			set = &sets[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if set == nil {
+		t.Fatal("ask_user did not create an interactive question")
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{"q1": {ID: "q1", Selected: []string{"a"}}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask_user did not resume after the answer")
+	}
+	if sets, _ := q.List(ctx, ""); len(sets) != 0 {
+		t.Fatalf("interactive question left behind after answer: %+v", sets)
 	}
 }

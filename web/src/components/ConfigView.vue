@@ -13,7 +13,7 @@ async function changeWorkspaceProfile(event) {
 const tab = computed({ get: () => store.configTab, set: value => { store.configTab = value } })
 const sections = [
   ['providers', 'Models', Cpu, 'Connect a provider, test the connection and choose which models to use.'],
-  ['profiles', 'Profiles', Users, 'Assign models to Build, the Conclave coordinator and its workers.'],
+  ['profiles', 'Profiles', Users, 'Assign models to Chat, the Team coordinator and workers.'],
   ['mcp', 'MCP servers', Cable, 'Connect external tools using a local process or HTTP.'],
   ['search', 'Web search', Globe, 'Choose how agents search the web.'],
   ['server', 'Server', Server, 'Choose where the Conclave web interface listens.'],
@@ -443,7 +443,7 @@ async function saveSearchConfig() {
           </div>
 
           <div v-if="!addingProvider" class="editor-card">
-            <div class="editor-head"><div><h3>Configured models</h3><p class="muted">Select a model in Chat for Build, or in Profiles for Conclave.</p></div><span class="count-pill">{{ models.length }}</span></div>
+            <div class="editor-head"><div><h3>Configured models</h3><p class="muted">Choose a model in Chat or configure Team models in Profiles.</p></div><span class="count-pill">{{ models.length }}</span></div>
             <div class="model-table">
               <details v-for="m in models" :key="selected + '/' + m.id" class="model-entry">
                 <summary>{{ m.id }}<small>{{ m.context?.toLocaleString() }} tokens</small></summary>
@@ -521,8 +521,8 @@ async function saveSearchConfig() {
             <label class="field"><span>Agent effort</span><select v-model="profileForm.agent.effort"><option>low</option><option>medium</option><option>high</option><option>ultra</option></select></label>
           </div>
           <div class="form-row">
-            <label class="field"><span>Conclave coordinator model</span><select v-model="profileForm.master.model"><option v-for="m in allModels" :key="m" :value="m">{{ m }}</option></select></label>
-            <label class="field"><span>Master effort</span><select v-model="profileForm.master.effort"><option>low</option><option>medium</option><option>high</option><option>ultra</option></select></label>
+            <label class="field"><span>Team coordinator model</span><select v-model="profileForm.master.model"><option v-for="m in allModels" :key="m" :value="m">{{ m }}</option></select></label>
+            <label class="field"><span>Coordinator effort</span><select v-model="profileForm.master.effort"><option>low</option><option>medium</option><option>high</option><option>ultra</option></select></label>
           </div>
           <details class="advanced-settings"><summary>Limits and timeouts</summary>
           <div class="form-row">
@@ -531,7 +531,7 @@ async function saveSearchConfig() {
           </div>
           <div class="form-row">
             <label class="field"><span>Agent max steps</span><input v-model.number="profileForm.agent.max_steps" type="number" min="1" placeholder="120" /></label>
-            <label class="field"><span>Master max steps</span><input v-model.number="profileForm.master.max_steps" type="number" min="1" placeholder="120" /></label>
+            <label class="field"><span>Coordinator max steps</span><input v-model.number="profileForm.master.max_steps" type="number" min="1" placeholder="120" /></label>
           </div>
           <div class="form-row">
             <label class="field"><span>First token timeout</span><input v-model="profileForm.timeouts.first_token" placeholder="180s" /></label>

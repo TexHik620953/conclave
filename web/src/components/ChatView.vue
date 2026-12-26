@@ -1,14 +1,15 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Check, ChevronDown, CircleHelp, Copy,
-  FileCode2, FileText, FolderOpen, GitBranch, GitFork, GitPullRequest, Globe, ListChecks,
-  Minimize2, PencilLine, RefreshCw, RotateCcw, Search, Sparkles, Terminal, Users, Wrench,
+  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, ChartNoAxesColumn, Check, ChevronDown, CircleHelp, Copy,
+  Cpu, FileCode2, FileText, FolderOpen, GitBranch, GitFork, GitPullRequest, Globe, Kanban, ListChecks,
+  Minimize2, PencilLine, Plus, RefreshCw, RotateCcw, Search, Sparkles, Terminal, Users, Wrench,
 } from '@lucide/vue'
 import Mark from './Mark.vue'
 import MarkdownMessage from './MarkdownMessage.vue'
+import QuestionPrompt from './QuestionPrompt.vue'
 import {
-  store, chatDrafts, sendMessage, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
+  store, chatDrafts, sendMessage, sendToTeam, openSession, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
   regenerate, continueChat, modelErrorMessage, switchPlanOnly, compactSession, toast,
 } from '../store'
 
@@ -20,12 +21,14 @@ const input = computed({
 const editor = ref(null)
 const revertDialog = ref(null)
 const confirmRevert = ref(null)
+const confirmRevertText = ref('')
 const team = computed(() => store.state?.session?.mode === 'conclave')
 const planning = computed(() => !!store.state?.session?.plan_only)
 const switching = ref(false)
 const contextLimit = computed(() => store.state?.context_limit || 0)
 const contextUsed = computed(() => store.state?.session?.context_tokens || 0)
 const percent = computed(() => Math.min(100, Math.round(100 * contextUsed.value / (contextLimit.value || 1))))
+const canCompact = computed(() => (store.state?.session?.messages?.length || 0) >= 4)
 const number = new Intl.NumberFormat('en-US')
 const copied = ref(-1)
 let copyTimer
@@ -71,6 +74,15 @@ watch(() => store.busy, (busy) => {
   }
 }, { immediate: true })
 function focusComposer() { editor.value?.focus() }
+async function confirmRevertToInput() {
+  const index = confirmRevert.value
+  const text = confirmRevertText.value
+  revertDialog.value?.close()
+  if (!await revertTo(index, text)) return
+  await nextTick()
+  editor.value?.focus()
+  requestAnimationFrame(() => editor.value?.focus())
+}
 onMounted(async () => {
   window.addEventListener('conclave-focus-composer', focusComposer)
   await nextTick()
@@ -94,31 +106,37 @@ const liveInAssistant = computed(() => {
   return store.busy && last?.kind === 'assistant' && last.streaming
 })
 const menuIndex = ref(0)
-const menuClosed = ref(false)
-const showCommands = computed(() => input.value.startsWith('/') && !input.value.includes('\n') && !menuClosed.value)
+const menuClosedFor = ref('')
+const showCommands = computed(() => input.value.startsWith('/') && !input.value.includes('\n') && menuClosedFor.value !== input.value)
 const commands = [
-  ['/models', 'Choose provider and model'],
-  ['/board', 'Open project board'],
-  ['/usage', 'Token usage by model'],
-  ['/new', 'Start a new chat'],
-  ['/compact', 'Compact context'],
-  ['/help', 'Keyboard and commands'],
+  ['/models', team.value ? 'Open team settings' : 'Choose provider and model', Cpu],
+  ['/board', 'Open project board', Kanban],
+  ['/usage', 'Token usage by model', ChartNoAxesColumn],
+  ['/new', team.value ? 'Start a new team session' : 'Start a new chat', Plus],
+  ['/compact', 'Compact context', Minimize2],
 ]
 const filtered = computed(() => {
   const q = input.value.slice(1).split(/\s/)[0].toLowerCase()
-  return commands.filter(c => c[0].slice(1).startsWith(q))
+  return commands.filter(c => (!team.value || c[0] !== '/compact') && c[0].slice(1).startsWith(q))
 })
-watch(() => input.value, () => {
-  menuClosed.value = false
+const commandEls = ref({})
+function setCommandRef(i, el) { if (el) commandEls.value[i] = el; else delete commandEls.value[i] }
+function scrollCommandIntoView() {
+  nextTick(() => commandEls.value[menuIndex.value]?.scrollIntoView({ block: 'nearest' }))
+}
+watch(() => input.value, value => {
+  if (menuClosedFor.value !== value) menuClosedFor.value = ''
   menuIndex.value = 0
 })
 watch(filtered, list => {
   if (menuIndex.value >= list.length) menuIndex.value = Math.max(0, list.length - 1)
+  scrollCommandIntoView()
 })
+watch(menuIndex, scrollCommandIntoView)
 
 async function submit(value) {
   const text = (typeof value === 'string' ? value : input.value).trim()
-  if (!text || store.busy || switching.value) return
+  if (!text || store.busy || store.compacting || switching.value) return
   if (text.startsWith('/')) {
     input.value = ''
     window.dispatchEvent(new CustomEvent('conclave-command', { detail: text }))
@@ -132,12 +150,15 @@ async function submit(value) {
 function moveCommand(step) {
   if (!filtered.value.length) return
   menuIndex.value = (menuIndex.value + step + filtered.value.length) % filtered.value.length
+  scrollCommandIntoView()
 }
 function onKey(e) {
   if (showCommands.value && filtered.value.length) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveCommand(1); return }
     if (e.key === 'ArrowUp') { e.preventDefault(); moveCommand(-1); return }
-    if (e.key === 'Escape') { e.preventDefault(); menuClosed.value = true; return }
+    if (e.key === 'Home') { e.preventDefault(); menuIndex.value = 0; scrollCommandIntoView(); return }
+    if (e.key === 'End') { e.preventDefault(); menuIndex.value = filtered.value.length - 1; scrollCommandIntoView(); return }
+    if (e.key === 'Escape') { e.preventDefault(); menuClosedFor.value = input.value; return }
     if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); pickCommand(filtered.value[menuIndex.value], false); return }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault()
@@ -153,12 +174,13 @@ function onKey(e) {
 
 function pickCommand(c, run = true) {
   if (!c) return
-  input.value = c[0]
   if (!run) {
-    menuClosed.value = true
+    menuClosedFor.value = c[0]
+    input.value = c[0]
     nextTick(() => editor.value?.focus())
     return
   }
+  input.value = c[0]
   submit(c[0])
 }
 
@@ -186,6 +208,11 @@ function jumpBottom(smooth = true) {
   atBottom.value = true
   unread.value = false
 }
+watch(() => store.pendingQuestion?.id, async id => {
+  if (!id) return
+  await nextTick()
+  jumpBottom(false)
+})
 function toggleActions(i) { activeActions.value = activeActions.value === i ? -1 : i }
 function toggleThinking(i) {
   thinkingOpen.value[i] = !thinkingOpen.value[i]
@@ -209,9 +236,44 @@ function stickThinkingToBottom() {
     el.scrollTop = el.scrollHeight
   }
 }
+function parseToolJson(raw) {
+  if (!raw) return null
+  try {
+    const value = JSON.parse(raw)
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch { return null }
+}
+function askSummary(raw) {
+  const args = parseToolJson(raw) || {}
+  const questions = Array.isArray(args.questions) ? args.questions : []
+  const text = args.title || questions[0]?.text || args.agent_context || ''
+  return questions.length > 1 ? `${questions.length} questions · ${text}` : text
+}
+function askQuestions(item) {
+  const args = parseToolJson(item.args) || {}
+  const answers = parseToolJson(item.content) || {}
+  const asked = Array.isArray(args.questions) ? args.questions : []
+  const ids = [...new Set([...asked.map(q => q.id).filter(Boolean), ...Object.keys(answers)])]
+  return ids.map(id => {
+    const question = asked.find(q => q.id === id) || {}
+    const answer = answers[id] && typeof answers[id] === 'object' ? answers[id] : {}
+    const options = Array.isArray(answer.options) && answer.options.length ? answer.options : (Array.isArray(question.options) ? question.options : [])
+    const selected = Array.isArray(answer.selected) ? answer.selected : (Array.isArray(question.selected) ? question.selected : [])
+    const custom = answer.custom_text || question.custom_text || ''
+    const values = selected.map(optId => options.find(opt => opt.id === optId)?.label || optId)
+    if (custom) values.push(custom)
+    return { id, text: answer.text || question.text || id, answer: values.filter(Boolean).join(', ') }
+  })
+}
+function askFailure(raw) {
+  const text = String(raw || '').trim()
+  if (!text || /context canceled|context cancelled/i.test(text)) return 'Question cancelled'
+  return text.replace(/^ERROR:\s*/i, '')
+}
 function toolSummary(name, raw) {
   let args = {}
   try { args = JSON.parse(raw || '{}') } catch {}
+  if (name === 'ask_user') return askSummary(raw)
   if (name === 'read_file' || name === 'write_file' || name === 'edit_file' || name === 'list_dir') return args.path || ''
   if (name === 'shell' || name === 'shell_background') return args.command || ''
   if (name === 'grep') return [args.pattern, args.path].filter(Boolean).join(' · ')
@@ -237,6 +299,16 @@ function toolStateLabel(status) {
   if (status === 'failed') return 'Failed'
   return 'Done'
 }
+// After a reload mid-question the in-flight tool call is not in the saved
+// transcript yet; rebuild its assistant row from the pending question.
+const hasLiveAskTool = computed(() => store.chat.some(m => m.kind === 'tool' && m.name === 'ask_user' && m.status === 'running'))
+const pendingAskTitle = computed(() => {
+  const q = store.pendingQuestion
+  if (!q) return ''
+  return toolSummary('ask_user', JSON.stringify({
+    title: q.title, category: q.category, questions: q.questions || [], agent_context: q.agent_context || '',
+  }))
+})
 
 // One visual turn per uninterrupted assistant/tool sequence. A single turn can
 // contain reasoning, tool calls and the final answer without repeating avatars.
@@ -316,8 +388,9 @@ const plan = computed(() => store.conclave?.pending_plan)
             <button @click.stop="copyText(turn.item.content, turn.index)">
               <Check v-if="copied === turn.index"/><Copy v-else/>{{ copied === turn.index ? 'Copied' : 'Copy' }}
             </button>
-            <button :disabled="store.busy" title="Remove messages after this prompt" @click.stop="confirmRevert = turn.item.messageIndex; revertDialog.showModal()"><RotateCcw/>Revert</button>
+            <button :disabled="store.busy" title="Move this prompt back to the input and remove it with later messages" @click.stop="confirmRevert = turn.item.messageIndex; confirmRevertText = turn.item.content; revertDialog.showModal()"><RotateCcw/>Revert</button>
             <button :disabled="store.busy" title="Start a new chat from this prompt" @click.stop="forkAt(turn.item.messageIndex)"><GitFork/>Fork</button>
+            <button v-if="!team" :disabled="store.busy" title="Copy this prompt into an editable team draft" @click.stop="sendToTeam(turn.item.content)"><Users/>Send to Team</button>
           </div>
         </article>
 
@@ -345,7 +418,7 @@ const plan = computed(() => store.conclave?.pending_plan)
               <MarkdownMessage v-else-if="m.content" :text="m.content" :streaming="m.streaming"/>
               <span v-if="m.streaming && m.content" class="caret" aria-hidden="true"></span>
             </div>
-            <details v-else-if="m.kind === 'tool'" :class="['tool-card', m.status]" :open="m.status === 'running'">
+            <details v-else-if="m.kind === 'tool'" :class="['tool-card', m.status, { 'ask-tool': m.name === 'ask_user' }]" :open="m.status === 'running' && m.name !== 'ask_user'">
               <summary>
                 <span class="tool-icon"><component :is="toolIcon(m.name)"/></span>
                 <span class="tool-name">{{ m.name }}</span>
@@ -354,8 +427,26 @@ const plan = computed(() => store.conclave?.pending_plan)
                 <span class="tool-state"><span class="tool-dot" :class="m.status"></span><span class="tool-status">{{ toolStateLabel(m.status) }}</span></span>
                 <ChevronDown class="tool-chevron"/>
               </summary>
-              <pre v-if="m.content">{{ m.content }}</pre>
-              <pre v-else class="tool-empty">{{ m.status === 'running' ? 'Running…' : 'No output' }}</pre>
+              <template v-if="m.name === 'ask_user'">
+                <div class="ask-tool-body">
+                  <p v-if="m.status === 'running'" class="ask-tool-note">Waiting for your answer…</p>
+                  <p v-else-if="m.status === 'failed'" class="ask-tool-note failed">{{ askFailure(m.content) }}</p>
+                  <template v-else>
+                    <div v-for="q in askQuestions(m)" :key="q.id" class="ask-tool-item">
+                      <span class="ask-badge q">Q</span>
+                      <p>{{ q.text }}</p>
+                      <span class="ask-badge a">A</span>
+                      <p class="ask-answer">{{ q.answer || 'No answer' }}</p>
+                    </div>
+                    <pre v-if="!askQuestions(m).length && m.content" class="ask-tool-fallback">{{ m.content }}</pre>
+                    <p v-if="!askQuestions(m).length && !m.content" class="ask-tool-note">Answered.</p>
+                  </template>
+                </div>
+              </template>
+              <template v-else>
+                <pre v-if="m.content">{{ m.content }}</pre>
+                <pre v-else class="tool-empty">{{ m.status === 'running' ? 'Running…' : 'No output' }}</pre>
+              </template>
             </details>
           </template>
           <div v-if="turn.answer" class="msg-actions assistant-actions">
@@ -363,10 +454,28 @@ const plan = computed(() => store.conclave?.pending_plan)
               <Check v-if="copied === turn.answer.index"/><Copy v-else/>{{ copied === turn.answer.index ? 'Copied' : 'Copy' }}
             </button>
             <button :disabled="store.busy" title="Start a new chat from this answer" @click.stop="forkAt(turn.answer.item.messageIndex)"><GitFork/>Fork</button>
+            <button v-if="!team" :disabled="store.busy" title="Copy this answer into an editable team draft" @click="sendToTeam(turn.answer.item.content)"><Users/>Send to Team</button>
             <button v-if="isLastTurn(t) && turn.answer.item.messageIndex !== undefined" :disabled="store.busy" @click.stop="regenerate(turn.answer.item.messageIndex)"><RefreshCw/>Regenerate</button>
           </div>
         </article>
       </template>
+
+      <article v-if="store.pendingQuestion && !hasLiveAskTool" class="msg assistant turn pending-ask-turn">
+        <div class="assistant-avatar" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M18.2 7.8A7.2 7.2 0 1 0 18.2 16.2"/></svg>
+        </div>
+        <details class="tool-card running ask-tool">
+          <summary>
+            <span class="tool-icon"><CircleHelp/></span>
+            <span class="tool-name">ask_user</span>
+            <span class="tool-args">{{ pendingAskTitle }}</span>
+            <span class="tool-state"><span class="tool-dot running"></span><span class="tool-status">Running</span></span>
+            <ChevronDown class="tool-chevron"/>
+          </summary>
+          <div class="ask-tool-body"><p class="ask-tool-note">Waiting for your answer…</p></div>
+        </details>
+      </article>
+      <QuestionPrompt v-if="store.pendingQuestion" :key="store.pendingQuestion.id" :set="store.pendingQuestion"/>
 
       <div v-if="store.lastError" class="error-panel" role="alert">
         <div class="panel-copy">
@@ -402,7 +511,7 @@ const plan = computed(() => store.conclave?.pending_plan)
         <div class="conclave-status">
           <span class="conclave-orb">◆</span>
           <div class="conclave-status-text">
-            <b>Conclave master</b>
+            <b>Team coordinator</b>
             <small>{{ conclave.run?.goal || 'Discuss the goal, then approve the plan to dispatch workers.' }}</small>
           </div>
           <span class="conclave-phase">{{ conclave.run?.phase || 'planning' }}</span>
@@ -414,13 +523,13 @@ const plan = computed(() => store.conclave?.pending_plan)
           </div>
         </div>
         <div v-if="!plan && !conclave.running && conclave.run?.phase !== 'paused'" class="conclave-hint">
-          Ask the master below. It will create Board tasks and a plan; nothing is dispatched until you approve it.
+          The coordinator can draft tasks on the Board. Workers start after you approve the plan.
         </div>
         <div class="banner-actions">
-          <button v-if="plan" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Master is finishing…' : 'Approve plan' }}</button>
+          <button v-if="plan" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
           <button v-if="conclave.running" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
           <button v-if="conclave.run?.phase === 'paused'" class="btn" @click="conclaveAction('resume')">Resume run</button>
-          <button v-if="conclave.run?.phase === 'failed'" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry master review</button>
+          <button v-if="conclave.run?.phase === 'failed'" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry review</button>
           <button v-if="conclave.running || conclave.run?.phase === 'paused'" class="btn ghost" @click="conclaveAction('cancel')">Cancel run</button>
         </div>
       </div>
@@ -439,35 +548,42 @@ const plan = computed(() => store.conclave?.pending_plan)
         <header>
           <span class="dialog-icon warning"><RotateCcw/></span>
           <div class="dialog-heading">
-            <h2>Revert chat?</h2>
-            <p>Messages after this prompt will be removed. File changes will stay in place.</p>
+            <h2>Revert to this prompt?</h2>
+            <p>This prompt and all messages after it will be removed. Its text will be returned to the input field. File changes will stay in place.</p>
           </div>
         </header>
         <footer>
           <button class="btn" autofocus @click="revertDialog.close()">Cancel</button>
-          <button class="btn danger" :disabled="store.busy" @click="revertDialog.close(); revertTo(confirmRevert)">Revert chat</button>
+          <button class="btn danger" :disabled="store.busy" @click="confirmRevertToInput">Revert to input</button>
         </footer>
       </div>
     </dialog>
-
-    <div v-if="store.pendingQuestion" class="answer-wait" role="status">
-      <span class="answer-wait-icon"><CircleHelp/></span>
-      <div class="answer-wait-copy"><b>Agent is waiting for your answer</b><p>{{ store.pendingQuestion.title }}</p></div>
-      <button class="btn primary" @click="store.openQuestionId = store.pendingQuestion.id; store.view = 'questions'">Answer</button>
-    </div>
 
     <div class="composer-wrap">
       <button v-if="!atBottom" class="jump-bottom" aria-label="Jump to latest message" @click="jumpBottom()">
         <ArrowDown/><span>Latest</span><i v-if="unread"></i>
       </button>
       <div v-if="showCommands && filtered.length" class="command-menu" role="listbox" aria-label="Commands">
-        <span class="command-menu-title">Commands</span>
-        <button v-for="(c, ci) in filtered" :key="c[0]" type="button" role="option" :aria-selected="ci === menuIndex" :class="{ active: ci === menuIndex }"
-          @mouseenter="menuIndex = ci" @click="pickCommand(c)">
-          <b>{{ c[0] }}</b><span>{{ c[1] }}</span>
-        </button>
+        <div class="command-menu-head"><span>Commands</span><kbd>Esc</kbd></div>
+        <div class="command-menu-list">
+          <button v-for="(c, ci) in filtered" :key="c[0]" :ref="el => setCommandRef(ci, el)" type="button" role="option"
+            :aria-selected="ci === menuIndex" :class="{ active: ci === menuIndex }" @mouseenter="menuIndex = ci" @click="pickCommand(c)">
+            <span class="command-icon"><component :is="c[2]"/></span>
+            <span class="command-copy"><b>{{ c[0] }}</b><small>{{ c[1] }}</small></span>
+            <kbd class="command-enter">Enter</kbd>
+          </button>
+        </div>
+        <div class="command-menu-foot">
+          <span><kbd>↑</kbd> <kbd>↓</kbd> navigate</span>
+          <span><kbd>Tab</kbd> complete</span>
+          <span><kbd>Enter</kbd> run</span>
+        </div>
       </div>
       <div class="composer">
+        <div v-if="team && store.state.session.source_session_id" class="permission-row">
+          <button class="btn small ghost" :disabled="store.busy" @click="openSession(store.state.session.source_session_id, 'build')">Open source chat</button>
+          <small v-if="!store.chat.length">Review this draft before sending it to the coordinator.</small>
+        </div>
         <div v-if="!team" class="permission-row">
           <div class="permission-switch" role="group" aria-label="Chat permissions">
             <button :aria-pressed="!planning" :disabled="switching || store.busy" @click="setPlanning(false)"><PencilLine/>Act</button>
@@ -486,7 +602,7 @@ const plan = computed(() => store.conclave?.pending_plan)
         ></textarea>
         <div class="composer-tools">
           <slot/>
-          <button v-if="!store.busy" class="send-btn" :disabled="switching || !input.trim()" @click="submit()" title="Send (Enter)" aria-label="Send"><ArrowUp/></button>
+          <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !input.trim()" @click="submit()" title="Send (Enter)" aria-label="Send"><ArrowUp/></button>
           <button v-else class="send-btn stop-btn" @click="cancelRequest" title="Stop request" aria-label="Stop request">
             <span class="stop-glyph"></span>
           </button>
@@ -498,8 +614,9 @@ const plan = computed(() => store.conclave?.pending_plan)
           <meter :value="contextUsed" :max="contextLimit" aria-label="Context used"/>
           {{ number.format(contextUsed) }} / {{ number.format(contextLimit) }} context
         </span>
-        <button v-if="!team && contextLimit && contextUsed > 0" class="compact-btn" :disabled="store.busy || switching" title="Compact context" aria-label="Compact context" @click="compactSession">
-          <Minimize2/><span>Compact</span>
+        <button v-if="!team && contextLimit && contextUsed > 0" class="compact-btn" :class="{ busy: store.compacting }" :aria-busy="store.compacting" :disabled="store.busy || switching || store.compacting || !canCompact"
+          :title="store.compacting ? 'Compacting context…' : !canCompact ? 'Compaction becomes available after at least 4 messages' : 'Compact context'" aria-label="Compact context" @click="compactSession">
+          <span v-if="store.compacting" class="spinner compact-spinner"></span><Minimize2 v-else/><span>{{ store.compacting ? 'Compacting…' : 'Compact' }}</span>
         </button>
       </div>
     </div>

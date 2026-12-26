@@ -18,13 +18,13 @@ func (t AskTool) Name() string { return "ask_user" }
 func (t AskTool) Spec() llm.Tool {
 	return llm.Tool{
 		Name:        "ask_user",
-		Description: "Ask the user one or more clarifying questions. Supports single, multiple and custom text answers. In autonomous tasks the task becomes Blocked and this tool must be the last action.",
+		Description: "Ask the user one or more clarifying questions. Supports single, multiple and custom text answers. Call this directly when input is needed; do not write questions as plain text. In autonomous tasks the task becomes Blocked and this tool must be the last action.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"title":         map[string]any{"type": "string"},
 				"category":      map[string]any{"type": "string", "enum": []string{"clarification", "decision", "permission"}},
-				"agent_context": map[string]any{"type": "string", "description": "Short context: what the agent was doing and why it is blocked"},
+				"agent_context": map[string]any{"type": "string", "description": "Optional short user-facing context: what you need and why. Never include internal reasoning."},
 				"questions": map[string]any{
 					"type": "array",
 					"items": map[string]any{
@@ -87,6 +87,9 @@ func (t AskTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (
 	if t.Autonomous {
 		return fmt.Sprintf("Questions %s submitted. Task is Blocked by questions. Stop and wait for answers.", set.ID), nil
 	}
+	// In-chat clarifications live only while the turn waits for an answer; the
+	// exchange is already recorded in the transcript as the ask_user tool call.
+	defer func() { _ = t.Svc.Delete(context.Background(), set.ID) }()
 	answers, err := t.Svc.Wait(ctx, set)
 	if err != nil {
 		return "", err

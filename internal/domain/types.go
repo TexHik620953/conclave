@@ -145,6 +145,7 @@ func (l UsageLedger) Agents() []UsageRecord {
 
 type Session struct {
 	ID               string      `json:"id"`
+	SourceSessionID  string      `json:"source_session_id,omitempty"`
 	Title            string      `json:"title"`
 	Cwd              string      `json:"cwd"`
 	Mode             Mode        `json:"mode"`

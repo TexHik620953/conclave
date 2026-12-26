@@ -64,7 +64,9 @@ is stored locally under `.conclave/`.
 
 ### Web UI
 
-- Chat, Board, Questions, Usage, Agents and Config views.
+- Chat and Team conversations with separate drafts, shared history and
+  **Send to Team** for turning a message into an editable team goal.
+- Board, Questions, Usage, Agents and Settings views.
 - Streaming responses, thinking blocks, tool cards and syntax highlighting.
 - Global notifications across workspaces.
 - Reconnect and state resynchronization after a reload.

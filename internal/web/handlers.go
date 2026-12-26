@@ -46,6 +46,7 @@ type postReq struct {
 	Task      taskInput       `json:"task"`
 	PlanOnly  bool            `json:"plan_only"`
 	SessionID string          `json:"session_id"`
+	RunID     string          `json:"run_id"`
 	Index     int             `json:"index"`
 	SetID     string          `json:"set_id"`
 	Answers   json.RawMessage `json:"answers"`
@@ -175,6 +176,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	sessions, _ := ws.App.Sessions(context.Background())
 	open, _ := ws.App.Tracker().CountOpen(context.Background())
 	qcount, _ := ws.App.Questions().Count(context.Background())
+	pendingQuestion, _ := ws.App.Questions().PendingForSession(context.Background(), st.Session.ID)
 	queueStatus := ws.App.Queue().Status()
 	agents := queueStatus.Active
 	if st.Busy && agents == 0 {
@@ -186,6 +188,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 		"state":     st, "models": models, "providers": ws.App.Providers(),
 		"sessions": sessions, "profile": ws.App.ProfileConfig(),
 		"profile_name": ws.App.ProfileName(), "profiles": ws.App.ProfileNames(),
+		"pending_question": pendingQuestion,
 	}
 	if st.Session.Mode == domain.ModeConclave {
 		p["conclave"] = ws.App.Conclave().Snapshot()
@@ -256,12 +259,16 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := ws.App.State()
+	if req.SessionID != "" && (req.SessionID != st.Session.ID || (req.Mode != "" && req.Mode != string(st.Session.Mode))) {
+		httpError(w, fmt.Errorf("active conversation changed; reopen your conversation before sending"), http.StatusConflict)
+		return
+	}
 	if st.Busy {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
 	s.logf("message start: workspace=%s session=%s model=%s chars=%d", ws.Path, st.Session.ID, st.Session.Model, len(req.Text))
-	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.Send(ctx, req.Text) })
+	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.SendTo(ctx, req.Text, st.Session.ID, st.Session.Mode) })
 }
 
 func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
@@ -406,11 +413,19 @@ func (s *Server) planOnly(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, req, ok := s.postWorkspace(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.NewConversation(); err != nil {
+	var err error
+	if req.Mode == "conclave" && req.SessionID != "" {
+		err = ws.App.NewTeamDraft(r.Context(), req.SessionID)
+	} else if req.Mode == "" {
+		err = ws.App.NewConversation()
+	} else {
+		err = ws.App.OpenConversation(r.Context(), "", domain.Mode(req.Mode), true)
+	}
+	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -434,7 +449,7 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := ws.App.OpenSession(r.Context(), req.SessionID); err != nil {
+	if err := ws.App.OpenConversation(r.Context(), req.SessionID, domain.Mode(req.Mode), false); err != nil {
 		// A stale bookmark is a normal client state, not a console-level error.
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {
 			writeJSON(w, http.StatusOK, map[string]any{"missing": true})
@@ -478,17 +493,22 @@ func (s *Server) conclaveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
+	svc := ws.App.Conclave()
+	if req.RunID != "" && svc.Snapshot().Run.ID != req.RunID {
+		httpError(w, fmt.Errorf("team run changed; reopen the correct team session"), http.StatusConflict)
+		return
+	}
 	switch req.Action {
 	case "approve":
-		err = ws.App.Conclave().Approve(context.Background())
+		err = svc.Approve(context.Background())
 	case "pause":
-		err = ws.App.Conclave().Pause()
+		err = svc.Pause()
 	case "resume":
-		err = ws.App.Conclave().Resume(context.Background())
+		err = svc.Resume(context.Background())
 	case "cancel":
-		err = ws.App.Conclave().Cancel()
+		err = svc.Cancel()
 	case "retry_review":
-		err = ws.App.Conclave().RetryReview(context.Background())
+		err = svc.RetryReview(context.Background())
 	default:
 		err = fmt.Errorf("unknown action %q", req.Action)
 	}
@@ -871,7 +891,7 @@ func (s *Server) questionsList(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
-	sets, err := ws.App.Questions().List(r.Context(), r.URL.Query().Get("status"))
+	sets, err := ws.App.Questions().ListAutonomous(r.Context(), r.URL.Query().Get("status"))
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -954,7 +974,12 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "tasks": tasks, "queue": ws.App.Queue().Status()})
+	runs, err := ws.App.BoardRuns(r.Context())
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "tasks": tasks, "queue": ws.App.Queue().Status(), "team_runs": runs})
 }
 
 func (s *Server) boardTask(w http.ResponseWriter, r *http.Request) {

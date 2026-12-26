@@ -197,9 +197,13 @@ func (s *Service) Answer(ctx context.Context, setID string, answers map[string]Q
 		}
 	}
 	s.publish(*set, "question.answered")
+	normalized := make(map[string]Question, len(set.Questions))
+	for _, q := range set.Questions {
+		normalized[q.ID] = q
+	}
 	s.mu.Lock()
 	if ch := s.waiters[set.ID]; ch != nil {
-		ch <- AnswerSet{SetID: set.ID, Answers: answers, AnsweredBy: by}
+		ch <- AnswerSet{SetID: set.ID, Answers: normalized, AnsweredBy: by}
 	}
 	s.mu.Unlock()
 	return set, nil
@@ -229,12 +233,30 @@ func (s *Service) Get(ctx context.Context, id string) (*Set, error) {
 	return &set, nil
 }
 
+// List returns every question set, including in-chat clarifications.
 func (s *Service) List(ctx context.Context, status string) ([]Set, error) {
+	return s.list(ctx, status, false)
+}
+
+// ListAutonomous returns only questions that belong to background work. In-chat
+// ask_user clarifications are answered inline in the conversation instead.
+func (s *Service) ListAutonomous(ctx context.Context, status string) ([]Set, error) {
+	return s.list(ctx, status, true)
+}
+
+func (s *Service) list(ctx context.Context, status string, autonomousOnly bool) ([]Set, error) {
 	q := `SELECT id FROM question_sets`
+	conditions := []string{}
 	args := []any{}
+	if autonomousOnly {
+		conditions = append(conditions, `task_id != ''`)
+	}
 	if status != "" {
-		q += ` WHERE status=?`
+		conditions = append(conditions, `status=?`)
 		args = append(args, status)
+	}
+	if len(conditions) > 0 {
+		q += ` WHERE ` + strings.Join(conditions, ` AND `)
 	}
 	q += ` ORDER BY created_at DESC`
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -254,9 +276,35 @@ func (s *Service) List(ctx context.Context, status string) ([]Set, error) {
 	return out, rows.Err()
 }
 
+// PendingForSession returns the active in-chat question for a conversation, so
+// the client can restore it after a reload or reconnect.
+func (s *Service) PendingForSession(ctx context.Context, sessionID string) (*Set, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM question_sets WHERE session_id=? AND task_id='' AND status='pending_answer' ORDER BY created_at DESC LIMIT 1`,
+		sessionID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, id)
+}
+
+// CleanupPendingInteractive removes orphaned in-chat questions. An agent that
+// was waiting for one cannot survive a process restart.
+func (s *Service) CleanupPendingInteractive(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM question_sets WHERE task_id='' AND status='pending_answer'`)
+	return err
+}
+
 func (s *Service) Count(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM question_sets WHERE status IN ('pending_human','pending_answer','pending_master')`).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM question_sets WHERE task_id != '' AND status IN ('pending_human','pending_answer','pending_master')`).Scan(&n)
 	return n, err
 }
 

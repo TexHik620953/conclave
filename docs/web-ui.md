@@ -24,7 +24,7 @@ Workspace state values:
 
 | State | Meaning |
 |---|---|
-| `active` | An agent, queue or Conclave run is active |
+| `active` | An agent, queue or team run is active |
 | `waiting` | There are pending questions |
 | `idle` | No active work |
 
@@ -41,31 +41,27 @@ An active workspace cannot be forgotten until its agents and queue stop.
 
 ## Top bar
 
-The top bar shows:
+The top bar shows the workspace, section and current conversation. Use
+**History** to find earlier conversations, or start a **New chat** or
+**New team session**. The sidebar lists the two conversation types:
 
-- current workspace and project key;
-- number of running agents;
-- workspace profile selector;
-- Build/Conclave mode selector;
-- Plan-only toggle in Build;
-- model selector;
-- reasoning effort selector.
-
-The agent counter is updated from queue events and reflects currently claimed
-worker tasks.
+- **Chat** opens a single coding agent. Set **Act** or **Plan**, the model
+  and reasoning effort in the composer.
+- **Team** opens a coordinator. Describe a goal, review the proposed tasks,
+  then choose **Approve & start** to dispatch workers. **Team settings**
+  opens Profiles for coordinator and worker configuration.
 
 ### Workspace profile
 
-The profile selector in the top bar controls which profile is used for the
-workspace. The choice is persisted in:
+Workspace profile selection is persisted in:
 
 ```text
 <workspace>/.conclave/config.yaml
 workspace_profile: default
 ```
 
-It is used by Build, Conclave and Board queue tasks. Switching is blocked while
-an agent, Conclave run or queue is active.
+It is used by Chat, Team and Board queue tasks. Switching is blocked while
+an agent, team run or queue is active.
 
 ## Chat
 
@@ -104,15 +100,22 @@ Panels are rendered at the end of the conversation in chronological order.
 
 ## Sessions
 
-The sidebar lists sessions for the workspace.
+Chat and Team each remember the last conversation you opened in the workspace.
+Switching between them keeps their transcripts and draft text separate. Unsent
+text lives in browser memory. The first message saves a new session to disk.
+After a server restart, each section falls back to its most recently updated
+saved conversation. Existing `/chat/` and `/conclave/` links remain valid.
 
-- **New chat** creates a Build session.
-- Selecting a session switches the workspace's active session.
-- **Delete chat** deletes the selected session after confirmation.
-- Deleting the active session creates a new empty Build session.
-- Session switching and deletion are blocked while an agent is running.
+**History** filters conversations by **All**, **Chat** or **Team**. Older
+sessions with both transcripts appear as two **Linked** entries. They share
+one storage record, so the drawer disables independent rename and deletion.
 
-Mode, session and view are encoded in the URL, so a reload restores them.
+Choose **Send to Team** on a Chat prompt or answer to copy just that message
+into an editable team draft. Review it before sending. **Open source chat**
+returns to the original conversation.
+
+All clients share one active conversation per workspace. Wait for the agent
+to finish or pause a running team before switching conversations.
 
 ## Board
 
@@ -157,9 +160,9 @@ answered or deleted.
 The task detail modal has a **Result** tab. Each successful worker attempt
 creates a result version containing the final assistant report.
 
-The Conclave master normally approves or rejects results automatically. If a
-failed run needs to be resumed, Chat shows **Retry master review**. It adopts
-orphaned Review tasks and reruns the master review without reopening completed
+The coordinator normally approves or rejects results automatically. If a
+failed run needs to be resumed, Team shows **Retry review**. It adopts
+orphaned Review tasks and reruns the review without reopening completed
 work.
 
 The same actions remain available manually:
@@ -171,21 +174,22 @@ The same actions remain available manually:
 
 ### Plan approval
 
-When Conclave has a pending plan, the board shows a banner:
+For an inactive conversation, choose **Open team session** on the board to
+review the plan. For the active team session, the board shows a banner:
 
 ```text
-Conclave plan awaiting approval
+Team plan awaiting approval
 ```
 
 Click **Approve & start** to move planned backlog tasks to Ready and start the
-queue. If the master is still finishing its response, the button is disabled and
-shows **Master is finishing…**.
+queue. If the coordinator is still finishing its response, the button is disabled
+and shows **Coordinator is finishing…**.
 
 ### Queue
 
 - **Start queue** starts worker scheduling.
 - **Pause queue** cancels active workers and returns them to Ready.
-- When a Conclave run is paused, **Start queue** behaves as **Resume run**.
+- When the active team run is paused, **Start queue** behaves as **Resume run**.
 
 ## Questions
 
@@ -194,7 +198,7 @@ Questions are displayed as board-like columns:
 | Column | Meaning |
 |---|---|
 | **Needs answer** | Waiting for a human or pending answer |
-| **Master review** | Pending master review |
+| **Coordinator review** | Pending coordinator review |
 | **Answered by me** | Answered by the user |
 | **Answered by AI** | Answered by a non-human actor |
 
@@ -275,7 +279,7 @@ The frontend treats the server as authoritative:
 - streamed deltas update the visible chat for responsiveness.
 
 This means a browser reload during an agent run should restore the session,
-mode, messages, Conclave plan and running status.
+mode, messages, team plan and running status.
 
 ## Developer workflow
 
