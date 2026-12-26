@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/session/new", s.newSession)
 	mux.HandleFunc("/api/sessions/open", s.openSession)
 	mux.HandleFunc("/api/session/delete", s.deleteSession)
+	mux.HandleFunc("/api/session/rename", s.renameSession)
 	mux.HandleFunc("/api/compact", s.compact)
 	mux.HandleFunc("/api/conclave/action", s.conclaveAction)
 	mux.HandleFunc("/api/config", s.configGet)

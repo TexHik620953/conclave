@@ -22,15 +22,18 @@ const totals = computed(() => {
 
 onMounted(load)
 watch(tab, load)
+let requestVersion = 0
 async function load() {
   if (!store.workspace) return
+  const version = ++requestVersion
   loading.value = true
   try {
     const data = await api.usage(store.workspace.id, tab.value)
+    if (version !== requestVersion) return
     if (tab.value === 'models') models.value = data.models || []
     else { sessions.value = data.sessions || []; titles.value = data.titles || {} }
   } catch (e) { toast(e.message, 'error') }
-  finally { loading.value = false }
+  finally { if (version === requestVersion) loading.value = false }
 }
 function fmt(n) {
   n = n || 0

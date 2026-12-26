@@ -104,7 +104,9 @@ CREATE TABLE IF NOT EXISTS events (
 }
 
 func (s *Store) SaveSession(ctx context.Context, sess *domain.Session) error {
-	sess.UpdatedAt = time.Now()
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = time.Now()
+	}
 	data, err := json.Marshal(sess)
 	if err != nil {
 		return err

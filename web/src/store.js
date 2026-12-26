@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { api, connectEvents, connectGlobalEvents } from './api'
+import { api, connectEvents } from './api.js'
 
 export const store = reactive({
   workspace: null,
@@ -24,6 +24,7 @@ export const store = reactive({
   requestStartedAt: 0,
   lastEventAt: 0,
   lastError: '',
+  pendingQuestion: null,
   toasts: [],
   connected: false,
   logs: [],
@@ -47,14 +48,9 @@ function armWatchdog() {
   clearWatchdog()
   store._watchdog = setTimeout(async () => {
     if (!store.busy) return
-    const elapsed = Math.max(1, Math.round((Date.now() - (store.requestStartedAt || Date.now())) / 1000))
-    store.busy = false
-    store.phase = ''
-    store.lastError = `No activity from the provider for 90s (elapsed ${elapsed}s). The request was cancelled.`
-    toast('request timed out', 'error')
-    try { await api.cancel(store.workspace.id) } catch {}
-    try { await refreshState(true) } catch {}
-  }, 30 * 60 * 1000) // server-side provider timeouts are authoritative; this is only a last-resort UI guard
+    // Recover a missed terminal event without cancelling work on the server.
+    try { await refreshState(false) } catch { if (store.busy) armWatchdog() }
+  }, 15000)
 }
 
 function messageToChat(m, index) {
@@ -73,7 +69,7 @@ export function syncChat() {
   const toolMap = new Map()
   messages.forEach((m, index) => {
     const simple = messageToChat(m, index)
-    if (simple) { out.push(simple); return }
+    if (simple) out.push(simple)
     if (m.role === 'assistant') {
       for (const tc of (m.tool_calls || [])) {
         const entry = { kind: 'tool', id: tc.id, name: tc.name, args: tc.arguments || '', content: '', status: 'running' }
@@ -90,7 +86,20 @@ export function syncChat() {
   store.ledger = store.state.session.ledger || { by_model: {}, by_agent: {} }
 }
 
+export const chatDrafts = reactive(new Map())
+let workspaceVersion = 0
+let stateVersion = 0
+let boardVersion = 0
+
 export function applyPayload(payload, resetChat = true) {
+  if (payload.workspace.id !== store.workspace?.id) return
+  stateVersion++
+  if (store.state?.session?.id !== payload.state?.session?.id ||
+      store.state?.session?.mode !== payload.state?.session?.mode) {
+    store.lastError = ''
+    store.pendingQuestion = null
+    resetChat = true
+  }
   store.workspace = payload.workspace
   store.state = payload.state
   store.models = payload.models || []
@@ -102,28 +111,48 @@ export function applyPayload(payload, resetChat = true) {
   store.counters = payload.counters || store.counters
   store.conclave = payload.conclave || null
   store.ledger = payload.state?.session?.ledger || store.ledger
-  if (resetChat) syncChat()
+  if (resetChat || (store.busy && !payload.state?.busy)) syncChat()
   store.busy = !!payload.state?.busy
+  if (store.busy) armWatchdog()
+  else { clearWatchdog(); store.phase = ''; store.requestStartedAt = 0 }
   if (store.busy && !store.requestStartedAt) store.requestStartedAt = Date.now()
 }
 
 export async function openWorkspace(path, create) {
+  const version = ++workspaceVersion
   const payload = await api.openWorkspace(path, create)
+  if (version !== workspaceVersion) return
+  closeWorkspace()
+  store.workspace = payload.workspace
   applyPayload(payload, true)
-  const recent = JSON.parse(localStorage.getItem('conclave.recent') || '[]')
-  localStorage.setItem('conclave.recent', JSON.stringify([path, ...recent.filter(p => p !== path)].slice(0, 8)))
-  if (store._disconnect) store._disconnect()
-  store.connected = true
-  store._disconnect = connectEvents(store.workspace.id, handleEvent)
+  let opened = false
+  store._disconnect = connectEvents(store.workspace.id, handleEvent, connected => {
+    store.connected = connected
+    if (connected && (opened || store.busy)) refreshState(false).catch(() => {})
+    if (connected) opened = true
+  })
   return payload
 }
 
 export function closeWorkspace() {
+  workspaceVersion++
+  stateVersion++
+  boardVersion++
+  clearWatchdog()
   if (store._disconnect) store._disconnect()
   store._disconnect = null
   store.workspace = null
+  store.view = 'chat'
   store.state = null
   store.chat = []
+  store.sessions = []
+  store.board = { tasks: [], project: null, queue: { running: false, active: 0 } }
+  store.logsOpen = false
+  store.requestStartedAt = 0
+  store.lastError = ''
+  store.pendingQuestion = null
+  store.openTaskId = ''
+  store.openQuestionId = ''
   store.busy = false
   store.phase = ''
   store.connected = false
@@ -131,12 +160,16 @@ export function closeWorkspace() {
 
 export async function refreshState(resetChat = false) {
   if (!store.workspace) return
-  applyPayload(await api.state(store.workspace.id), resetChat)
+  const version = ++stateVersion
+  const payload = await api.state(store.workspace.id)
+  if (version === stateVersion) applyPayload(payload, resetChat)
 }
 
 export async function refreshBoard() {
   if (!store.workspace) return
+  const version = ++boardVersion
   const data = await api.board(store.workspace.id)
+  if (version !== boardVersion) return
   data.tasks = data.tasks || []
   store.board = data
 }
@@ -149,20 +182,38 @@ export async function sendMessage(text) {
   store.requestStartedAt = Date.now()
   store.lastEventAt = Date.now()
   armWatchdog()
+  const pending = { kind: 'user', content: text }
+  store.chat.push(pending)
+  const version = workspaceVersion
   try { await api.send(store.workspace.id, text) }
-  catch (e) { clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message; toast(e.message, 'error') }
+  catch (e) {
+    if (version !== workspaceVersion) return
+    const index = store.chat.indexOf(pending)
+    if (index >= 0) store.chat.splice(index, 1)
+    clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message
+    await refreshState(true).catch(() => {})
+    return false
+  }
 }
 
 function streamEntry(agentId) {
   return store.chat.findIndex(e => e.kind === 'assistant' && e.agentId === agentId && e.streaming)
 }
 
+export function modelErrorMessage(text = '') {
+  if (/(?:127\.0\.0\.1|localhost|\[::1\]):11434\b/i.test(text) && /connection refused|actively refused|ECONNREFUSED/i.test(text)) {
+    return 'Cannot reach Ollama on port 11434. Start Ollama on the Conclave server, then retry.'
+  }
+  return text
+}
+
 function isCancellation(text = '') {
   const t = String(text).toLowerCase()
-  return t.includes('context canceled') || t.includes('context cancelled') || t.includes('context deadline exceeded')
+  return t.includes('context canceled') || t.includes('context cancelled')
 }
 
 function handleEvent(ev) {
+  if (!ev.agent_id && ev.type?.startsWith('assistant.')) ev.agent_id = 'main'
   store.lastEventAt = Date.now()
   if (store.busy) armWatchdog()
   const chatAgent = !ev.agent_id || ['main', 'master', 'master-review'].includes(ev.agent_id)
@@ -219,6 +270,7 @@ function handleEvent(ev) {
     case 'usage.updated': {
       const r = ev.payload
       if (r && r.provider) {
+        store.ledger.by_model ??= {}
         const key = r.provider + '/' + r.model
         const m = store.ledger.by_model[key] || { provider: r.provider, model: r.model, input_tokens: 0, output_tokens: 0, requests: 0 }
         m.input_tokens += r.input_tokens || 0; m.output_tokens += r.output_tokens || 0; m.requests += r.requests || 0
@@ -228,22 +280,30 @@ function handleEvent(ev) {
       break
     }
     case 'agent.started':
+      if (ev.agent_id === 'main') { store.busy = true; armWatchdog() }
       if (ev.agent_id === 'master' || ev.agent_id === 'master-review') { store.busy = true; store.phase = 'master is thinking…'; store.requestStartedAt = Date.now(); armWatchdog() }
       break
     case 'agent.finished':
-      if (!ev.agent_id || ['main', 'master', 'master-review'].includes(ev.agent_id)) { clearWatchdog(); store.busy = false; store.phase = ''; setTimeout(() => refreshState(true), 150) }
+      if (ev.agent_id === 'master' || ev.agent_id === 'master-review') refreshState(true).catch(() => {})
+      break
+    case 'workspace.finished':
+      store.pendingQuestion = null
+      if (ev.text && !isCancellation(ev.text)) store.lastError = ev.text
+      refreshState(true).catch(() => { if (store.busy) armWatchdog() })
       break
     case 'agent.error':
+      if (ev.agent_id === 'main') break // wait for the saved turn
       if (!ev.agent_id || ['main', 'master', 'master-review'].includes(ev.agent_id)) {
-        clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(ev.text || 'agent error', 'error'); setTimeout(() => refreshState(true), 400)
+        clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); setTimeout(() => refreshState(true), 400)
       }
       break
     case 'agent.cancelled':
       break
     case 'session.error':
+      break // workspace.finished follows after persistence and releases the composer
     case 'run.error':
       if (isCancellation(ev.text)) { clearWatchdog(); store.busy = false; store.phase = ''; break }
-      clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(ev.text || 'agent error', 'error'); setTimeout(() => refreshState(true), 400)
+      clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); setTimeout(() => refreshState(true), 400)
       break
     case 'queue.changed':
       refreshState(false).catch(() => {})
@@ -256,9 +316,17 @@ function handleEvent(ev) {
       refreshState(false).catch(() => {})
       break
     case 'question.created':
+      if (ev.session_id && ev.session_id === store.state?.session?.id) {
+        store.pendingQuestion = { id: ev.payload?.id || '', title: ev.text || ev.payload?.title || 'Agent needs input' }
+      }
+      refreshState(false).catch(() => {})
+      break
     case 'question.escalated':
+      refreshState(false).catch(() => {})
+      break
     case 'question.answered':
     case 'question.deleted':
+      if (!ev.payload?.id || !store.pendingQuestion || ev.payload.id === store.pendingQuestion.id) store.pendingQuestion = null
       refreshState(false).catch(() => {})
       break
     case 'plan.ready':
@@ -277,9 +345,9 @@ function handleEvent(ev) {
 
 export async function cancelRequest() {
   if (!store.workspace) return
-  clearWatchdog()
-  try { await api.cancel(store.workspace.id) } catch (e) { toast(e.message, 'error') }
-  store.busy = false; store.phase = ''; toast('request cancelled')
+  store.phase = 'Stopping…'
+  try { await api.cancel(store.workspace.id) } catch (e) { toast(e.message, 'error'); return }
+  await refreshState(true).catch(() => {})
 }
 
 export async function continueChat() {
@@ -313,7 +381,13 @@ export async function forkAt(index) {
 }
 
 export async function switchMode(mode) {
-  try { applyPayload(await api.setMode(store.workspace.id, mode), false); toast('mode: ' + mode) } catch (e) { toast(e.message, 'error') }
+  const version = workspaceVersion
+  try {
+    const payload = await api.setMode(store.workspace.id, mode)
+    if (version !== workspaceVersion) return false
+    applyPayload(payload, false)
+    return true
+  } catch (e) { toast(e.message, 'error'); return false }
 }
 export async function switchModel(model) {
   try { applyPayload(await api.setModel(store.workspace.id, model), false); toast('model: ' + model) } catch (e) { toast(e.message, 'error') }
@@ -325,17 +399,58 @@ export async function switchEffort(effort) {
   try { applyPayload(await api.setEffort(store.workspace.id, effort), false) } catch (e) { toast(e.message, 'error') }
 }
 export async function switchPlanOnly(value) {
-  try { applyPayload(await api.setPlanOnly(store.workspace.id, value), false) } catch (e) { toast(e.message, 'error') }
+  try { applyPayload(await api.setPlanOnly(store.workspace.id, value), false); return true }
+  catch (e) { toast(e.message, 'error'); return false }
 }
 export async function newSession() {
-  try { applyPayload(await api.newSession(store.workspace.id), true); store.view = 'chat'; toast('new session') } catch (e) { toast(e.message, 'error') }
+  const session = store.state?.session
+  // An unsent draft already is a new chat: keep its id and input instead of
+  // minting another empty session.
+  const draft = session && !store.sessions.some(s => s.id === session.id) &&
+    !(session.messages?.length) && !(session.conclave_messages?.length)
+  if (draft) {
+    window.dispatchEvent(new CustomEvent('conclave-focus-composer'))
+    return
+  }
+  const version = workspaceVersion
+  try {
+    const payload = await api.newSession(store.workspace.id)
+    if (version === workspaceVersion) applyPayload(payload, true)
+  } catch (e) { toast(e.message, 'error') }
 }
 export async function openSession(id) {
-  try { applyPayload(await api.openSession(store.workspace.id, id), true); toast('session opened') } catch (e) { toast(e.message, 'error') }
+  try {
+    const version = workspaceVersion
+    const payload = await api.openSession(store.workspace.id, id)
+    if (version !== workspaceVersion || payload?.missing) return false
+    applyPayload(payload, true)
+    return true
+  } catch (e) {
+    // A route can point at a draft that vanished after a server restart.
+    if (!/not found/i.test(e.message)) toast(e.message, 'error')
+    return false
+  }
+}
+export async function renameSession(id, title) {
+  if (!id || !title.trim()) return false
+  try {
+    applyPayload(await api.renameSession(store.workspace.id, id, title.trim()), false)
+    return true
+  } catch (e) {
+    // A draft chat that was never sent lives only in server memory; falling
+    // back to the previous session is expected after a restart.
+    if (!/not found/i.test(e.message)) toast(e.message, 'error')
+    return false
+  }
 }
 export async function deleteSession(id) {
   if (!id) return false
-  try { applyPayload(await api.deleteSession(store.workspace.id, id), true); return true }
+  try {
+    const key = `${store.workspace.id}:${id}`
+    applyPayload(await api.deleteSession(store.workspace.id, id), true)
+    for (const mode of ['build', 'conclave']) chatDrafts.delete(`${key}:${mode}`)
+    return true
+  }
   catch (e) { toast(e.message, 'error'); return false }
 }
 export async function compactSession() {
@@ -354,4 +469,3 @@ export async function openLogs() {
 export async function conclaveAction(action) {
   try { applyPayload(await api.conclave(store.workspace.id, action), false); toast('conclave: ' + action) } catch (e) { toast(e.message, 'error') }
 }
-export { connectGlobalEvents }

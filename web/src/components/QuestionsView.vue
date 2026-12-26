@@ -1,7 +1,8 @@
 <script setup>
+import { CircleCheck } from '@lucide/vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
-import { store, toast } from '../store'
+import { openSession, store, toast } from '../store'
 
 const sets = ref([])
 const loading = ref(false)
@@ -34,6 +35,16 @@ async function load() {
   finally { loading.value = false }
 }
 
+function sourceSession(set) {
+  return set.session_id ? store.sessions.find(s => s.id === set.session_id) : null
+}
+async function openConversation(set) {
+  if (await openSession(set.session_id)) store.view = 'chat'
+}
+function openTask(set) {
+  store.openTaskId = set.task_id
+  store.view = 'board'
+}
 function answeredByAI(set) {
   const by = String(set.answered_by || '').toLowerCase()
   return !!by && by !== 'human' && by !== 'user'
@@ -114,7 +125,12 @@ const total = computed(() => sets.value.length)
       <button class="btn small ghost" :disabled="loading" @click="load">Refresh</button>
     </header>
 
-    <div class="questions-board">
+    <div v-if="!total && !loading" class="agents-empty">
+      <CircleCheck/>
+      <h3>No questions yet</h3>
+      <p>When an agent needs your input, you can answer here.</p>
+    </div>
+    <div v-else class="questions-board">
       <section v-for="col in columns" :key="col.key" class="question-column">
         <header class="question-column-head">
           <span>{{ col.label }}</span>
@@ -130,6 +146,12 @@ const total = computed(() => sets.value.length)
               <button class="question-delete" @click.stop="removeSet(s)">{{ deleteArmed === s.id ? 'Confirm delete' : 'Delete' }}</button>
             </div>
             <div v-if="open === s.id" class="question-body">
+              <div v-if="sourceSession(s) || s.task_id || s.agent_id" class="question-source">
+                <span v-if="sourceSession(s)">{{ sourceSession(s).mode === 'conclave' ? 'Conclave' : 'Chat' }} ? {{ sourceSession(s).title }}</span>
+                <span v-else-if="s.agent_id">Agent {{ s.agent_id }}</span>
+                <button v-if="sourceSession(s)" class="btn small ghost" @click="openConversation(s)">Open conversation</button>
+                <button v-if="s.task_id" class="btn small ghost" @click="openTask(s)">Open board task</button>
+              </div>
               <div v-if="s.task_context" class="question-context"><span>Task context</span><pre>{{ s.task_context }}</pre></div>
               <div v-if="s.agent_context" class="question-context"><span>Agent context</span><pre>{{ s.agent_context }}</pre></div>
 

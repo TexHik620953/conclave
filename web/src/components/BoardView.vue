@@ -1,9 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { ChevronLeft, ChevronRight, MessageSquare } from '@lucide/vue'
 import { api } from '../api'
-import hljs from 'highlight.js'
-import DOMPurify from 'dompurify'
-import { store, toast, refreshBoard, refreshState, conclaveAction } from '../store'
+import { highlight } from '../highlight'
+import { store, toast, refreshBoard, refreshState, conclaveAction, openSession } from '../store'
 
 const columns = [
   ['backlog', 'Backlog'],
@@ -15,6 +15,23 @@ const columns = [
   ['done', 'Done'],
 ]
 const search = ref('')
+const lanes = ref(null)
+const canScrollLeft = ref(false)
+const canScrollRight = ref(false)
+function measureLanes() {
+  const el = lanes.value
+  if (!el) return
+  canScrollLeft.value = el.scrollLeft > 1
+  canScrollRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+}
+const laneObserver = new ResizeObserver(measureLanes)
+onMounted(() => laneObserver.observe(lanes.value))
+onBeforeUnmount(() => laneObserver.disconnect())
+function shiftLanes(direction) {
+  const el = lanes.value
+  const step = el.children[1].offsetLeft - el.children[0].offsetLeft
+  el.scrollBy({ left: direction * step })
+}
 const infoHover = ref(false)
 const infoPinned = ref(false)
 const showInfo = computed(() => infoHover.value || infoPinned.value)
@@ -207,6 +224,12 @@ async function queue(action) {
   } catch (e) { toast(e.message, 'error') }
 }
 const detailTask = computed(() => detail.value?.task)
+const originSession = computed(() => detailTask.value?.origin_session_id ? store.sessions.find(s => s.id === detailTask.value.origin_session_id) : null)
+async function openOrigin() {
+  const id = detailTask.value?.origin_session_id
+  if (!id) return
+  if (await openSession(id)) { closeDetail(); store.view = 'chat' }
+}
 const results = computed(() => detail.value?.results || [])
 const pendingResult = computed(() => results.value.find(r => r.verdict === 'pending') || null)
 
@@ -229,15 +252,6 @@ function detectLanguage(name, args, content) {
   if (t.startsWith('{') || t.startsWith('[')) return 'json'
   return ''
 }
-function highlight(content, lang) {
-  const code = content || ''
-  try {
-    const out = lang && hljs.getLanguage(lang)
-      ? hljs.highlight(code, { language: lang }).value
-      : hljs.highlightAuto(code).value
-    return DOMPurify.sanitize(out)
-  } catch { return DOMPurify.sanitize(code) }
-}
 const groupedLogs = computed(() => {
   const out = []
   for (let i = 0; i < logs.value.length; i++) {
@@ -259,16 +273,7 @@ const groupedLogs = computed(() => {
 })
 const stats = computed(() => {
   const tasks = store.board.tasks || []
-  const out = { total: tasks.length, ready: 0, active: 0, planning: 0, review: 0, blocked: 0, done: 0 }
-  for (const t of tasks) {
-    if (t.status === 'ready') out.ready++
-    else if (t.status === 'claimed' || t.status === 'in_progress') out.active++
-    else if (t.status === 'needs_planning') out.planning++
-    else if (t.status === 'review') out.review++
-    else if (t.status === 'blocked') out.blocked++
-    else if (t.status === 'done') out.done++
-  }
-  return out
+  return { total: tasks.length, done: tasks.filter(t => t.status === 'done').length }
 })
 </script>
 
@@ -278,16 +283,14 @@ const stats = computed(() => {
       <div class="board-title-block">
         <div>
           <h2>Project board</h2>
-          <p>{{ store.board.project?.key }} · {{ store.board.project?.name }}</p>
+          <div class="lane-controls" v-if="canScrollLeft || canScrollRight">
+            <button class="icon-btn" aria-label="Previous column" :disabled="!canScrollLeft" @click="shiftLanes(-1)"><ChevronLeft/></button>
+            <button class="icon-btn" aria-label="Next column" :disabled="!canScrollRight" @click="shiftLanes(1)"><ChevronRight/></button>
+          </div>
         </div>
         <div class="board-stats">
-          <span><b>{{ stats.total }}</b> total</span>
-          <span class="ready"><b>{{ stats.ready }}</b> ready</span>
-          <span class="active"><b>{{ stats.active }}</b> active</span>
-          <span class="review"><b>{{ stats.review }}</b> review</span>
-          <span class="planning"><b>{{ stats.planning }}</b> planning</span>
-          <span class="blocked"><b>{{ stats.blocked }}</b> blocked</span>
-          <span class="done"><b>{{ stats.done }}</b> done</span>
+          {{ stats.done }} of {{ stats.total }} completed
+          <progress v-if="stats.total" :max="stats.total" :value="stats.done" aria-label="Completed tasks"/>
         </div>
       </div>
       <div class="board-actions">
@@ -335,13 +338,13 @@ const stats = computed(() => {
       <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Master is finishing…' : 'Approve & start' }}</button>
     </div>
 
-    <div class="board-columns">
+    <div ref="lanes" class="board-columns" @scroll="measureLanes">
       <div v-for="[key, label] in columns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key }]" @dragover="dragOver(key, $event)" @dragleave="dragOverStatus = ''" @drop="drop(key, $event)">
         <div class="column-head">
           <span>{{ label }}</span><span class="count">{{ tasksFor(key).length }}</span>
         </div>
         <div class="column-body">
-          <article v-for="task in tasksFor(key)" :key="task.id" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
+          <article v-for="task in tasksFor(key)" :key="task.id" tabindex="0" @keydown.enter.self="openDetail(task)" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
             <div class="task-top">
               <span class="task-id">{{ task.id }}</span>
               <span class="chip p">P{{ task.priority }}</span>
@@ -364,15 +367,14 @@ const stats = computed(() => {
               <span v-if="task.branch" class="branch">branch</span>
             </div>
           </article>
-          <button v-if="!tasksFor(key).length && key !== 'blocked' && key !== 'done'" class="column-empty" @click="openNew(key === 'ready' ? 'ready' : 'backlog')">
-            <span>＋</span><span>Create {{ label.toLowerCase() }} task</span>
+          <button v-if="!search && ['backlog','ready'].includes(key)" class="column-empty" @click="openNew(key)">
+            <span>＋</span><span>Add task</span>
           </button>
-          <div v-else-if="!tasksFor(key).length" class="column-empty">No tasks</div>
+          <div v-else-if="!tasksFor(key).length" class="column-placeholder">{{ search ? 'No matches' : 'No tasks' }}</div>
         </div>
       </div>
     </div>
 
-    <button class="task-fab" title="Create a new task" @click="openNew('backlog')">＋</button>
 
     <div v-if="formOpen" class="modal-backdrop" @click.self="formOpen = false">
       <div class="modal wide task-modal">
@@ -549,6 +551,10 @@ const stats = computed(() => {
                   {{ b.kind === 'question' ? 'Question: ' + b.ref_id : b.ref_id }}
                 </button>
               </div>
+            </div>
+            <div v-if="originSession" class="side-block">
+              <span class="side-label">Origin</span>
+              <button class="origin-link" @click="openOrigin"><MessageSquare/>{{ originSession.mode === 'conclave' ? 'Conclave' : 'Chat' }} ? {{ originSession.title }}</button>
             </div>
             <div v-if="detailTask.branch || detailTask.commit" class="side-block">
               <span class="side-label">Execution</span>

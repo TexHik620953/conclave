@@ -1,4 +1,5 @@
 <script setup>
+import { Bot } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { store, toast } from '../store'
@@ -15,7 +16,7 @@ onMounted(() => {
 onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 
 async function load() {
-  if (!store.workspace) return
+  if (!store.workspace || loading.value || document.hidden) return
   loading.value = true
   try {
     agents.value = (await api.agents(store.workspace.id)).agents || []
@@ -127,9 +128,10 @@ const count = computed(() => agents.value.length)
     </div>
 
     <div v-else class="agents-empty">
-      <div class="empty-mark">◎</div>
+      <Bot/>
       <h3>No agents running</h3>
       <p>Start the board queue or send a prompt to see live agents here.</p>
+      <button class="btn" @click="store.view = 'board'">Open board</button>
     </div>
   </section>
 </template>

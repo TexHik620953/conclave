@@ -60,6 +60,7 @@ export const api = {
   newSession: (id) => request('/api/session/new', { method: 'POST', body: JSON.stringify({ id }) }),
   openSession: (id, sessionId) => request('/api/sessions/open', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId }) }),
   deleteSession: (id, sessionId) => request('/api/session/delete', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId }) }),
+  renameSession: (id, sessionId, title) => request('/api/session/rename', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId, title }) }),
   compact: (id) => request('/api/compact', { method: 'POST', body: JSON.stringify({ id }) }),
   providers: (id) => request('/api/providers?id=' + encodeURIComponent(id)),
   addProvider: (id, payload) => request('/api/providers', { method: 'POST', body: JSON.stringify({ id, ...payload }) }),
@@ -77,36 +78,35 @@ export const api = {
   conclave: (id, action) => request('/api/conclave/action', { method: 'POST', body: JSON.stringify({ id, action }) }),
 }
 
-export function connectGlobalEvents(handlers) {
+function subscribe(path, handlers, onStatus) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = `${proto}://${location.host}/ws/global`
+  const url = `${proto}://${location.host}${path}`
   let closed = false
   let ws
+  let retry
   const connect = () => {
     if (closed) return
     ws = new WebSocket(url)
-    ws.onmessage = (e) => { try { handlers(JSON.parse(e.data)) } catch (err) { console.error(err) } }
-    ws.onclose = () => { if (!closed) setTimeout(connect, 1200) }
-    ws.onerror = () => { try { ws.close() } catch {} }
-  }
-  connect()
-  return () => { closed = true; try { ws.close() } catch {} }
-}
-
-export function connectEvents(id, handlers) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = `${proto}://${location.host}/ws?id=${encodeURIComponent(id)}`
-  let closed = false
-  let ws
-  const connect = () => {
-    if (closed) return
-    ws = new WebSocket(url)
-    ws.onmessage = (e) => {
+    ws.onopen = () => { if (!closed) onStatus?.(true) }
+    ws.onmessage = e => {
+      if (closed) return
       try { handlers(JSON.parse(e.data)) } catch (err) { console.error(err) }
     }
-    ws.onclose = () => { if (!closed) setTimeout(connect, 1200) }
+    ws.onclose = () => {
+      if (closed) return
+      onStatus?.(false)
+      retry = setTimeout(connect, 1200)
+    }
     ws.onerror = () => { try { ws.close() } catch {} }
   }
   connect()
-  return () => { closed = true; try { ws.close() } catch {} }
+  return () => { closed = true; clearTimeout(retry); ws.close() }
+}
+
+export function connectGlobalEvents(handlers) {
+  return subscribe('/ws/global', handlers)
+}
+
+export function connectEvents(id, handlers, onStatus) {
+  return subscribe(`/ws?id=${encodeURIComponent(id)}`, handlers, onStatus)
 }

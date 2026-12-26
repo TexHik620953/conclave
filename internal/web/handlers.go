@@ -26,6 +26,7 @@ import (
 )
 
 type postReq struct {
+	Title     string          `json:"title"`
 	ID        string          `json:"id"`
 	Text      string          `json:"text"`
 	Value     string          `json:"value"`
@@ -111,6 +112,11 @@ func (s *Server) openWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
+func workspaceID(path string) string {
+	sum := sha1.Sum([]byte(path))
+	return "ws_" + hex.EncodeToString(sum[:8])
+}
+
 func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 	s.mu.Lock()
 	for _, ws := range s.workspaces {
@@ -127,8 +133,7 @@ func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha1.Sum([]byte(path))
-	ws := &workspace{ID: "ws_" + hex.EncodeToString(sum[:8]), Path: path, App: a, agents: map[string]*AgentInfo{}}
+	ws := &workspace{ID: workspaceID(path), Path: path, App: a, agents: map[string]*AgentInfo{}}
 
 	s.mu.Lock()
 	for _, existing := range s.workspaces {
@@ -177,7 +182,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	}
 	p := map[string]any{
 		"counters":  map[string]any{"board": open, "questions": qcount, "agents": agents},
-		"workspace": map[string]any{"id": ws.ID, "path": ws.Path, "project": project},
+		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project},
 		"state":     st, "models": models, "providers": ws.App.Providers(),
 		"sessions": sessions, "profile": ws.App.ProfileConfig(),
 		"profile_name": ws.App.ProfileName(), "profiles": ws.App.ProfileNames(),
@@ -211,21 +216,30 @@ func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspa
 	return ws, req, true
 }
 
-func (s *Server) runWorkspaceTask(ws *workspace, fn func(context.Context) error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+func (s *Server) runWorkspaceTask(w http.ResponseWriter, ws *workspace, fn func(context.Context) error) {
 	ws.mu.Lock()
 	if ws.cancel != nil {
-		ws.cancel()
+		ws.mu.Unlock()
+		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	ws.cancel = cancel
 	ws.mu.Unlock()
 	go func() {
 		started := time.Now()
-		defer func() { cancel(); ws.mu.Lock(); ws.cancel = nil; ws.mu.Unlock() }()
+		defer cancel()
+		var failure string
 		if err := fn(ctx); err != nil {
+			failure = err.Error()
 			s.logf("workspace task error: workspace=%s duration=%s error=%v", ws.Path, time.Since(started).Round(time.Millisecond), err)
 		}
+		ws.mu.Lock()
+		ws.cancel = nil
+		ws.App.Bus().Publish(domain.Event{Type: "workspace.finished", Text: failure, Time: time.Now()})
+		ws.mu.Unlock()
 	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
 func (s *Server) message(w http.ResponseWriter, r *http.Request) {
@@ -247,8 +261,7 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logf("message start: workspace=%s session=%s model=%s chars=%d", ws.Path, st.Session.ID, st.Session.Model, len(req.Text))
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.Send(ctx, req.Text) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.Send(ctx, req.Text) })
 }
 
 func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
@@ -284,8 +297,7 @@ func (s *Server) regenerate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.RegenerateAt(ctx, req.Index) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.RegenerateAt(ctx, req.Index) })
 }
 
 func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
@@ -297,8 +309,7 @@ func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.Continue(ctx) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.Continue(ctx) })
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +320,6 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	ws.mu.Lock()
 	if ws.cancel != nil {
 		ws.cancel()
-		ws.cancel = nil
 	}
 	ws.mu.Unlock()
 	if ws.App.Conclave().Running() {
@@ -400,7 +410,19 @@ func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := ws.App.NewSession(); err != nil {
+	if err := ws.App.NewConversation(); err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
+	ws, req, ok := s.postWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if err := ws.App.RenameSession(r.Context(), req.SessionID, req.Title); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -413,6 +435,11 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := ws.App.OpenSession(r.Context(), req.SessionID); err != nil {
+		// A stale bookmark is a normal client state, not a console-level error.
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeJSON(w, http.StatusOK, map[string]any{"missing": true})
+			return
+		}
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -1153,6 +1180,12 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 	if ws == nil {
+		for _, rec := range s.registry.list() {
+			if workspaceID(rec.Path) == ident {
+				ident = rec.Path
+				break
+			}
+		}
 		s.registry.remove(ident)
 		s.logf("workspace forgotten: %s", ident)
 		writeJSON(w, http.StatusOK, map[string]any{"forgotten": true})
@@ -1182,6 +1215,8 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(records))
 	for _, rec := range records {
 		item := map[string]any{"path": rec.Path, "name": rec.Name, "key": rec.Key, "last_opened": rec.LastOpened, "exists": rec.Exists, "active": false, "state": "idle", "running_agents": 0, "open_tasks": 0, "pending_questions": 0}
+		item["id"] = workspaceID(rec.Path)
+		item["slug"] = rec.Slug
 		if ws := byPath[rec.Path]; ws != nil {
 			st := ws.App.State()
 			open, _ := ws.App.Tracker().CountOpen(context.Background())
@@ -1198,7 +1233,6 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 			if st.Busy && agents == 0 {
 				agents = 1
 			}
-			item["id"] = ws.ID
 			item["active"], item["state"], item["running_agents"], item["open_tasks"], item["pending_questions"] = active, state, agents, open, q
 		}
 		out = append(out, item)
