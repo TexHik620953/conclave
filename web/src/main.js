@@ -3,7 +3,6 @@ import App from './App.vue'
 import '@fontsource-variable/inter'
 import './tokens.css'
 import './base.css'
-import './style.css'
 import './primitives.css'
 import './features.css'
 
