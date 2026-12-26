@@ -73,7 +73,7 @@ async function forget() {
   const ws = removing.value
   busy.value = ws.id
   try {
-    await api.clearWorkspace(ws.id, 'forget')
+    await api.forgetWorkspace(ws.id)
     if (pins.value.includes(ws.id)) pin(ws.id)
     confirm.value.close()
     emit('refresh')

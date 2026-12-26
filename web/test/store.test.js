@@ -11,19 +11,19 @@ test('API commands carry one-time operation ids and session versions', async () 
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
   }
   try {
-    await api.setMode('ws_1', 'build')
+    await api.setModel('ws_1', 'fake/model', { id: 'ses_1', mode: 'build', session_version: 'v1' })
     await api.send('ws_1', 'hello', { id: 'ses_1', mode: 'build', session_version: 'v1' })
     await api.deleteTask('ws_1', 'T-1')
   } finally {
     globalThis.fetch = originalFetch
   }
   assert.ok(seen[0].body.operation_id)
-  assert.equal(seen[1].body.session_version, 'v1')
+  assert.equal(seen[0].body.session_version, 'v1')
+  assert.equal(seen[0].body.model, 'fake/model')
   assert.ok(seen[1].body.operation_id)
   assert.notEqual(seen[0].body.operation_id, seen[1].body.operation_id)
   assert.match(seen[2].url, /operation_id=/)
 })
-import { transcripts, titleOf } from '../src/conversations.js'
 
 const workspace = { id: 'ws_1' }
 test('a rejected retry restores the previous response even when refresh fails', async t => {
@@ -62,12 +62,6 @@ test('an idle refresh picks up a newer answer in the same session', () => {
   assert.equal(store.chat.at(-1).content, 'recovered')
   closeWorkspace()
 })
-test('legacy history exposes both transcripts and uses type-specific draft titles', () => {
-  const rows = transcripts({ id: 's1', mode: 'build', has_chat: true, has_team: true })
-  assert.deepEqual(rows.map(titleOf), ['Untitled chat', 'Untitled team session'])
-  assert.deepEqual(rows.map(s => s.id), ['s1', 's1'])
-})
-
 test('Send to Team stages an editable draft with a link back and no model call', async t => {
   store.workspace = workspace
   applyPayload(payload('build'))

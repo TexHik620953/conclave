@@ -103,7 +103,7 @@ func (r Repo) Snapshot(ctx context.Context) (string, error) {
 	if _, err := run("read-tree", head); err != nil {
 		return "", err
 	}
-	if _, err := run("add", "-A"); err != nil {
+	if _, err := run("add", "-A", "--", ".", ":(exclude).conclave"); err != nil {
 		return "", err
 	}
 	tree, err := run("write-tree")

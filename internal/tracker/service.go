@@ -51,7 +51,6 @@ func New(db *sql.DB, cwd string) (*Service, error) {
 		return nil, err
 	}
 	s.backfillResults()
-	s.resolveLegacyPending()
 	return s, nil
 }
 

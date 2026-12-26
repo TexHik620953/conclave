@@ -151,8 +151,8 @@ returns to the original conversation.
 All clients share one active conversation per workspace. Wait for the agent
 to finish or pause a running team before switching conversations.
 If another tab changes the conversation, reload or reopen the intended chat
-before retrying an action. The legacy global database is imported once per
-source and workspace; existing local conversations take precedence.
+before retrying an action. Each workspace keeps its conversations in its own
+`.conclave/conclave.db`.
 
 ## Board
 

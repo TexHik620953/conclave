@@ -38,7 +38,6 @@ export function useWorkspaceRoute({
     navigating = true
     restoring.value = true
     const route = readRoute(new URL(location.href))
-    if (route.legacy) history.replaceState(null, '', '/')
     modelPicker.value?.close()
     store.logsOpen = false
     historyPanel.value?.close()
@@ -47,15 +46,15 @@ export function useWorkspaceRoute({
     try {
       globalConfigOpen.value = route.global
       store.configTab = route.tab
-      if (!route.workspace && !route.legacy) {
+      if (!route.workspace) {
         closeWorkspace()
         if (!route.global) await loadRecent()
         return
       }
       const field = route.byId ? 'id' : 'slug'
-      if (route.legacy || store.workspace?.[field] !== route.workspace) {
-        if (!route.legacy && !await loadRecent()) throw new Error(recentError.value)
-        const path = route.legacy || workspaceRecords.value.find(ws => ws[field] === route.workspace)?.path
+      if (store.workspace?.[field] !== route.workspace) {
+        if (!await loadRecent()) throw new Error(recentError.value)
+        const path = workspaceRecords.value.find(ws => ws[field] === route.workspace)?.path
         if (!path) throw new Error('Workspace not found. Open its folder to reconnect.')
         await openWorkspace(path, false)
       }
@@ -71,7 +70,6 @@ export function useWorkspaceRoute({
     } catch (e) {
       toast(e.message, 'error')
       closeWorkspace()
-      if (route.legacy) await loadRecent()
     } finally {
       if (!ready.value) await fontsReady()
       navigating = false

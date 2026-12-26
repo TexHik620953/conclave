@@ -407,26 +407,6 @@ func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) mode(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
-	if !ok {
-		return
-	}
-	mode := domain.Mode(req.Mode)
-	planAlias := req.Mode == "plan"
-	if planAlias {
-		mode = domain.ModeBuild
-	}
-	if err := ws.App.SetMode(mode); err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
-	}
-	if planAlias {
-		_ = ws.App.SetPlanOnly(true)
-	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
-}
-
 func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
 	ws, req, ok := s.postWorkspace(w, r)
 	if !ok {
@@ -630,35 +610,6 @@ func (s *Server) conclaveApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) providers(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		ws := s.get(r.URL.Query().Get("id"))
-		if ws == nil {
-			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
-			return
-		}
-		type info struct {
-			Name   string   `json:"name"`
-			Models []string `json:"models"`
-		}
-		var out []info
-		for _, p := range ws.App.Providers() {
-			out = append(out, info{Name: p, Models: ws.App.ProviderModels(p)})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"providers": out})
-		return
-	}
-	ws, req, ok := s.postWorkspace(w, r)
-	if !ok {
-		return
-	}
-	if err := ws.App.AddProvider(req.Provider, req.BaseURL, req.APIKey); err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
-}
-
 func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
 	ws, req, ok := s.postWorkspace(w, r)
 	if !ok {
@@ -672,18 +623,6 @@ func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
-}
-
-func (s *Server) providerModel(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
-	if !ok {
-		return
-	}
-	if err := ws.App.EnsureModel(req.Provider, req.Value, 128000, 8192); err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
 func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {

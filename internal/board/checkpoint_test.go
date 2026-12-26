@@ -93,15 +93,15 @@ func TestTaskCheckpointRejectsNewerFormat(t *testing.T) {
 	if got, ok := loadTaskCheckpoint(context.Background(), dir, boardDir, "TASK-2"); ok {
 		t.Fatalf("future checkpoint format was accepted: %#v", got)
 	}
-	// Checkpoints without a version field remain readable for migration.
-	legacy := &taskCheckpoint{TaskID: "TASK-2", RepoDir: dir, Branch: "task-checkpoint-v2", Dir: worktree, Base: head}
-	legacy.Version = 0
-	raw, _ = json.Marshal(legacy)
+	// Checkpoints without the current version are rejected.
+	oldFormat := &taskCheckpoint{TaskID: "TASK-2", RepoDir: dir, Branch: "task-checkpoint-v2", Dir: worktree, Base: head}
+	oldFormat.Version = 0
+	raw, _ = json.Marshal(oldFormat)
 	if err := os.WriteFile(filepath.Join(boardDir, "TASK-2.resume.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := loadTaskCheckpoint(context.Background(), dir, boardDir, "TASK-2"); !ok || got.TaskID != "TASK-2" {
-		t.Fatalf("legacy checkpoint without version rejected: %#v ok=%v", got, ok)
+	if got, ok := loadTaskCheckpoint(context.Background(), dir, boardDir, "TASK-2"); ok {
+		t.Fatalf("checkpoint without version accepted: %#v", got)
 	}
 }
 

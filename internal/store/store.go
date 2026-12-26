@@ -23,12 +23,11 @@ type Store struct {
 var ErrSessionNotFound = errors.New("session not found")
 
 type SessionSummary struct {
-	HasChat, HasTeam bool
-	ID               string
-	Title            string
-	Mode             domain.Mode
-	Model            string
-	UpdatedAt        time.Time
+	ID        string
+	Title     string
+	Mode      domain.Mode
+	Model     string
+	UpdatedAt time.Time
 }
 
 func DefaultPath() string {
@@ -85,9 +84,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
-CREATE TABLE IF NOT EXISTS legacy_imports (
-  source TEXT NOT NULL, cwd TEXT NOT NULL, PRIMARY KEY(source,cwd)
-);
 -- Keep the history query covered: refreshing a workspace should not read
 -- and parse the full transcript of each of the most recent 100 sessions.
 CREATE INDEX IF NOT EXISTS sessions_history ON sessions(
@@ -214,9 +210,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at,
-		coalesce(json_array_length(CAST(data AS TEXT),'$.messages'),0)>0,
-		coalesce(json_array_length(CAST(data AS TEXT),'$.conclave_messages'),0)>0
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at
 		FROM sessions INDEXED BY sessions_history ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -226,7 +220,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 	for rows.Next() {
 		var x SessionSummary
 		var mode, updated string
-		if err := rows.Scan(&x.ID, &x.Title, &mode, &x.Model, &updated, &x.HasChat, &x.HasTeam); err != nil {
+		if err := rows.Scan(&x.ID, &x.Title, &mode, &x.Model, &updated); err != nil {
 			return nil, err
 		}
 		x.Mode = domain.Mode(mode)
@@ -360,73 +354,6 @@ func (s *Store) AppendEvent(ctx context.Context, ev domain.Event) error {
 	_, err = s.db.ExecContext(ctx, `INSERT INTO events(session_id,run_id,type,data,created_at) VALUES(?,?,?,?,?)`,
 		ev.SessionID, ev.RunID, ev.Type, data, ev.Time.Format(time.RFC3339Nano))
 	return err
-}
-
-// ImportLegacy migrates each source once. Local edits and deletions must
-// survive restart even if the global database is still on disk.
-func (s *Store) ImportLegacy(ctx context.Context, cwd string) (int, error) {
-	legacyPath := DefaultPath()
-	if filepath.Clean(legacyPath) == filepath.Clean(s.path()) {
-		return 0, nil
-	}
-	if _, err := os.Stat(legacyPath); err != nil {
-		return 0, nil
-	}
-	var migrated bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE source=? AND cwd=?)`, legacyPath, cwd).Scan(&migrated); err != nil || migrated {
-		return 0, err
-	}
-	db, err := sql.Open("sqlite", legacyPath+"?_pragma=busy_timeout(2000)")
-	if err != nil {
-		return 0, err
-	}
-	defer db.Close()
-	rows, err := db.QueryContext(ctx, `SELECT data FROM sessions WHERE cwd=? ORDER BY updated_at`, cwd)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	marker, err := tx.ExecContext(ctx, `INSERT INTO legacy_imports(source,cwd) VALUES(?,?) ON CONFLICT DO NOTHING`, legacyPath, cwd)
-	if err != nil {
-		return 0, err
-	}
-	if count, err := marker.RowsAffected(); err != nil || count == 0 {
-		return 0, err
-	}
-	n := 0
-	for rows.Next() {
-		var data []byte
-		if err := rows.Scan(&data); err != nil {
-			return 0, err
-		}
-		var sess domain.Session
-		if err := json.Unmarshal(data, &sess); err != nil {
-			continue
-		}
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)`, sess.ID).Scan(&exists); err != nil {
-			return 0, err
-		}
-		if exists {
-			continue
-		}
-		if err := s.SaveSessionTx(ctx, tx, &sess); err != nil {
-			return 0, err
-		}
-		n++
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return n, nil
 }
 
 func (s *Store) path() string { return s.dbPath }

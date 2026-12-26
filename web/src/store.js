@@ -13,5 +13,5 @@ export {
 export {
   sendMessage, answerQuestion, cancelRequest, continueChat, regenerate, revertTo, forkAt,
   switchModel, switchEffort, switchPlanOnly, switchProfile, newSession, sendToTeam,
-  openSession, renameSession, deleteSession, compactSession, clearWorkspace, openLogs, conclaveAction,
+  openSession, renameSession, deleteSession, compactSession, openLogs, conclaveAction,
 } from './store/chat.js'

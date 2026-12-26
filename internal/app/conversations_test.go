@@ -77,8 +77,8 @@ func TestConversationNavigation(t *testing.T) {
 		t.Fatalf("history: %+v", list)
 	}
 	for _, row := range list {
-		if row.HasChat == row.HasTeam || row.HasChat != (row.ID == chat) {
-			t.Fatalf("wrong transcript type: %+v", row)
+		if row.Mode != domain.ModeBuild && row.Mode != domain.ModeConclave {
+			t.Fatalf("wrong conversation mode: %+v", row)
 		}
 	}
 }
@@ -110,38 +110,5 @@ func TestTeamSourceAndPendingPlanSurviveNavigation(t *testing.T) {
 	must(a.OpenConversation(ctx, "", domain.ModeConclave, false))
 	if a.ActiveSessionID() != team || a.State().Session.SourceSessionID != chat || a.Conclave().Snapshot().PendingPlan == nil {
 		t.Fatal("lost the pending plan or its source chat")
-	}
-}
-
-func TestLegacyMixedConversation(t *testing.T) {
-	a := newChatTestApp(t, textReply("answer"))
-	ctx := t.Context()
-	for _, step := range []func() error{
-		func() error { return a.Send(ctx, "Chat") },
-		func() error { return a.SetMode(domain.ModeConclave) },
-		func() error { return a.Send(ctx, "Team") },
-		func() error { return a.SetMode(domain.ModeBuild) },
-	} {
-		if err := step(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id := a.ActiveSessionID()
-	if err := a.OpenConversation(ctx, id, domain.ModeConclave, false); err != nil {
-		t.Fatal(err)
-	}
-	s, err := a.store.LoadSession(ctx, id)
-	if err != nil || s.Mode != domain.ModeBuild || len(s.Messages) != 2 || len(s.ConclaveMessages) != 2 {
-		t.Fatalf("navigation overwrote stored history: %+v, %v", s, err)
-	}
-	if err := a.OpenConversation(ctx, id, domain.ModeBuild, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Revert(ctx, 0); err != nil {
-		t.Fatal(err)
-	}
-	s, err = a.store.LoadSession(ctx, id)
-	if err != nil || len(s.Messages) != 0 || len(s.ConclaveMessages) != 2 {
-		t.Fatalf("revert deleted team messages: %+v, %v", s, err)
 	}
 }

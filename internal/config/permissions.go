@@ -44,8 +44,13 @@ func (c *Config) decodeLayer(b []byte, workspace bool) error {
 		return err
 	}
 	parent, search := c.Permissions, c.Search
+	providers := c.Providers
 	if err := doc.Decode(c); err != nil {
 		return err
+	}
+	if workspace {
+		// Provider connections are global-only.
+		c.Providers = providers
 	}
 	requested := c.Permissions.settings()
 	for _, field := range requested {

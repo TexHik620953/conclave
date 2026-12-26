@@ -108,10 +108,7 @@ async function openConversation(set) {
   if (await openSession(set.session_id, sourceMode(set))) store.view = 'chat'
 }
 function sourceMode(set) {
-  const s = sourceSession(set)
-  if (s?.has_team && (set.agent_id === 'master' || set.agent_id === 'master-review' || set.task_id)) return 'conclave'
-  if (s?.has_chat && set.agent_id === 'main') return 'build'
-  return s?.mode
+  return sourceSession(set)?.mode
 }
 function openTask(set) {
   store.openTaskId = set.task_id

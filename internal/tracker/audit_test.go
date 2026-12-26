@@ -7,13 +7,14 @@ import (
 	"github.com/texhik/conclave/internal/store"
 )
 
-func TestAuditAndLegacyPendingMigration(t *testing.T) {
+func TestAuditDetectsPendingDiscrepancies(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "db.sqlite")
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
 	tr, err := New(st.DB(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -48,52 +49,14 @@ func TestAuditAndLegacyPendingMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(issues) < 2 {
-		t.Fatalf("audit missed legacy discrepancies: %#v", issues)
+		t.Fatalf("audit missed discrepancies: %#v", issues)
 	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err = store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	tr, err = New(st.DB(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issues, err = tr.Audit(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(issues) != 0 {
-		t.Fatalf("migration left discrepancies: %#v", issues)
-	}
+	// Audit is read-only: it reports problems without mutating results.
 	results, err := tr.Results(ctx, review.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundPending, superseded := 0, 0
-	for _, r := range results {
-		switch r.Verdict {
-		case "pending":
-			foundPending++
-			if r.Content != "newer" {
-				t.Fatalf("wrong pending result kept: %#v", r)
-			}
-		case "superseded":
-			superseded++
-		}
-	}
-	if foundPending != 1 || superseded != 1 {
-		t.Fatalf("review results after migration: %#v", results)
-	}
-	stale, err := tr.Results(ctx, cancelled.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(stale) != 1 || stale[0].Verdict != "rejected" || stale[0].DecidedBy != "legacy" {
-		t.Fatalf("cancelled pending result after migration: %#v", stale)
+	if len(results) != 2 {
+		t.Fatalf("audit changed results: %#v", results)
 	}
 }

@@ -619,7 +619,7 @@ func applyRunPolicyWithAutoDisable(run *domain.Run, st *store.Store, sessionID s
 }
 
 func earlyReviewAllowed(run *domain.Run) bool {
-	return run == nil || run.EarlyReview == nil || *run.EarlyReview
+	return run != nil && run.EarlyReview != nil && *run.EarlyReview
 }
 
 func contextBudgetDisabled(run *domain.Run, profile config.Profile) bool {

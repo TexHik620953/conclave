@@ -101,27 +101,6 @@ func TestWorkspaceCannotEnableGlobalOptIns(t *testing.T) {
 	}
 }
 
-func TestMigrationRejectsConflictingProviderEndpoint(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	dir := t.TempDir()
-	if err := os.MkdirAll(GlobalDir(), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(GlobalPath(), []byte(seedYAML), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := UpsertProvider(dir, "openrouter", Provider{BaseURL: "https://example.org", APIKey: "local-secret"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "openrouter") || strings.Contains(err.Error(), "local-secret") {
-		t.Fatalf("expected safe diagnostic for endpoint conflict: %v", err)
-	}
-	b, err := os.ReadFile(ProjectPath(dir))
-	if err != nil || !strings.Contains(string(b), "local-secret") {
-		t.Fatal("project modified despite conflict")
-	}
-}
-
 func TestSeedLoadResolveAndValidate(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

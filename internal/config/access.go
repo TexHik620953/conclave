@@ -23,7 +23,7 @@ const (
 	Write   WorkerAccess = "write"
 )
 
-// Access also translates legacy profiles that gave shell to a verifier.
+// Access derives worker capabilities from the permission policy and tool list.
 func (w WorkerConfig) Access(p Permissions) WorkerAccess {
 	if p.Write != "deny" && (len(w.Tools) == 0 || slices.Contains(w.Tools, "write_file") || slices.Contains(w.Tools, "edit_file")) {
 		return Write

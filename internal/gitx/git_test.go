@@ -174,3 +174,36 @@ func TestDiscardOutsideScopes(t *testing.T) {
 		t.Fatalf("worktree not clean after read-only cleanup: %q", status)
 	}
 }
+
+func TestSnapshotExcludesConclaveRuntimeDir(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-q")
+	run("config", "user.email", "a@b.c")
+	run("config", "user.name", "a")
+	run("config", "core.autocrlf", "false")
+	os.WriteFile(filepath.Join(dir, "README.md"), []byte("base\n"), 0o644)
+	run("add", ".")
+	run("commit", "-qm", "init")
+	os.MkdirAll(filepath.Join(dir, ".conclave"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".conclave", "conclave.db"), []byte("db"), 0o644)
+	os.WriteFile(filepath.Join(dir, "README.md"), []byte("changed\n"), 0o644)
+	repo := Repo{Dir: dir}
+	snap, err := repo.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "-C", dir, "cat-file", "-e", snap+":.conclave/conclave.db").Run(); err == nil {
+		t.Fatal("snapshot included .conclave runtime file")
+	}
+	out, err := exec.Command("git", "-C", dir, "show", snap+":README.md").Output()
+	if err != nil || string(out) != "changed\n" {
+		t.Fatalf("snapshot missed tracked change: %v %q", err, out)
+	}
+}

@@ -42,23 +42,18 @@ test('settings and home work without a project', () => {
   assert.equal(parse('/settings/unknown').tab, 'profiles')
 })
 
-test('existing bookmarks still resolve', () => {
+test('workspace-id bookmarks and canonical team links resolve; removed legacy URLs fall back to home', () => {
   const old = parse(`/w/${workspace.id}/board`)
   assert.equal(old.byId, true)
   assert.equal(old.workspace, workspace.id)
-  const legacy = parse('/?workspace=D%3A%5Cprivate%5Cproject&view=chat&session=ses_123&mode=build')
-  assert.equal(legacy.legacy, workspace.path)
-  assert.equal(legacy.session, state.session.id)
-  assert.equal(legacy.mode, 'build')
-  assert.equal(parse('/workspaces/studio/conclave/ses_123').mode, 'conclave')
-  assert.equal(parse('/w/ws_123/conclave/ses_456').session, 'ses_456')
-  assert.equal(parse('/?workspace=demo&view=config&tab=profiles').tab, 'profiles')
+  assert.equal(parse('/?workspace=D%3A%5Cprivate%5Cproject&view=chat&session=ses_123&mode=build').workspace, '')
+  assert.equal(parse('/workspaces/studio/conclave/ses_123').mode, '')
+  assert.equal(parse('/w/ws_123/team/ses_456').session, 'ses_456')
 })
-
 test('Team has a canonical public address while the API keeps its existing mode', () => {
   const team = { workspace, view: 'chat', state: { session: { id: 'ses_123', mode: 'conclave' } } }
   assert.equal(routePath(team), '/workspaces/studio/team/123')
-  assert.deepEqual(parse(routePath(team)), parse('/workspaces/studio/conclave/ses_123'))
+  assert.deepEqual(parse(routePath(team)), parse('/workspaces/studio/team/123'))
   assert.equal(parse('/workspaces/studio/team').mode, 'conclave')
   assert.equal(parse('/workspaces/studio/chat').mode, 'build')
   assert.equal(parse(routePath({ workspace })).mode, '')

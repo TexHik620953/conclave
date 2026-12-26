@@ -257,9 +257,6 @@ func ProjectPath(cwd string) string {
 
 // Load merges the global config with the project config. Project values win.
 func Load(cwd string) (*Config, error) {
-	if err := MigrateProjectToGlobal(cwd); err != nil {
-		return nil, fmt.Errorf("migrate %s: %w", ProjectPath(cwd), err)
-	}
 	cfg := Default()
 	loaded := false
 	for _, p := range []string{GlobalPath(), ProjectPath(cwd)} {
@@ -583,6 +580,17 @@ func (c *Config) Worker(profile Profile, id string) (WorkerConfig, error) {
 	return WorkerConfig{}, fmt.Errorf("profile has no workers")
 }
 
+// EnsureLocalIgnore keeps Conclave runtime files (.conclave/) out of git status
+// and snapshots without touching the project's root .gitignore.
+func EnsureLocalIgnore(cwd string) {
+	dir := filepath.Join(cwd, ".conclave")
+	path := filepath.Join(dir, ".gitignore")
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	_ = os.WriteFile(path, []byte("*\n"), 0o644)
+}
 func EnsureSeed(cwd string) (string, error) {
 	path := ProjectPath(cwd)
 	if _, err := os.Stat(path); err == nil {
@@ -599,23 +607,20 @@ func Seed(cwd string) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, fmt.Errorf("%s already exists", path)
 	}
-	// A full seed would re-import stock providers and shadow the user's
-	// default profile and permissions every time a new workspace opens.
-	global, err := LoadGlobalRaw()
-	if err != nil {
-		return "", fmt.Errorf("read global config before seeding: %w", err)
-	}
-	seed := seedYAML
-	if len(global.Profiles) > 0 {
-		seed = "version: 1\n"
-	}
-	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+	if err := os.MkdirAll(GlobalDir(), 0o700); err != nil {
 		return "", err
 	}
-	runsDir := filepath.Join(cwd, ".conclave", "runs")
-	if err := os.MkdirAll(runsDir, 0o755); err == nil {
-		_ = os.WriteFile(filepath.Join(runsDir, ".gitignore"), []byte("*\n"), 0o644)
+	if _, err := os.Stat(GlobalPath()); os.IsNotExist(err) {
+		if err := os.WriteFile(GlobalPath(), []byte(seedYAML), 0o600); err != nil {
+			return "", err
+		}
 	}
+	if err := os.WriteFile(path, []byte("version: 1\n"), 0o644); err != nil {
+		return "", err
+	}
+	EnsureLocalIgnore(cwd)
+	runsDir := filepath.Join(cwd, ".conclave", "runs")
+	_ = os.MkdirAll(runsDir, 0o755)
 	return path, nil
 }
 

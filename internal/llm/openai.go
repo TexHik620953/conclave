@@ -225,34 +225,16 @@ func (o *OpenAI) buildRequest(model Model, req Request) ([]byte, error) {
 		}
 		msgs = append(msgs, cm)
 	}
+	maxOut, err := model.outputLimit(req.MaxTokens, estimateTokens(msgs, req.Tools))
+	if err != nil {
+		return nil, err
+	}
 	out := apiRequest{
 		Model:         model.ID,
 		Messages:      msgs,
 		Stream:        true,
 		StreamOptions: &streamOpts{IncludeUsage: true},
-		MaxTokens:     req.MaxTokens,
-	}
-	if out.MaxTokens == 0 {
-		out.MaxTokens = model.MaxOutput
-	}
-	if out.MaxTokens <= 0 {
-		out.MaxTokens = 8192
-	}
-	// Some provider model lists advertise enormous completion limits. Sending
-	// that value makes the provider reserve the whole context window for output.
-	const maxSafeOutput = 32768
-	if out.MaxTokens > maxSafeOutput {
-		out.MaxTokens = maxSafeOutput
-	}
-	if model.Context > 0 {
-		estimatedInput := estimateTokens(msgs, req.Tools)
-		remaining := model.Context - estimatedInput - 512
-		if remaining < 512 {
-			return nil, fmt.Errorf("context window exceeded: estimated input %d leaves no room for output in %d tokens; compact the conversation", estimatedInput, model.Context)
-		}
-		if out.MaxTokens > remaining {
-			out.MaxTokens = remaining
-		}
+		MaxTokens:     maxOut,
 	}
 	if req.Temperature > 0 {
 		t := req.Temperature

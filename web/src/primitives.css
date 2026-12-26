@@ -1,5 +1,5 @@
 /* Shared surfaces and controls (tokens live in tokens.css). */
-/* Legacy component rules first to preserve their original order before shared primitives. */
+/* Base component rules first to preserve their order before shared primitives. */
 
 /* workspace */
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; }

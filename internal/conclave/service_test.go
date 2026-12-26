@@ -36,11 +36,7 @@ func TestApplyRunPolicyRecordsFlagsAndControlsEarlyReview(t *testing.T) {
 	if contextBudgetDisabled(run, profile) {
 		t.Fatal("context budget disabled unexpectedly")
 	}
-	// Legacy runs without policy fields keep previous defaults.
-	legacy := &domain.Run{ID: "run_legacy"}
-	if !earlyReviewAllowed(legacy) || contextBudgetDisabled(legacy, config.Profile{}) {
-		t.Fatal("legacy run defaults changed")
-	}
+
 }
 
 func TestRuntimePolicyAutoDisablesAfterRecentFailures(t *testing.T) {

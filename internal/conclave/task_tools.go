@@ -219,59 +219,11 @@ func (t listWorkersTool) Run(ctx context.Context, env tools.Env, args json.RawMe
 	return b.String(), nil
 }
 
-type approveResultTool struct{ svc *Service }
-
-func (t approveResultTool) Name() string { return "approve_result" }
-func (t approveResultTool) Spec() llm.Tool {
-	return llm.Tool{Name: "approve_result", Description: "Approve a reviewed task result and move the task to Done.",
-		Parameters: map[string]any{"type": "object", "properties": map[string]any{
-			"task_id":  map[string]any{"type": "string", "description": "Board task ID"},
-			"feedback": map[string]any{"type": "string"},
-		}, "required": []string{"task_id"}}}
-}
-func (t approveResultTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
-	var in struct {
-		TaskID   string `json:"task_id"`
-		Feedback string `json:"feedback"`
-	}
-	if err := json.Unmarshal(args, &in); err != nil {
-		return "", err
-	}
-	if err := t.svc.approveBoardTask(ctx, in.TaskID, actor(env), in.Feedback); err != nil {
-		return "", err
-	}
-	return "Approved " + in.TaskID + ".", nil
-}
-
-type rejectResultTool struct{ svc *Service }
-
-func (t rejectResultTool) Name() string { return "reject_result" }
-func (t rejectResultTool) Spec() llm.Tool {
-	return llm.Tool{Name: "reject_result", Description: "Reject a reviewed task result, leave concrete feedback and return the task to Ready for another attempt.",
-		Parameters: map[string]any{"type": "object", "properties": map[string]any{
-			"task_id":  map[string]any{"type": "string", "description": "Board task ID"},
-			"feedback": map[string]any{"type": "string", "description": "What must be fixed in the next attempt"},
-		}, "required": []string{"task_id", "feedback"}}}
-}
-func (t rejectResultTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
-	var in struct {
-		TaskID   string `json:"task_id"`
-		Feedback string `json:"feedback"`
-	}
-	if err := json.Unmarshal(args, &in); err != nil {
-		return "", err
-	}
-	if err := t.svc.rejectBoardTask(ctx, in.TaskID, actor(env), in.Feedback); err != nil {
-		return "", err
-	}
-	return "Rejected " + in.TaskID + "; task returned to Ready.", nil
-}
-
 type reviewResultsTool struct{ svc *Service }
 
 func (t reviewResultsTool) Name() string { return "review_results" }
 func (t reviewResultsTool) Spec() llm.Tool {
-	return llm.Tool{Name: "review_results", Description: "Apply all task review decisions in one call. Use this instead of many separate approve_result/reject_result calls.",
+	return llm.Tool{Name: "review_results", Description: "Apply all task review decisions in one call.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

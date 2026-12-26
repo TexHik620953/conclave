@@ -2,7 +2,7 @@ import {
   store, runtime, api, toast, chatDrafts, applyPayload, armWatchdog, clearWatchdog,
 } from './core.js'
 import { loadTranscriptIfNeeded } from './transcript.js'
-import { refreshState, closeWorkspace } from './workspace.js'
+import { refreshState } from './workspace.js'
 
 export async function sendMessage(text) {
   if (!store.workspace || !text.trim() || store.busy || store.compacting) return false
@@ -241,13 +241,6 @@ export async function compactSession() {
   } finally {
     if (version === runtime.workspaceVersion) store.compacting = false
   }
-}
-export async function clearWorkspace(mode) {
-  try {
-    const data = await api.clearWorkspace(store.workspace.id, mode)
-    if (mode === 'all') { closeWorkspace(); return }
-    applyPayload(data, true); await loadTranscriptIfNeeded(data); toast('workspace data cleared')
-  } catch (e) { toast(e.message, 'error') }
 }
 export async function openLogs() {
   try { store.logs = (await api.logs()).logs || []; store.logsOpen = true } catch (e) { toast(e.message, 'error') }

@@ -386,27 +386,6 @@ func (s *Service) ByRun(ctx context.Context) ([]RunAgg, error) {
 			rows.Close()
 		}
 	}
-	dbAttempts := map[string]dbAttemptRow{}
-	if s.tableExists(ctx, "task_attempts") {
-		rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,attempt_no,agent_id,worker,model,status,started_at,finished_at FROM task_attempts`)
-		if err == nil {
-			for rows.Next() {
-				var id string
-				var a dbAttemptRow
-				var started string
-				var finished sql.NullString
-				if rows.Scan(&id, &a.TaskID, &a.AttemptNo, &a.AgentID, &a.Worker, &a.Model, &a.Status, &started, &finished) == nil {
-					a.Started, _ = time.Parse(time.RFC3339Nano, started)
-					if finished.Valid {
-						a.Finished, _ = time.Parse(time.RFC3339Nano, finished.String)
-					}
-					dbAttempts[id] = a
-				}
-			}
-			rows.Close()
-		}
-	}
-
 	byRunRecords := map[string][]Record{}
 	for _, r := range records {
 		byRunRecords[r.RunID] = append(byRunRecords[r.RunID], r)
@@ -417,7 +396,7 @@ func (s *Service) ByRun(ctx context.Context) ([]RunAgg, error) {
 	}
 	out := make([]RunAgg, 0, len(runs))
 	for runID, meta := range runs {
-		agg := buildRunAgg(runID, meta.sessionID, meta.phase, meta.created, meta.updated, byRunRecords[runID], byRunSpans[runID], tasksInfo, dbAttempts)
+		agg := buildRunAgg(runID, meta.sessionID, meta.phase, meta.created, meta.updated, byRunRecords[runID], byRunSpans[runID], tasksInfo)
 		out = append(out, agg)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -438,13 +417,7 @@ type taskBuild struct {
 	order    []string
 }
 
-type dbAttemptRow struct {
-	TaskID, AgentID, Worker, Model, Status string
-	AttemptNo                              int
-	Started, Finished                      time.Time
-}
-
-func buildRunAgg(runID, sessionID, phase string, runCreated, runUpdated time.Time, records []Record, spans []domain.MetricSpan, tasksInfo map[string]taskInfo, dbAttempts map[string]dbAttemptRow) RunAgg {
+func buildRunAgg(runID, sessionID, phase string, runCreated, runUpdated time.Time, records []Record, spans []domain.MetricSpan, tasksInfo map[string]taskInfo) RunAgg {
 	agg := RunAgg{RunID: runID, SessionID: sessionID, Phase: phase, Models: []ModelAgg{}, Tasks: []TaskAgg{}}
 	minTime, maxTime := time.Time{}, time.Time{}
 	consider := func(t time.Time) {
@@ -626,25 +599,6 @@ func buildRunAgg(runID, sessionID, phase string, runCreated, runUpdated time.Tim
 				if sp.DurationMS == 0 && !sp.StartedAt.IsZero() && !sp.EndedAt.IsZero() {
 					pausedMS += sp.EndedAt.Sub(sp.StartedAt).Milliseconds()
 				}
-			}
-		}
-	}
-	// Fallback to tracker attempt rows when a legacy attempt has no span.
-	for id, a := range dbAttempts {
-		tb := ensureTask(a.TaskID)
-		var found *AttemptAgg
-		for i := range tb.agg.Attempts {
-			if tb.agg.Attempts[i].AttemptID == id {
-				found = &tb.agg.Attempts[i]
-				break
-			}
-		}
-		if found == nil {
-			at := ensureAttempt(tb, id, a.AgentID)
-			at.AttemptNo, at.AgentID, at.Worker, at.Model, at.Status = a.AttemptNo, a.AgentID, a.Worker, a.Model, a.Status
-			at.StartedAt, at.FinishedAt = a.Started, a.Finished
-			if !a.Started.IsZero() && !a.Finished.IsZero() {
-				at.DurationMS = a.Finished.Sub(a.Started).Milliseconds()
 			}
 		}
 	}

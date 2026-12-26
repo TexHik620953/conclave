@@ -66,7 +66,7 @@ func TestWorkspaceLinkAfterRestart(t *testing.T) {
 	}
 
 	id := data.Workspaces[0].ID
-	for _, path := range []string{"board", "board/TEST-1", "questions/q_1", "team/ses_1", "conclave/ses_1", "settings/profiles"} {
+	for _, path := range []string{"board", "board/TEST-1", "questions/q_1", "team/ses_1", "settings/profiles"} {
 		w = httptest.NewRecorder()
 		spaHandler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/workspaces/example/"+path, nil))
 		if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`id="app"`)) {

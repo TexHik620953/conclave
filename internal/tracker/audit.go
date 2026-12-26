@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"time"
 )
 
 type Issue struct {
@@ -12,8 +11,7 @@ type Issue struct {
 	Detail string `json:"detail"`
 }
 
-// Audit reads persisted state without repairing it. It can run before the
-// importer/migration on an old database to explain what will change.
+// Audit reads persisted state without changing it.
 func (s *Service) Audit(ctx context.Context) ([]Issue, error) {
 	return AuditDB(ctx, s.db, s.projectID())
 }
@@ -69,53 +67,4 @@ func AuditDB(ctx context.Context, db *sql.DB, projectID string) ([]Issue, error)
 		rows.Close()
 	}
 	return issues, nil
-}
-
-// resolveLegacyPending closes stale pending results without approving work.
-// Older databases could lose the transition after saving a result.
-func (s *Service) resolveLegacyPending() {
-	ctx := context.Background()
-	now := time.Now().Format(time.RFC3339Nano)
-	rows, err := s.db.QueryContext(ctx, `SELECT r.task_id FROM task_results r JOIN tracker_tasks t ON t.id=r.task_id
-		WHERE r.verdict='pending' AND t.status<>'review'`)
-	if err != nil {
-		return
-	}
-	var ids []string
-	seen := map[string]bool{}
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	for _, id := range ids {
-		_, _ = s.db.ExecContext(ctx, `UPDATE task_results SET verdict='rejected',decided_at=?,decided_by='legacy'
-			WHERE task_id=? AND verdict='pending'`, now, id)
-		_ = s.addEvent(ctx, id, "result.rejected", "legacy", "stale pending result closed by migration")
-	}
-	rows, err = s.db.QueryContext(ctx, `SELECT task_id FROM task_results WHERE verdict='pending' GROUP BY task_id HAVING COUNT(*)>1`)
-	if err != nil {
-		return
-	}
-	ids = nil
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	for _, id := range ids {
-		var keep string
-		if err := s.db.QueryRowContext(ctx, `SELECT id FROM task_results WHERE task_id=? AND verdict='pending'
-			ORDER BY created_at DESC, id DESC LIMIT 1`, id).Scan(&keep); err != nil {
-			continue
-		}
-		_, _ = s.db.ExecContext(ctx, `UPDATE task_results SET verdict='superseded',decided_at=?,decided_by='legacy'
-			WHERE task_id=? AND verdict='pending' AND id<>?`, now, id, keep)
-		_ = s.addEvent(ctx, id, "result.superseded", "legacy", "duplicate pending result closed by migration")
-	}
 }

@@ -2,7 +2,7 @@
 import { computed, nextTick, ref } from 'vue'
 import { Check, ChevronDown, Cpu, MessageSquare, Pencil, Plus, Search, Trash2, Users, X } from '@lucide/vue'
 import { deleteSession, newSession, openSession, renameSession, store, toast } from '../store'
-import { modeLabel, newLabel, titleOf, transcripts } from '../conversations'
+import { modeLabel, newLabel, titleOf } from '../conversations'
 
 const dialog = ref(null)
 const searchEl = ref(null)
@@ -19,10 +19,10 @@ const armed = ref('')
 const active = computed(() => store.state?.session)
 const currentMode = computed(() => active.value?.mode || 'build')
 
-// Saved empty sessions from older builds stay out of the list. A current draft
-// is not persisted yet, so it is inserted from live state and marked Draft.
+// A current draft is not persisted yet, so it is inserted from live state and
+// marked Draft.
 const visible = computed(() => {
-  const list = store.sessions.filter(s => s.has_chat || s.has_team || s.title !== 'New session' || s.id === active.value?.id).flatMap(transcripts)
+  const list = store.sessions.filter(s => s.title !== 'New session' || s.id === active.value?.id)
   const current = active.value
   if (!current?.id || list.some(s => s.id === current.id)) return list
   return [{
@@ -252,8 +252,7 @@ defineExpose({ show, close })
                 </small>
               </span>
             </button>
-            <div v-if="s.has_chat && s.has_team" title="Linked legacy transcripts share a title and storage">Linked</div>
-            <div v-else-if="editing !== s.id" class="row-actions">
+            <div v-if="editing !== s.id" class="row-actions">
               <button title="Rename conversation" aria-label="Rename conversation" :disabled="pending || store.busy" @click="startRename(s)"><Pencil/></button>
               <button v-if="!s.draft" :class="{ danger: armed === s.id }" :title="armed === s.id ? 'Confirm deletion' : 'Delete chat'"
                 :aria-label="armed === s.id ? 'Confirm deletion' : 'Delete chat'" :disabled="pending || store.busy" @click="remove(s)">

@@ -55,8 +55,6 @@ type App struct {
 }
 
 type SessionInfo struct {
-	HasChat   bool        `json:"has_chat"`
-	HasTeam   bool        `json:"has_team"`
 	ID        string      `json:"id"`
 	Title     string      `json:"title"`
 	Mode      domain.Mode `json:"mode"`
@@ -104,6 +102,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 	if err := os.MkdirAll(filepath.Join(abs, ".conclave"), 0o755); err != nil {
 		return nil, err
 	}
+	config.EnsureLocalIgnore(abs)
 	st, err := store.Open(filepath.Join(abs, ".conclave", "conclave.db"))
 	if err != nil {
 		return nil, err
@@ -136,9 +135,6 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		usage:     usg,
 		questions: qsvc,
 	}
-	if n, err := st.ImportLegacy(ctx, abs); err == nil && n > 0 {
-		bus.Publish(domain.Event{Time: time.Now(), Type: "session.imported", Text: fmt.Sprintf("imported %d legacy session(s)", n)})
-	}
 	sess, err := st.LatestSession(ctx, abs)
 	if err != nil {
 		st.Close()
@@ -153,10 +149,6 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		}
 	}
 	original := *sess
-	if sess.Mode == domain.ModePlan {
-		sess.Mode = domain.ModeBuild
-		sess.PlanOnly = true
-	}
 	if sess.Model == "" {
 		sess.Model = profile.Agent.Model
 	}
@@ -368,7 +360,7 @@ func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	a.mu.Unlock()
 	out := make([]SessionInfo, 0, len(list))
 	for _, s := range list {
-		out = append(out, SessionInfo{ID: s.ID, Title: s.Title, Mode: s.Mode, Model: s.Model, UpdatedAt: s.UpdatedAt, Active: s.ID == active, HasChat: s.HasChat, HasTeam: s.HasTeam})
+		out = append(out, SessionInfo{ID: s.ID, Title: s.Title, Mode: s.Mode, Model: s.Model, UpdatedAt: s.UpdatedAt, Active: s.ID == active})
 	}
 	return out, nil
 }
@@ -464,10 +456,6 @@ func (a *App) openConversationLocked(ctx context.Context, id string, mode domain
 		sess = a.draftSession(settings)
 		sess.Mode = mode
 	}
-	if sess.Mode == domain.ModePlan {
-		sess.Mode = domain.ModeBuild
-		sess.PlanOnly = true
-	}
 	before := len(sess.Messages) + len(sess.ConclaveMessages)
 	repairSession(sess)
 	changed := len(sess.Messages)+len(sess.ConclaveMessages) != before
@@ -480,13 +468,9 @@ func (a *App) openConversationLocked(ctx context.Context, id string, mode domain
 			return err
 		}
 	}
-	// Legacy sessions can contain both transcripts. A stale URL must never
-	// convert a single-transcript session or mutate an unrelated conversation.
+	// A stale URL must never convert a conversation or mutate another one.
 	if mode != "" && mode != sess.Mode {
-		if (mode == domain.ModeBuild && len(sess.Messages) == 0) || (mode == domain.ModeConclave && len(sess.ConclaveMessages) == 0) {
-			return fmt.Errorf("conversation not found in this section")
-		}
-		sess.Mode = mode
+		return fmt.Errorf("conversation not found in this section")
 	}
 	a.previous[a.session.Mode] = a.session
 	delete(a.previous, sess.Mode)
@@ -820,9 +804,6 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 		agentMode = domain.ModePlan
 		reg = tools.ReadOnly()
 		extraPrompt = "Plan-only mode is enabled. Do not modify files or run mutating commands. Produce a concrete plan and create board tasks for follow-up work if useful."
-	} else if mode == domain.ModePlan {
-		agentMode = domain.ModePlan
-		reg = tools.ReadOnly()
 	} else {
 		reg = tools.Builtins()
 		if a.mcpMgr != nil {
@@ -960,9 +941,6 @@ func (a *App) recordMetricSpans(spans []domain.MetricSpan) {
 }
 
 func (a *App) SetMode(mode domain.Mode) error {
-	if mode == domain.ModePlan {
-		mode = domain.ModeBuild
-	}
 	if mode != domain.ModeBuild && mode != domain.ModeConclave {
 		return fmt.Errorf("unknown mode %q", mode)
 	}

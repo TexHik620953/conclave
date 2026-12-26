@@ -6,18 +6,17 @@ Conclave reads YAML configuration from two locations and merges them:
 2. project: `<workspace>/.conclave/config.yaml`
 
 Omitted project values inherit the global configuration. Explicit project
-values override it within the permission limits below. A new workspace starts
-with a minimal `version: 1` file when global profiles already exist.
-On first load, provider and profile definitions found in a
-project config are migrated into the global config so API keys and models are
-shared across workspaces. A provider with a conflicting `base_url` stops
-migration; give it a distinct name. Changing the search provider or endpoint
+values override it within the permission limits below. Provider connections,
+API keys, models and default profiles live only in the global config; a new
+workspace starts with a minimal `version: 1` project file. Project configs
+may tighten permissions, override prompts/verification/search endpoint and
+define workspace profile overrides. Changing the search provider or endpoint
 in a project drops the inherited search key.
 
 Use `conclave config path` to print the project path and
 `conclave config validate` to validate the merged result.
 
-Fresh installations are seeded with a free-only OpenRouter profile
+Fresh installations seed the global config with a free-only OpenRouter profile
 (`deepseek/deepseek-chat-v3-0324:free` and `qwen/qwen3-coder:free`). Local
 Ollama (`qwen3.5:9b`) is always present in `providers` but is not selected as
 the default profile. Existing explicit provider/profile settings are not
@@ -131,7 +130,12 @@ model: openrouter/deepseek/deepseek-chat-v3-0324:free
 | `capabilities.effort` | Model supports reasoning effort |
 | `effort_map` | Optional mapping from Conclave effort names to provider values |
 
-If `max_output` is omitted it defaults to `8192`.
+Chat Completions and Responses use `max_output` as the per-request ceiling.
+A smaller request budget or the remaining context after the estimated input
+and a 512-token margin can reduce it. For example, a 272,000-token model with
+`max_output: 131072` can request all 131,072 tokens for a short prompt.
+If the limit is missing or covers the entire context window, Conclave falls
+back to `8192` unless a smaller usable request budget was supplied.
 
 ## Profiles
 
@@ -460,9 +464,8 @@ The approval preview shows the access derived from each worker's `tools`
 and effective permissions. The worker ID is a label, not a permission.
 
 - `inspect`: structured reads, no shell or file edits.
-- `verify`: inspection plus `run_check` when checks are available. A legacy
-  list with `shell` and no file editing tools selects this role. New profiles
-  can list `run_check` instead.
+- `verify`: inspection plus `run_check` when checks are available. A tool list
+  with `shell`/`run_check` and no file editing tools selects this role.
 - `write`: `write_file` or `edit_file`, subject to `write_scope`. An empty
   tool list selects the default write-capable tool set. Shell access depends
   on the tool list and permissions. `write: deny` removes write access.

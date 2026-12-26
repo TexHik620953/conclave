@@ -269,10 +269,10 @@ pause the run first.
 
 Deleting the active session creates a new empty session.
 
-## Workspace Remove from list (legacy Forget) returns `409`
+## Workspace Remove from list returns `409`
 
 The workspace still has an active agent or queue. Pause the queue and stop
-running tasks before forgetting it.
+running tasks before removing it.
 
 ## Web UI disconnects
 
@@ -308,14 +308,13 @@ SHA and `Conclave-Attempt` trailer before publishing `review`; an unrelated or
 moved HEAD is moved to `blocked` with the worktree path instead of being
 retried. Inspect and repair that worktree manually before moving the task.
 
-To report inconsistent legacy records without changing the database:
+To report inconsistent Board records without changing the database:
 
 ```bash
 conclave board audit
 ```
 
-After a backup, apply the confirmed migration and recovery (stale pending
-results are closed, never approved):
+After a backup, recover interrupted work without approving results:
 
 ```bash
 conclave board audit --repair
@@ -368,5 +367,5 @@ Linux/macOS: ~/.local/share/conclave/conclave.db
 Windows:     %LocalAppData%\conclave\conclave.db
 ```
 
-Remove a workspace's `.conclave/` manually if you want to reset it. Forget only
+Remove a workspace's `.conclave/` manually if you want to reset it. Remove from list only
 removes the registry entry.

@@ -145,16 +145,9 @@ func (m *Model) executeCommand(name, arg string) tea.Cmd {
 		} else {
 			mode = domain.Mode(arg)
 		}
-		planAlias := strings.EqualFold(arg, "plan")
-		if planAlias {
-			mode = domain.ModeBuild
-		}
 		if err := m.app.SetMode(mode); err != nil {
 			m.toast("mode: " + err.Error())
 		} else {
-			if planAlias {
-				_ = m.app.SetPlanOnly(true)
-			}
 			m.mode = mode
 			m.tab = 0
 			m.detail = false

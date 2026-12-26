@@ -52,13 +52,15 @@ func TestSlashCommandsAndPalette(t *testing.T) {
 		t.Fatalf("palette items = %d, want model/mode", len(items))
 	}
 	// Palette executes the selected command.
-	m.input.SetValue("/mode plan")
+	m.input.SetValue("/plan")
 	m.Update(keyEnter())
-	if got := a.State().Session.Mode; got != domain.ModeBuild {
-		t.Fatalf("mode = %s, want build", got)
+	if got := a.State().Session.Mode; got != domain.ModeBuild || !a.State().Session.PlanOnly {
+		t.Fatalf("plan toggle = %s plan_only=%v", got, a.State().Session.PlanOnly)
 	}
-	if !a.State().Session.PlanOnly {
-		t.Fatal("plan alias did not enable plan_only")
+	m.input.SetValue("/plan")
+	m.Update(keyEnter())
+	if a.State().Session.PlanOnly {
+		t.Fatal("plan toggle did not turn off plan_only")
 	}
 	m.input.SetValue("/usage")
 	m.Update(keyEnter())

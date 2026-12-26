@@ -73,7 +73,7 @@ func run() error {
 	case "cleanup":
 		return cleanupCmd(cwd, args)
 	case "bench":
-		return benchCmd(args)
+		return benchCmd(cwd, args)
 	case "serve":
 		return serveCmd(args)
 	case "tui":
@@ -509,9 +509,15 @@ func activeTeamRuns(ctx context.Context, workspaceRoot string) []string {
 	return out
 }
 
-func benchCmd(args []string) error {
-	if len(args) == 0 || args[0] != "report" {
-		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
+func benchCmd(cwd string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md] | collect ...")
+	}
+	if args[0] == "collect" {
+		return benchCollectCmd(cwd, args[1:])
+	}
+	if args[0] != "report" {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md] | collect ...")
 	}
 	input, output := "", ""
 	for i := 1; i < len(args); i++ {
@@ -555,6 +561,125 @@ func benchCmd(args []string) error {
 		return nil
 	}
 	fmt.Print(markdown)
+	return nil
+}
+
+func benchCollectCmd(cwd string, args []string) error {
+	dbPath, variant, scenario, output := "", "", "live", ""
+	appendMode := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--variant":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--variant needs A or B")
+			}
+			i++
+			variant = strings.ToUpper(strings.TrimSpace(args[i]))
+		case "--scenario":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--scenario needs a name")
+			}
+			i++
+			scenario = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			output = args[i]
+		case "--append":
+			appendMode = true
+		case "-h", "--help":
+			fmt.Println("usage: conclave bench collect --db path --variant A|B [--scenario name] [--out file] [--append]")
+			return nil
+		default:
+			return fmt.Errorf("unknown collect option %q", args[i])
+		}
+	}
+	if variant != "A" && variant != "B" {
+		return fmt.Errorf("--variant must be A or B")
+	}
+	if dbPath == "" {
+		dbPath = filepath.Join(cwd, ".conclave", "conclave.db")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("no workspace database at %s", dbPath)
+	}
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	rows, err := st.DB().QueryContext(ctx, "SELECT data FROM runs ORDER BY created_at, rowid")
+	if err != nil {
+		return err
+	}
+	var runs []*domain.Run
+	for rows.Next() {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			rows.Close()
+			return err
+		}
+		var run domain.Run
+		if err := json.Unmarshal(data, &run); err != nil {
+			continue
+		}
+		runs = append(runs, &run)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	active := map[string]int64{}
+	requests := map[string]int{}
+	if u, err := usage.New(st.DB()); err == nil {
+		if aggs, err := u.ByRun(ctx); err == nil {
+			for _, agg := range aggs {
+				active[agg.RunID] = agg.UnionActiveMS
+				requests[agg.RunID] = agg.Requests
+			}
+		}
+	}
+	observations := harness.CollectObservations(runs, harness.CollectOptions{
+		Variant: variant, Scenario: scenario, ActiveMS: active, Requests: requests,
+	})
+	if appendMode && output != "" {
+		if data, err := os.ReadFile(output); err == nil {
+			previous, err := harness.LoadObservations(data)
+			if err != nil {
+				return err
+			}
+			nextRun := 1
+			for _, o := range previous {
+				if o.Scenario == scenario && o.Variant == variant && o.Run >= nextRun {
+					nextRun = o.Run + 1
+				}
+			}
+			for i := range observations {
+				observations[i].Run = nextRun + i
+			}
+			observations = append(previous, observations...)
+		}
+	}
+	raw, err := json.MarshalIndent(observations, "", "  ")
+	if err != nil {
+		return err
+	}
+	if output != "" {
+		if err := os.WriteFile(output, append(raw, '\n'), 0o600); err != nil {
+			return err
+		}
+		fmt.Printf("wrote %s (%d observations)\n", output, len(observations))
+		return nil
+	}
+	fmt.Println(string(raw))
 	return nil
 }
 
@@ -683,6 +808,7 @@ Usage:
   conclave backup [--db path] --out backup.db       verified consistent SQLite snapshot
   conclave cleanup [--apply]                         list or remove merged clean Board worktrees
   conclave bench report --input file [--out file]   summarize A/B experiment observations
+  conclave bench collect --db file --variant A|B [--scenario name] [--out file] [--append]  collect A/B observations from workspace runs
   conclave version
 
 Environment:

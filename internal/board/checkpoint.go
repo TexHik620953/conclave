@@ -51,8 +51,8 @@ func loadTaskCheckpoint(ctx context.Context, workspaceRoot, boardDir, taskID str
 	if json.Unmarshal(b, &cp) != nil || cp.Dir == "" || cp.RepoDir == "" {
 		return nil, false
 	}
-	if cp.Version > checkpointFormatVersion {
-		// A newer runtime wrote this checkpoint; do not guess its semantics.
+	if cp.Version != checkpointFormatVersion {
+		// Only the current checkpoint format is supported; do not guess semantics.
 		return nil, false
 	}
 	// A copied workspace carries checkpoints with absolute paths from the old

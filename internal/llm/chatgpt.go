@@ -119,26 +119,9 @@ func (c *ChatGPT) buildRequest(model Model, req Request) ([]byte, error) {
 		Stream:       true,
 		Store:        false,
 	}
-	maxOut := req.MaxTokens
-	if maxOut == 0 {
-		maxOut = model.MaxOutput
-	}
-	if maxOut <= 0 {
-		maxOut = 8192
-	}
-	const maxSafeOutput = 32768
-	if maxOut > maxSafeOutput {
-		maxOut = maxSafeOutput
-	}
-	if model.Context > 0 {
-		estimated := estimateResponsesTokens(out.Instructions, input, tools)
-		remaining := model.Context - estimated - 512
-		if remaining < 512 {
-			return nil, fmt.Errorf("context window exceeded: estimated input %d leaves no room for output in %d tokens; compact the conversation", estimated, model.Context)
-		}
-		if maxOut > remaining {
-			maxOut = remaining
-		}
+	maxOut, err := model.outputLimit(req.MaxTokens, estimateResponsesTokens(out.Instructions, input, tools))
+	if err != nil {
+		return nil, err
 	}
 	out.MaxOutputTokens = maxOut
 	if req.Temperature > 0 {

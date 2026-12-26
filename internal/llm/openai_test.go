@@ -238,20 +238,3 @@ func TestReasoningEffortRequiresEffortCapability(t *testing.T) {
 		}
 	}
 }
-
-func TestCompletionLimitIsCapped(t *testing.T) {
-	c := NewOpenAI(config.Provider{BaseURL: "http://example.com"})
-	body, err := c.buildRequest(Model{ID: "m", MaxOutput: 1_000_000, Context: 128000}, Request{Messages: []domain.Message{{Role: domain.RoleUser, Content: "hello"}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var payload struct {
-		MaxTokens int `json:"max_tokens"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload.MaxTokens > 32768 || payload.MaxTokens <= 0 {
-		t.Fatalf("max_tokens = %d", payload.MaxTokens)
-	}
-}
