@@ -41,6 +41,26 @@ func TestStreamTermination(t *testing.T) {
 	}
 }
 
+func TestStreamRecordsTransportRetriesSeparately(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`)
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	defer srv.Close()
+	got, err := Collect(context.Background(), NewOpenAI(config.Provider{BaseURL: srv.URL}), Model{ID: "m"}, Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != "ok" || got.Usage.Requests != 1 || got.Usage.TransportRetries != 1 {
+		t.Fatalf("result = %#v", got)
+	}
+}
+
 func TestOllamaQwenRecovery(t *testing.T) {
 	for _, finish := range []string{"length", "stop"} {
 		t.Run(finish, func(t *testing.T) {

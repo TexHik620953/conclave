@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/gitx"
@@ -14,16 +15,31 @@ func conflictFixTitle(boardID string) string {
 	return "Resolve integration conflict for " + boardID
 }
 
-func (s *Service) mergeApprovedTasks(ctx context.Context) (int, bool, error) {
+func (s *Service) mergeApprovedTasks(ctx context.Context) (merged int, conflictFix bool, err error) {
 	s.mu.Lock()
 	run := cloneRun(s.run)
 	s.mu.Unlock()
 	if run == nil || run.IntegrationDir == "" {
 		return 0, false, nil
 	}
+	if err := validateRunWorkspacePaths(run, s.cwd); err != nil {
+		return 0, false, err
+	}
+	started := time.Now()
+	defer func() {
+		if s.usage != nil {
+			ended := time.Now()
+			outcome := "ok"
+			if err != nil {
+				outcome = "error"
+			}
+			_ = s.usage.AddSpan(ctx, domain.MetricSpan{
+				Kind: "interval", Name: "merge", RunID: run.ID, SessionID: s.sessionID, StartedAt: started, EndedAt: ended,
+				DurationMS: ended.Sub(started).Milliseconds(), Outcome: outcome,
+			})
+		}
+	}()
 	integration := gitx.Repo{Dir: run.IntegrationDir}
-	merged := 0
-	conflictFix := false
 	hasFix := map[string]bool{}
 	for _, existing := range run.Tasks {
 		for _, t := range run.Tasks {

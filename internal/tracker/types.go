@@ -1,10 +1,6 @@
 package tracker
 
 import (
-	"crypto/sha1"
-	"encoding/hex"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -116,7 +112,30 @@ type Project struct {
 	Key       string    `json:"key"`
 	Name      string    `json:"name"`
 	Root      string    `json:"root"`
+	Remote    string    `json:"remote,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+const (
+	BindingLinked            = "linked"
+	BindingNeedsConfirmation = "needs_binding"
+)
+
+type ProjectCandidate struct {
+	Project
+	TaskCount  int       `json:"task_count"`
+	Paths      []string  `json:"paths,omitempty"`
+	Origins    []string  `json:"origins,omitempty"`
+	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+}
+
+type ProjectBinding struct {
+	Status         string             `json:"status"`
+	Path           string             `json:"path"`
+	ObservedRoot   string             `json:"observed_root,omitempty"`
+	ObservedRemote string             `json:"observed_remote,omitempty"`
+	Message        string             `json:"message,omitempty"`
+	Candidates     []ProjectCandidate `json:"candidates,omitempty"`
 }
 
 type Filter struct {
@@ -175,33 +194,24 @@ type WorkerSlot struct {
 	Labels       []string
 }
 
-// DetectProject derives a stable project identity from the git remote or the
-// absolute repository path, and a Jira-like key from the directory name.
+// DetectProject observes the repository root and remote for cwd. Project IDs
+// are local and persisted on creation, never derived from the remote or path:
+// either can change when a repository is copied, moved or reconnected.
 func DetectProject(cwd string) Project {
-	root := cwd
-	if out, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output(); err == nil {
-		root = strings.TrimSpace(string(out))
-	}
-	identity := root
-	if out, err := exec.Command("git", "-C", root, "remote", "get-url", "origin").Output(); err == nil {
-		if remote := normalizeRemote(strings.TrimSpace(string(out))); remote != "" {
-			identity = remote
-		}
-	}
-	sum := sha1.Sum([]byte(identity))
-	id := "prj_" + hex.EncodeToString(sum[:8])
-	base := filepath.Base(root)
-	if base == "." || base == "/" || base == "" {
-		base = "project"
-	}
-	return Project{ID: id, Key: projectKey(base), Name: base, Root: root}
+	obs := observeProject(cwd)
+	return Project{Key: obs.key, Name: obs.name, Root: obs.root, Remote: obs.remote}
 }
 
 func normalizeRemote(s string) string {
 	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "git@") {
+		s = strings.TrimPrefix(s, "git@")
+		if i := strings.IndexByte(s, ':'); i >= 0 {
+			s = s[:i] + "/" + s[i+1:]
+		}
+	}
 	s = strings.TrimSuffix(s, ".git")
-	s = strings.ReplaceAll(s, "git@", "")
-	s = strings.ReplaceAll(s, ":", "/")
+	s = strings.TrimRight(s, "/")
 	return strings.ToLower(s)
 }
 

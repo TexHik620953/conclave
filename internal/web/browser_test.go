@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -304,6 +305,86 @@ profiles:
 		t.Fatal(err)
 	}
 	runBrowser(t, env, "usage", project)
+}
+
+func TestUsageRunsBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Usage Runs Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO runs(id,session_id,phase,data,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
+		"run_browser", "ses_browser", "completed", "{}", base.Format(time.RFC3339Nano), base.Add(60*time.Second).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := tracker.New(st.DB(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := tr.Create(ctx, tracker.CreateInput{Title: "Metric task", Complexity: 1, Status: tracker.StatusReview, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := usage.New(st.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range []domain.MetricSpan{
+		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_1", AgentID: "board-1", Model: "free/model", Effort: "medium", StartedAt: base, EndedAt: base.Add(10 * time.Second), DurationMS: 10000, Outcome: "review"},
+		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_2", AgentID: "board-1", Model: "free/model", Effort: "high", StartedAt: base.Add(10 * time.Second), EndedAt: base.Add(20 * time.Second), DurationMS: 10000, Outcome: "review", Reason: "output_limit"},
+		{Kind: "interval", Name: "paused", RunID: "run_browser", Reason: "user_pause", StartedAt: base.Add(20 * time.Second), EndedAt: base.Add(40 * time.Second), DurationMS: 20000},
+		{Kind: "interval", Name: "review", RunID: "run_browser", StartedAt: base.Add(40 * time.Second), EndedAt: base.Add(55 * time.Second), DurationMS: 15000, Outcome: "ok"},
+	} {
+		if err := u.AddSpan(ctx, sp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := u.Add(ctx, usage.Record{
+		RunID: "run_browser", Pool: "pool-1", SessionID: "ses_browser", TaskID: task.ID, AttemptID: "att_1",
+		Provider: "free", Model: "model", Source: "worker", RequestID: "req_1", Effort: "medium", Profile: "default", ProfileVersion: "pv1",
+		StartedAt: base, CreatedAt: base.Add(5 * time.Second), DurationMS: 5000, InputTokens: 400, OutputTokens: 80, CachedTokens: 50, Requests: 1, Outcome: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Add(ctx, usage.Record{
+		RunID: "run_browser", Pool: "pool-1", SessionID: "ses_browser", TaskID: task.ID, AttemptID: "att_2",
+		Provider: "free", Model: "model", Source: "worker", RequestID: "req_2", Effort: "high", Profile: "default", ProfileVersion: "pv1",
+		StartedAt: base.Add(10 * time.Second), CreatedAt: base.Add(15 * time.Second), DurationMS: 5000, InputTokens: 200, OutputTokens: 40, Requests: 1, Outcome: "ok", RetryReason: "output_limit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "usage-runs", project)
 }
 
 func TestAgentsBrowser(t *testing.T) {
@@ -614,6 +695,189 @@ profiles:
 		t.Fatal(err)
 	}
 	runBrowser(t, env, "board-history", project, old.ID, replacement.ID, doneIDs["Completed task 2"])
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func copyBrowserTree(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectBindingBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	global := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(global, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldProject := filepath.Join(root, "old", "Moved App")
+	if err := os.MkdirAll(oldProject, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, oldProject, "init", "-q")
+	runGitTest(t, oldProject, "config", "user.email", "test@example.com")
+	runGitTest(t, oldProject, "config", "user.name", "test")
+	runGitTest(t, oldProject, "config", "core.autocrlf", "false")
+	if err := os.WriteFile(filepath.Join(oldProject, "README.md"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldProject, ".gitignore"), []byte(".conclave/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, oldProject, "add", ".")
+	runGitTest(t, oldProject, "commit", "-qm", "init")
+	runGitTest(t, oldProject, "remote", "add", "origin", "https://example.com/team/moved.git")
+	a, err := app.New(t.Context(), oldProject, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := a.Tracker().Project()
+	task, err := a.Tracker().Create(t.Context(), tracker.CreateInput{Title: "History from another disk", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "new", "Moved App")
+	copyBrowserTree(t, oldProject, moved)
+	runGitTest(t, moved, "remote", "remove", "origin")
+	runBrowser(t, env, "binding", moved, project.ID, task.ID)
+}
+
+func TestTeamApplyBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Apply Project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, project, "init", "-q")
+	runGitTest(t, project, "config", "user.email", "test@example.com")
+	runGitTest(t, project, "config", "user.name", "test")
+	runGitTest(t, project, "config", "core.autocrlf", "false")
+	if err := os.WriteFile(filepath.Join(project, "README.md"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".gitignore"), []byte(".conclave/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, project, "add", ".")
+	runGitTest(t, project, "commit", "-qm", "init")
+	branch := strings.TrimSpace(runGitTest(t, project, "rev-parse", "--abbrev-ref", "HEAD"))
+	runGitTest(t, project, "checkout", "-qb", "integration")
+	if err := os.WriteFile(filepath.Join(project, "result.txt"), []byte("applied result\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, project, "add", "result.txt")
+	runGitTest(t, project, "commit", "-qm", "integration result")
+	runGitTest(t, project, "checkout", "-q", branch)
+	ctx := t.Context()
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	sess := &domain.Session{
+		ID: "ses_apply", Title: "Apply demo", Cwd: project, Mode: domain.ModeConclave,
+		Model: "fake/model", Effort: "medium", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.SaveSession(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	run := &domain.Run{
+		ID: "run_apply_browser", SessionID: sess.ID, Phase: domain.RunCompleted,
+		Goal: "apply result", OriginalGoal: "apply result", MaxIterations: 3,
+		TargetBranch: branch, IntegrationBranch: "integration",
+		Tasks:     []domain.Task{{ID: "T-1", Title: "Write result", Status: domain.TaskDone}},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.SaveRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "apply", project)
 }
 
 func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {

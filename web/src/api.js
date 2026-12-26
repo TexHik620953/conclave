@@ -80,6 +80,7 @@ export const api = {
   addProvider: (id, payload) => request('/api/providers', { method: 'POST', body: JSON.stringify({ id, ...payload }) }),
   providerModels: (id, provider) => request('/api/providers/models', { method: 'POST', body: JSON.stringify({ id, provider }) }),
   addModel: (id, provider, value) => request('/api/providers/model', { method: 'POST', body: JSON.stringify({ id, provider, value }) }),
+  bindProject: (id, projectId, create = false) => request('/api/project/bind', { method: 'POST', body: JSON.stringify({ id, project_id: projectId, new_project: create }) }),
   board: (id) => request('/api/board?id=' + encodeURIComponent(id)),
   createTask: (id, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task }) }),
   updateTask: (id, taskId, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, task }) }),
@@ -90,6 +91,8 @@ export const api = {
   taskLogs: (id, taskId, attemptId) => request('/api/board/task/logs?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId) + '&attempt=' + encodeURIComponent(attemptId)),
   queue: (id, action) => request('/api/board/queue', { method: 'POST', body: JSON.stringify({ id, action }) }),
   conclave: (id, action, run_id) => request('/api/conclave/action', { method: 'POST', body: JSON.stringify({ id, action, run_id }) }),
+  conclavePreview: (id, runId) => request('/api/conclave/preview?id=' + encodeURIComponent(id) + (runId ? '&run_id=' + encodeURIComponent(runId) : '')),
+  conclaveApply: (id, payload) => request('/api/conclave/apply', { method: 'POST', body: JSON.stringify({ id, ...payload }) }),
 }
 
 function subscribe(path, handlers, onStatus) {

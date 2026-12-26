@@ -33,6 +33,43 @@ func (f *fakeClient) Stream(ctx context.Context, m llm.Model, req llm.Request, s
 	return sink(llm.Event{Type: llm.EventDone})
 }
 
+func TestRuntimeRecordsRequestAndSafeToolMetrics(t *testing.T) {
+	dir := t.TempDir()
+	rt := New(Config{
+		AgentID: "test", SessionID: "ses_metrics", RunID: "run_metrics", AttemptID: "att_metrics", Pool: "pool-1",
+		ProfileName: "default", ProfileVersion: "pv-1", RetryReason: "attempt_failed",
+		Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000}, Effort: "medium",
+		Client: &fakeClient{}, System: "test", Cwd: dir, Mode: domain.ModeBuild, Tools: tools.Builtins(),
+	})
+	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "write"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Records) != 2 {
+		t.Fatalf("records = %#v", res.Records)
+	}
+	rec := res.Records[0]
+	if rec.RunID != "run_metrics" || rec.AttemptID != "att_metrics" || rec.Pool != "pool-1" || rec.Profile != "default" || rec.ProfileVersion != "pv-1" || rec.RequestID == "" || rec.Step != 0 || rec.Outcome != "ok" || rec.StartedAt.IsZero() || rec.DurationMS < 0 {
+		t.Fatalf("request metrics = %#v", rec)
+	}
+	if rec.RetryReason != "attempt_failed" || rec.Effort == "" {
+		t.Fatalf("request metadata = %#v", rec)
+	}
+	toolSpan := domain.MetricSpan{}
+	found := false
+	for _, sp := range res.Spans {
+		if sp.Kind == "tool" && sp.Name == "write_file" {
+			toolSpan, found = sp, true
+		}
+	}
+	if !found {
+		t.Fatalf("tool spans = %#v", res.Spans)
+	}
+	if toolSpan.DurationMS < 0 || toolSpan.SizeBefore == 0 || toolSpan.SizeAfter == 0 || len(toolSpan.ChangedPaths) != 1 || toolSpan.ChangedPaths[0] != "hello.txt" || toolSpan.Outcome != "ok" {
+		t.Fatalf("tool span = %#v", toolSpan)
+	}
+}
+
 func TestRuntimeExecutesToolLoop(t *testing.T) {
 	dir := t.TempDir()
 	rt := New(Config{

@@ -44,8 +44,55 @@ func TestRunUsesConfiguredCommandsAndSkipsWithoutDetection(t *testing.T) {
 		t.Fatalf("configured result = %+v", res)
 	}
 	res = Run(context.Background(), &config.Config{}, dir)
-	if res.Status != StatusSkipped || Format(res, 1000) != "verification: skipped (no verification commands)" {
-		t.Fatalf("skipped result = %+v (%q)", res, Format(res, 1000))
+	if res.Status != StatusUnverified || !strings.Contains(Format(res, 1000), "verification: unverified") {
+		t.Fatalf("unverified result = %+v (%q)", res, Format(res, 1000))
+	}
+}
+
+func TestRunDetectsMultipleGoModules(t *testing.T) {
+	dir := t.TempDir()
+	for _, module := range []string{"api", "worker"} {
+		sub := filepath.Join(dir, module)
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "go.mod"), []byte("module example.com/"+module+"\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "ok_test.go"), []byte("package "+module+"\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commands := Commands(&config.Config{}, dir)
+	if len(commands) != 2 || !strings.Contains(commands[0], "go -C api test ./...") || !strings.Contains(commands[1], "go -C worker test ./...") {
+		t.Fatalf("multi-module commands = %v", commands)
+	}
+	res := Run(t.Context(), &config.Config{}, dir)
+	if res.Status != StatusPassed || len(res.Commands) != 2 {
+		t.Fatalf("multi-module result = %+v", res)
+	}
+}
+
+func TestTaskVerificationSeparatesTrustedChecksAndManualEvidence(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{Verification: config.VerificationConfig{Commands: []string{"echo trusted-ok"}}}
+	res := RunForTask(t.Context(), cfg, dir, []string{"check:1", "manually checked the report", "go test ./..."}, false)
+	if res.Status != StatusPassed || len(res.RequestedChecks) != 1 || res.RequestedChecks[0] != "check:1" {
+		t.Fatalf("trusted result = %+v", res)
+	}
+	if len(res.Commands) != 1 || res.Commands[0].Command != "echo trusted-ok" || !strings.Contains(res.Commands[0].Output, "trusted-ok") {
+		t.Fatalf("executed commands = %+v", res.Commands)
+	}
+	if len(res.ManualEvidence) != 2 || !strings.Contains(Format(res, 1000), "manual evidence: manually checked the report") {
+		t.Fatalf("manual evidence = %+v (%s)", res.ManualEvidence, Format(res, 1000))
+	}
+	bad := RunForTask(t.Context(), cfg, dir, []string{"check:9"}, false)
+	if bad.OK() || len(bad.Commands) != 1 || !strings.Contains(bad.Commands[0].Output, "no trusted recipe") {
+		t.Fatalf("unresolved reference = %+v", bad)
+	}
+	research := RunForTask(t.Context(), cfg, dir, []string{"check:1", "read the design"}, true)
+	if research.Status != StatusNotApplicable || len(research.Commands) != 0 || !strings.Contains(Format(research, 1000), "not_applicable") {
+		t.Fatalf("research verification = %+v", research)
 	}
 }
 

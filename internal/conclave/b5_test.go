@@ -19,7 +19,7 @@ import (
 
 func b5Config(model string) *config.Config {
 	return &config.Config{Providers: map[string]config.Provider{"fake": {
-		BaseURL: "http://fake", MaxParallel: 1, Models: map[string]config.Model{"m": {Context: 100000}},
+		BaseURL: "http://fake", MaxParallel: 1, Models: map[string]config.Model{"m": {Context: 100000, Capabilities: config.Capabilities{Tools: true}}},
 	}}}
 }
 
@@ -152,6 +152,28 @@ func TestReconcileMissingModelBeforeWork(t *testing.T) {
 	got, _ := tr.Get(t.Context(), task.ID)
 	if got.Status != tracker.StatusReady || got.Attempts != 0 {
 		t.Fatalf("missing model consumed attempt: %+v", got)
+	}
+}
+
+func TestReconcileRejectsModelWithoutToolsCompatibility(t *testing.T) {
+	dir, tr := featureRepo(t)
+	cfg := b5Config("fake/m")
+	cfg.Providers["fake"].Models["m"] = config.Model{Context: 100000, Capabilities: config.Capabilities{Tools: false}}
+	profile := config.Profile{
+		Master:  config.AgentConfig{Model: "fake/m"},
+		Agent:   config.AgentConfig{Model: "fake/m"},
+		Workers: []config.WorkerConfig{{ID: "coder", Model: "fake/m", Complexity: []int{1}, Instances: 1}},
+		Limits:  config.Limits{MaxParallel: 1},
+	}
+	svc := New(Deps{Config: cfg, Profile: profile, Tasks: tr, SessionID: "ses_no_tools", Cwd: dir})
+	task := createTrackerTask(t, tr, tracker.CreateInput{Title: "ready", Status: tracker.StatusReady, RunID: svc.run.ID, BatchID: svc.run.ID})
+	state := svc.Reconcile(t.Context())
+	if state.Action != "stop" || state.Code != "missing_model" || !strings.Contains(state.Reason, "tools capability") {
+		t.Fatalf("reconcile without tools = %+v", state)
+	}
+	got, _ := tr.Get(t.Context(), task.ID)
+	if got.Attempts != 0 || got.Status != tracker.StatusReady {
+		t.Fatalf("incompatible model consumed work: %+v", got)
 	}
 }
 

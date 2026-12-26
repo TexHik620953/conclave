@@ -17,6 +17,18 @@ in a project drops the inherited search key.
 Use `conclave config path` to print the project path and
 `conclave config validate` to validate the merged result.
 
+Fresh installations are seeded with a free-only OpenRouter profile
+(`deepseek/deepseek-chat-v3-0324:free` and `qwen/qwen3-coder:free`). Local
+Ollama (`qwen3.5:9b`) is always present in `providers` but is not selected as
+the default profile. Existing explicit provider/profile settings are not
+replaced when opening a workspace. Models and worker retry models must advertise
+`capabilities.tools: true`; otherwise Reconcile reports the worker unavailable
+before a task is claimed.
+
+Timing and token metrics are available as anonymized JSON with
+`conclave metrics export [--db path] [--out file]` (or Web
+`/api/usage/export`). The export needs only SQLite, not a running model.
+
 ## Minimal example
 
 ```yaml
@@ -29,7 +41,7 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
     max_parallel: 8
     models:
-      deepseek/deepseek-chat:
+      deepseek/deepseek-chat-v3-0324:free:
         context: 128000
         max_output: 8192
         capabilities:
@@ -40,17 +52,17 @@ providers:
 profiles:
   default:
     agent:
-      model: openrouter/deepseek/deepseek-chat
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: medium
       temperature: 0.2
       max_steps: 120
     master:
-      model: openrouter/deepseek/deepseek-chat
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: high
       max_steps: 80
     workers:
       - id: coder
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3]
         instances: 4
@@ -94,12 +106,12 @@ and headless runs.
 | `headers` | Optional extra HTTP headers |
 | `models` | Models enabled for this provider |
 
-Model IDs may contain slashes, for example `deepseek/deepseek-chat` under the
-OpenRouter provider. The first slash in a model reference separates provider and
-model:
+Model IDs may contain slashes, for example `deepseek/deepseek-chat-v3-0324:free`
+under the OpenRouter provider. The first slash in a model reference separates
+provider and model:
 
 ```yaml
-model: openrouter/deepseek/deepseek-chat
+model: openrouter/deepseek/deepseek-chat-v3-0324:free
 ```
 
 ### Models
@@ -125,7 +137,7 @@ Build-mode agent.
 
 ```yaml
 agent:
-  model: openrouter/deepseek/deepseek-chat
+  model: openrouter/deepseek/deepseek-chat-v3-0324:free
   effort: medium
   temperature: 0.2
   max_steps: 120
@@ -137,7 +149,7 @@ Conclave planning and review agent.
 
 ```yaml
 master:
-  model: openrouter/anthropic/claude-sonnet-4
+  model: openrouter/qwen/qwen3-coder:free
   effort: high
   max_steps: 80
 ```
@@ -357,8 +369,7 @@ process environment.
 
 | Variable | Purpose |
 |---|---|
-| `DEEPSEEK_API_KEY` | Default DeepSeek key |
-| `OPENROUTER_API_KEY` | Default OpenRouter key |
+| `OPENROUTER_API_KEY` | API key for the free OpenRouter models in the seeded profile |
 | `CONCLAVE_DB` | Override the global SQLite path used by CLI helpers |
 | `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Time to first token, default `180s` |
 | `CONCLAVE_LLM_IDLE_TIMEOUT` | Max stream idle time, default `180s` |
@@ -375,6 +386,14 @@ Workspace databases are normally stored under:
 
 The standalone `conclave sessions` command uses `CONCLAVE_DB` or the default
 global data directory.
+
+Project IDs are local opaque identifiers assigned on creation. The workspace
+database also records path and origin history. Adding, changing or removing
+`origin` at a known path keeps the same project. A copied workspace on another
+path without a matching origin asks for explicit confirmation (Web dialog or
+`/link` in TUI) before its existing tasks are linked; nothing is linked or
+overwritten automatically. Worktrees, checkpoints and run paths outside the
+currently opened workspace are never resumed.
 
 ## Timeouts and long-running models
 
@@ -458,6 +477,21 @@ and end. In Git worktrees, a change to HEAD, tracked content or non-ignored
 artifacts during automatic verification fails the check. Keep generated
 files in temporary directories or clean them up before checks finish.
 
+`verify.Commands` also detects multiple Go modules below the workspace and runs
+`go -C <module> test ./...` for each. With no configured or detected recipe the
+status is `unverified`, not `passed`. Task `verification` entries are evidence,
+not commands: an exact configured command or `check:<1-based index>` requests a
+trusted check; other text is recorded as manual evidence. A missing explicit
+check reference fails the task, and research tasks record `not_applicable`.
+
+Applying a completed Team run uses `Preview & apply` in Web or `/apply` in TUI.
+The preview shows target branch/SHA, integration SHA, files, diff, conflicts,
+verification evidence and application state. If the target base moved, the
+preview asks to reverify the merged result; if checks are not `passed`, apply
+requires an explicit confirmation checkbox (or `/apply confirm unverified`).
+Dirty worktrees, wrong branches and merge conflicts block apply without touching
+user files. A repeated apply is safe; an external merge is detected from Git.
+
 ## Retry escalation
 
 Workers can switch model and effort after the first failed attempt:
@@ -467,7 +501,7 @@ workers:
   - id: coder
     model: ollama/qwen3.5:9b
     effort: medium
-    retry_model: openai/gpt-6.2-sol
+    retry_model: openrouter/qwen/qwen3-coder:free
     retry_effort: high
 ```
 

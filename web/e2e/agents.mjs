@@ -23,8 +23,15 @@ const fixtureAgents = [
     input_tokens: 2000, output_tokens: 500, requests: 4, last_context: 2000, context_window: 128000,
   },
 ]
+const fixtureLastAttempt = {
+  task_id: 'CNC-7', task_title: 'Fix usage card', attempt_id: 'att_last', provider: 'fake', model: 'model',
+  source: 'worker', input_tokens: 1200, output_tokens: 300, cached_tokens: 100, requests: 3, duration_ms: 4200,
+  created_at: new Date().toISOString(),
+}
 let currentAgents = fixtureAgents
-await page.route('**/api/agents**', route => route.fulfill({ json: { agents: currentAgents } }))
+await page.route('**/api/agents**', route => route.fulfill({
+  json: { agents: currentAgents, last_attempt: currentAgents.length ? null : fixtureLastAttempt },
+}))
 
 try {
   const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
@@ -73,9 +80,16 @@ try {
   currentAgents = []
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
   await page.locator('.agents-empty').waitFor()
-  assert.match(await page.locator('.agents-empty').innerText(), /No agents running/)
-  await page.getByRole('button', { name: 'Open board', exact: true }).click()
-  await page.waitForURL('**/board')
+  const emptyText = await page.locator('.agents-empty').innerText()
+  assert.match(emptyText, /No agents running/)
+  const last = page.locator('.last-attempt-card')
+  await last.waitFor()
+  assert.match(await last.innerText(), /Last attempt/i)
+  assert.match(await last.innerText(), /CNC-7/)
+  assert.match(await last.innerText(), /fake\/model/)
+  assert.match(await last.innerText(), /1\.2k in/)
+  await last.getByRole('button', { name: 'Usage by run', exact: true }).click()
+  await page.waitForURL('**/usage')
 
   currentAgents = fixtureAgents
   await page.goto(`${host}/workspaces/${workspace.slug}/agents`)

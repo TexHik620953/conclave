@@ -147,6 +147,7 @@ const comment = ref('')
 const form = reactive({ title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status: 'backlog', requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
 
 const allTasks = computed(() => store.board.tasks || [])
+const bindingPending = computed(() => store.board.project_binding?.status === 'needs_binding')
 function isAttention(task) {
   return ['review', 'blocked', 'needs_planning'].includes(task.status) || (task.status === 'backlog' && !!(task.failure_reason || task.failure_at))
 }
@@ -639,7 +640,7 @@ const stats = computed(() => {
           <progress v-if="stats.total" :max="stats.total" :value="stats.done" aria-label="Completed tasks"/>
         </div>
       </div>
-      <div class="board-actions">
+      <div v-if="!bindingPending" class="board-actions">
         <div class="board-search">
           <Search/>
           <input v-model="search" class="search" aria-label="Search tasks" placeholder="Search tasks…" @keydown.esc.stop="clearSearch" />
@@ -671,7 +672,16 @@ const stats = computed(() => {
       <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Coordinator is finishing…' : 'Approve & start' }}</button>
     </div>
 
-    <div v-if="!store.board.project" class="board-empty board-loading" role="status">
+    <div v-if="bindingPending" class="board-empty">
+      <div class="empty-mark"><TriangleAlert/></div>
+      <h3>Project history needs confirmation</h3>
+      <p>{{ store.board.project_binding.message }}</p>
+      <div class="board-empty-actions">
+        <button class="btn primary" @click="store.projectBindingOpen = true">Review projects</button>
+      </div>
+    </div>
+
+    <div v-else-if="!store.board.project" class="board-empty board-loading" role="status">
       <span class="spinner"></span>
       <p>Loading board…</p>
     </div>

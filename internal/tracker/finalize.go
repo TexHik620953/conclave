@@ -11,6 +11,7 @@ import (
 
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/gitx"
+	"github.com/texhik/conclave/internal/pathx"
 )
 
 // Outcome is immutable once published. Revision is the one returned when
@@ -24,6 +25,11 @@ type Outcome struct {
 	Branch, Commit, RunID      string
 	VerifyStatus, VerifyOutput string
 	Summary                    string
+	AgentID                    string
+	Model, Effort              string
+	Profile, ProfileVersion    string
+	RetryReason                string
+	StartedAt                  time.Time
 }
 
 type commitIntent struct {
@@ -37,6 +43,12 @@ func (s *Service) PrepareCommit(ctx context.Context, o Outcome, dir, parent stri
 	if o.To != StatusReview || dir == "" || parent == "" || o.Branch == "" {
 		return ErrConflict
 	}
+	if err := s.requireBound(); err != nil {
+		return err
+	}
+	if !pathx.Within(s.workspace, dir) {
+		return fmt.Errorf("worktree %q is outside this workspace", dir)
+	}
 	payload, err := json.Marshal(commitIntent{o, dir, parent})
 	if err != nil {
 		return err
@@ -47,7 +59,7 @@ func (s *Service) PrepareCommit(ctx context.Context, o Outcome, dir, parent stri
 		AND a.id=? AND a.worker=c.owner AND c.owner=t.claim_owner AND a.status='running' AND a.attempt_no=t.attempts
 		AND julianday(c.expires_at)>julianday('now')
 		ON CONFLICT(attempt_id) DO UPDATE SET payload=excluded.payload WHERE completed=0`,
-		string(payload), s.project.ID, o.TaskID, o.Revision, o.AttemptNo, o.Owner, o.AttemptID))
+		string(payload), s.projectID(), o.TaskID, o.Revision, o.AttemptNo, o.Owner, o.AttemptID))
 }
 
 func (s *Service) recoverCommits(ctx context.Context, expiredOnly bool) error {
@@ -55,7 +67,7 @@ func (s *Service) recoverCommits(ctx context.Context, expiredOnly bool) error {
 		JOIN tracker_tasks t ON t.id=f.task_id JOIN task_attempts a ON a.id=f.attempt_id
 		JOIN tracker_claims c ON c.task_id=t.id
 		WHERE f.completed=0 AND t.project_id=? AND t.status='in_progress' AND a.status='running'
-		AND (NOT ? OR julianday(c.expires_at)<=julianday('now'))`, s.project.ID, expiredOnly)
+		AND (NOT ? OR julianday(c.expires_at)<=julianday('now'))`, s.projectID(), expiredOnly)
 	if err != nil {
 		return err
 	}
@@ -76,6 +88,15 @@ func (s *Service) recoverCommits(ctx context.Context, expiredOnly bool) error {
 		return err
 	}
 	for _, in := range intents {
+		if !pathx.Within(s.workspace, in.Dir) {
+			in.To = StatusBlocked
+			in.Commit = ""
+			in.Summary = "Recovery blocked: recorded worktree path is outside this workspace: " + in.Dir
+			if _, err = s.finalize(ctx, in.Outcome, true); err != nil && !errors.Is(err, ErrConflict) {
+				return err
+			}
+			continue
+		}
 		repo := gitx.Repo{Dir: in.Dir}
 		branch, bErr := repo.CurrentBranch(ctx)
 		head, hErr := repo.Head(ctx)
@@ -150,11 +171,11 @@ func (s *Service) finalize(ctx context.Context, o Outcome, recovery bool) (strin
 		WHERE project_id=? AND id=? AND revision=? AND status='in_progress' AND attempts=? AND claim_owner=?
 		AND EXISTS(SELECT 1 FROM tracker_claims WHERE task_id=? AND owner=? AND (? OR julianday(expires_at)>julianday(?)))`,
 		o.To, now, o.To, o.To, now, o.To, o.Summary, o.To, now, o.Branch, o.Commit, o.RunID, o.VerifyStatus, o.VerifyOutput,
-		s.project.ID, o.TaskID, o.Revision, o.AttemptNo, o.Owner, o.TaskID, o.Owner, recovery, now))
+		s.projectID(), o.TaskID, o.Revision, o.AttemptNo, o.Owner, o.TaskID, o.Owner, recovery, now))
 	if errors.Is(err, ErrConflict) {
 		var id string
 		e := tx.QueryRowContext(ctx, `SELECT f.result_id FROM attempt_finalizations f JOIN tracker_tasks t ON t.id=f.task_id
-			WHERE t.project_id=? AND f.attempt_id=? AND f.completed=1 AND f.payload=?`, s.project.ID, o.AttemptID, string(payload)).Scan(&id)
+			WHERE t.project_id=? AND f.attempt_id=? AND f.completed=1 AND f.payload=?`, s.projectID(), o.AttemptID, string(payload)).Scan(&id)
 		if e == nil {
 			return id, nil
 		}

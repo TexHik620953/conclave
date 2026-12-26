@@ -17,8 +17,8 @@ let refreshTimer = null
 let deleteTimer = null
 
 const columns = [
-  { key: 'needs_answer', label: 'Needs answer', hint: 'waiting for you' },
-  { key: 'master_review', label: 'Coordinator review', hint: 'AI is reviewing' },
+  { key: 'needs_answer', label: 'Needs your answer', hint: 'waiting for you' },
+  { key: 'master_review', label: 'Coordinator deciding', hint: 'AI is handling it' },
   { key: 'answered_me', label: 'Answered by me', hint: 'resolved' },
   { key: 'answered_ai', label: 'Answered by AI', hint: 'resolved automatically' },
 ]
@@ -178,7 +178,7 @@ function answerText(q) {
   return selected.filter(Boolean).join(', ') || 'No answer'
 }
 function statusLabel(s) {
-  return ({ pending_human: 'Needs human', pending_answer: 'Needs answer', pending_master: 'Coordinator review', answered: 'Resolved' })[s] || s
+  return ({ pending_human: 'Needs your answer', pending_answer: 'Waiting for you', pending_master: 'Coordinator deciding', answered: 'Resolved' })[s] || s
 }
 function dateLabel(value) {
   return value ? new Date(value).toLocaleString() : ''

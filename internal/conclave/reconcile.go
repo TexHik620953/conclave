@@ -105,6 +105,19 @@ func (s *Service) Reconcile(ctx context.Context) ReconcileState {
 	if queueStatus != nil {
 		state.Queue = queueStatus()
 	}
+	if s.tasks != nil && s.tasks.Binding().Status != tracker.BindingLinked {
+		binding := s.tasks.Binding()
+		state.Action, state.Code, state.Reason = "stop", "project_binding", binding.Message
+		state.AllowedActions = []string{}
+		return state
+	}
+	if run.Phase == domain.RunPaused || run.Phase == domain.RunFailed || run.Phase == domain.RunRunning || run.Phase == domain.RunReviewing {
+		if err := validateRunWorkspacePaths(run, s.cwd); err != nil {
+			state.Action, state.Code, state.Reason = "stop", "stale_paths", err.Error()
+			state.AllowedActions = []string{"cancel"}
+			return state
+		}
+	}
 	tasks := s.reconcileTasks(ctx, run)
 	known := map[string]bool{}
 	readySet := map[string]bool{}
@@ -241,11 +254,15 @@ func (s *Service) reconcileAvailability(queue QueueState, tasks []reconcileTask,
 		case strings.TrimSpace(w.Model) == "":
 			ws.Configured, ws.Reason = false, fmt.Sprintf("worker %s has no model", w.ID)
 		default:
-			if _, err := s.cfg.ResolveModel(w.Model); err != nil {
+			if resolved, err := s.cfg.ResolveModel(w.Model); err != nil {
 				ws.Configured, ws.Reason = false, fmt.Sprintf("worker %s model %q unavailable: %v", w.ID, w.Model, err)
+			} else if !resolved.Config.Capabilities.Tools {
+				ws.Configured, ws.Reason = false, fmt.Sprintf("worker %s model %q is not compatible: tools capability is disabled", w.ID, w.Model)
 			} else if w.RetryModel != "" {
-				if _, err := s.cfg.ResolveModel(w.RetryModel); err != nil {
+				if resolvedRetry, err := s.cfg.ResolveModel(w.RetryModel); err != nil {
 					ws.Configured, ws.Reason = false, fmt.Sprintf("worker %s retry_model %q unavailable: %v", w.ID, w.RetryModel, err)
+				} else if !resolvedRetry.Config.Capabilities.Tools {
+					ws.Configured, ws.Reason = false, fmt.Sprintf("worker %s retry_model %q is not compatible: tools capability is disabled", w.ID, w.RetryModel)
 				}
 			}
 		}

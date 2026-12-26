@@ -1,6 +1,9 @@
 package domain
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // SummarizeRun builds a stable status summary that does not depend on which
 // conversation is currently open in the UI.
@@ -33,6 +36,15 @@ func SummarizeRun(run *Run) RunSummary {
 	if run.IntegrationBranch != "" {
 		verify["branch"] = run.IntegrationBranch
 	}
+	if run.IntegrationVerifiedSHA != "" {
+		verify["commit"] = run.IntegrationVerifiedSHA
+	}
+	application := map[string]string{"status": "unknown"}
+	if run.AppliedAt != nil {
+		application = map[string]string{"status": "applied", "sha": run.AppliedSHA, "at": run.AppliedAt.Format(time.RFC3339)}
+	} else if run.Phase != RunCompleted {
+		application = map[string]string{"status": "not_applicable"}
+	}
 	allowed := []string{}
 	switch run.Phase {
 	case RunApproval:
@@ -50,7 +62,7 @@ func SummarizeRun(run *Run) RunSummary {
 		ID: run.ID, SessionID: run.SessionID, Phase: run.Phase,
 		OriginalGoal: strings.TrimSpace(goal), PoolGoal: strings.TrimSpace(run.PoolGoal),
 		Counts: counts, Verification: verify,
-		Application:    map[string]string{"status": "unknown"},
+		Application:    application,
 		AllowedActions: allowed,
 	}
 }

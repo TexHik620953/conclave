@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/texhik/conclave/internal/domain"
@@ -14,9 +15,13 @@ import (
 )
 
 type Service struct {
-	db      *sql.DB
-	project Project
-	bus     *event.Bus
+	db        *sql.DB
+	bus       *event.Bus
+	projectMu sync.RWMutex
+	project   Project
+	binding   ProjectBinding
+	observed  projectObservation
+	workspace string
 }
 
 func (s *Service) SetBus(bus *event.Bus) { s.bus = bus }
@@ -42,17 +47,13 @@ func New(db *sql.DB, cwd string) (*Service, error) {
 	} {
 		_, _ = s.db.Exec(col)
 	}
-	p, err := s.ensureProject(context.Background(), DetectProject(cwd))
-	if err != nil {
+	if err := s.initProject(context.Background(), cwd); err != nil {
 		return nil, err
 	}
-	s.project = p
 	s.backfillResults()
 	s.resolveLegacyPending()
 	return s, nil
 }
-
-func (s *Service) Project() Project { return s.project }
 
 func (s *Service) migrate() error {
 	_, err := s.db.Exec(`
@@ -62,6 +63,21 @@ CREATE TABLE IF NOT EXISTS tracker_projects (
   name TEXT NOT NULL,
   root TEXT NOT NULL,
   created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracker_project_paths (
+  project_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  path_key TEXT NOT NULL UNIQUE,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY(project_id,path_key)
+);
+CREATE TABLE IF NOT EXISTS tracker_project_origins (
+  project_id TEXT NOT NULL,
+  remote TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY(project_id,remote)
 );
 CREATE TABLE IF NOT EXISTS tracker_tasks (
   id TEXT PRIMARY KEY,
@@ -187,38 +203,11 @@ END;`); err != nil {
 	return nil
 }
 
-func (s *Service) ensureProject(ctx context.Context, p Project) (Project, error) {
-	var existing Project
-	var created string
-	err := s.db.QueryRowContext(ctx, `SELECT id,key,name,root,created_at FROM tracker_projects WHERE id=?`, p.ID).
-		Scan(&existing.ID, &existing.Key, &existing.Name, &existing.Root, &created)
-	if err == nil {
-		existing.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
-		return existing, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return Project{}, err
-	}
-	key := p.Key
-	for i := 2; ; i++ {
-		var one int
-		err := s.db.QueryRowContext(ctx, `SELECT 1 FROM tracker_projects WHERE key=?`, key).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			break
-		}
-		if err != nil {
-			return Project{}, err
-		}
-		key = fmt.Sprintf("%s%d", p.Key, i)
-	}
-	p.Key = key
-	p.CreatedAt = time.Now()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO tracker_projects(id,key,name,root,created_at) VALUES(?,?,?,?,?)`,
-		p.ID, p.Key, p.Name, p.Root, p.CreatedAt.Format(time.RFC3339Nano))
-	return p, err
-}
-
 func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Task, error) {
+	if err := s.requireBound(); err != nil {
+		return nil, err
+	}
+	project := s.currentProject()
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Title == "" {
 		return nil, fmt.Errorf("task title is required")
@@ -255,10 +244,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 	}
 	defer tx.Rollback()
 	var num int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0)+1 FROM tracker_tasks WHERE project_id=?`, s.project.ID).Scan(&num); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(number),0)+1 FROM tracker_tasks WHERE project_id=?`, project.ID).Scan(&num); err != nil {
 		return nil, err
 	}
-	id := fmt.Sprintf("%s-%d", s.project.Key, num)
+	id := fmt.Sprintf("%s-%d", project.Key, num)
 	now := time.Now()
 	var readyAt any
 	if in.Status == StatusReady {
@@ -267,7 +256,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 	_, err = tx.ExecContext(ctx, `INSERT INTO tracker_tasks(
 		id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,base_commit,created_at,updated_at,ready_at,replaces_task_id)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id, s.project.ID, num, in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, string(in.Status), in.Component,
+		id, project.ID, num, in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, string(in.Status), in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
 		in.CreatedBy, in.OriginSessionID, in.Assignee, in.RunID, in.BatchID, in.WorkerID, in.BaseCommit, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), readyAt, strings.TrimSpace(in.ReplacesTaskID))
 	if err != nil {
@@ -291,7 +280,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 }
 
 func (s *Service) Get(ctx context.Context, id string) (*Task, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tracker_tasks WHERE id=? AND project_id=?`, id, s.project.ID)
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tracker_tasks WHERE id=? AND project_id=?`, id, s.projectID())
 	t, err := scanTask(row)
 	if err != nil {
 		return nil, err
@@ -319,7 +308,7 @@ func AllowedTransitions(status TaskStatus) []TaskStatus {
 func (s *Service) CountOpen(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracker_tasks WHERE project_id=? AND status NOT IN (?,?)`,
-		s.project.ID, string(StatusDone), string(StatusCancelled)).Scan(&n)
+		s.projectID(), string(StatusDone), string(StatusCancelled)).Scan(&n)
 	return n, err
 }
 
@@ -327,7 +316,7 @@ func (s *Service) List(ctx context.Context, f Filter) ([]Task, error) {
 	var where []string
 	var args []any
 	where = append(where, "project_id=?")
-	args = append(args, s.project.ID)
+	args = append(args, s.projectID())
 	if len(f.Status) > 0 {
 		ph := make([]string, len(f.Status))
 		for i, st := range f.Status {
@@ -448,7 +437,7 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 		worker_id=CASE WHEN ?<>'' THEN ? ELSE worker_id END,updated_at=? WHERE id=? AND project_id=?`,
 		in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
-		in.Assignee, in.Assignee, in.WorkerID, in.WorkerID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		in.Assignee, in.Assignee, in.WorkerID, in.WorkerID, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +506,7 @@ func (s *Service) TransitionAt(ctx context.Context, id string, revision int64, t
 		failure_at=CASE WHEN ?='ready' THEN NULL ELSE failure_at END,
 		cancel_reason=CASE WHEN ?='cancelled' AND ?<>'' THEN ? ELSE cancel_reason END
 		WHERE id=? AND project_id=? AND status=? AND revision=?`,
-		string(to), assignee, now.Format(time.RFC3339Nano), readyAt, release, release, string(to), string(to), string(to), strings.TrimSpace(feedback), strings.TrimSpace(feedback), id, s.project.ID, t.Status, t.Revision))
+		string(to), assignee, now.Format(time.RFC3339Nano), readyAt, release, release, string(to), string(to), string(to), strings.TrimSpace(feedback), strings.TrimSpace(feedback), id, s.projectID(), t.Status, t.Revision))
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +541,7 @@ func (s *Service) TransitionAt(ctx context.Context, id string, revision int64, t
 func (s *Service) StartTask(ctx context.Context, id, owner string) error {
 	now := time.Now()
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,attempts=attempts+CASE WHEN status='claimed' THEN 0 ELSE 1 END,updated_at=? WHERE id=? AND project_id=?`,
-		string(StatusInProgress), owner, now.Format(time.RFC3339Nano), id, s.project.ID)
+		string(StatusInProgress), owner, now.Format(time.RFC3339Nano), id, s.projectID())
 	if err != nil {
 		return err
 	}
@@ -567,7 +556,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if t.Status == StatusClaimed || t.Status == StatusInProgress {
 		return fmt.Errorf("task %s is running; cancel it before deleting", id)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,depends_on FROM tracker_tasks WHERE project_id=? AND id<>?`, s.project.ID, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,depends_on FROM tracker_tasks WHERE project_id=? AND id<>?`, s.projectID(), id)
 	if err != nil {
 		return err
 	}
@@ -609,7 +598,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		`DELETE FROM tracker_tasks WHERE id=? AND project_id=?`,
 	} {
 		if q == `DELETE FROM tracker_tasks WHERE id=? AND project_id=?` {
-			if _, err := tx.ExecContext(ctx, q, id, s.project.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, q, id, s.projectID()); err != nil {
 				return err
 			}
 		} else if _, err := tx.ExecContext(ctx, q, id); err != nil {
@@ -621,7 +610,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 
 func (s *Service) SetExecution(ctx context.Context, id, branch, commit, runID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET branch=?,commit_hash=?,run_id=?,updated_at=? WHERE id=? AND project_id=?`,
-		branch, commit, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		branch, commit, runID, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	if err != nil {
 		return err
 	}
@@ -741,7 +730,7 @@ func (s *Service) ClaimNextWithCheck(ctx context.Context, scope ClaimScope, owne
 			scopeArgs = append(scopeArgs, runScope, runScope)
 		}
 		args := append([]any{string(StatusClaimed), owner, owner, until.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
-			t.ID, s.project.ID, string(StatusReady), t.Revision}, scopeArgs...)
+			t.ID, s.projectID(), string(StatusReady), t.Revision}, scopeArgs...)
 		res, err := tx.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,claim_owner=?,claim_until=?,attempts=attempts+1,updated_at=?
 			WHERE id=? AND project_id=? AND status=? AND revision=?`+scopeSQL, args...)
 		if err != nil {
@@ -787,7 +776,7 @@ func (s *Service) Heartbeat(ctx context.Context, id, owner string, revision int6
 		until, now, id, owner, now)); err != nil {
 		return err
 	}
-	if err = requireOne(tx.ExecContext(ctx, `UPDATE tracker_tasks SET claim_until=? WHERE id=? AND project_id=? AND revision=? AND claim_owner=?`, until, id, s.project.ID, revision, owner)); err != nil {
+	if err = requireOne(tx.ExecContext(ctx, `UPDATE tracker_tasks SET claim_until=? WHERE id=? AND project_id=? AND revision=? AND claim_owner=?`, until, id, s.projectID(), revision, owner)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -799,7 +788,7 @@ func (s *Service) ExpireClaims(ctx context.Context) error {
 }
 
 func (s *Service) doneTaskSet(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tracker_tasks WHERE project_id=? AND status=?`, s.project.ID, string(StatusDone))
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tracker_tasks WHERE project_id=? AND status=?`, s.projectID(), string(StatusDone))
 	if err != nil {
 		return nil, err
 	}
@@ -819,10 +808,13 @@ func (s *Service) RecoverInterrupted(ctx context.Context, reason string) (int, e
 }
 
 func (s *Service) interrupt(ctx context.Context, expiredOnly bool, reason string) (int, error) {
+	if err := s.requireBound(); err != nil {
+		return 0, nil
+	}
 	now := time.Now().Format(time.RFC3339Nano)
 	if expiredOnly {
 		var found int
-		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tracker_claims c JOIN tracker_tasks t ON t.id=c.task_id WHERE t.project_id=? AND julianday(c.expires_at)<=julianday(?))`, s.project.ID, now).Scan(&found)
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tracker_claims c JOIN tracker_tasks t ON t.id=c.task_id WHERE t.project_id=? AND julianday(c.expires_at)<=julianday(?))`, s.projectID(), now).Scan(&found)
 		if err != nil || found == 0 {
 			return 0, err
 		}
@@ -838,7 +830,7 @@ func (s *Service) interrupt(ctx context.Context, expiredOnly bool, reason string
 	rows, err := tx.QueryContext(ctx, `UPDATE tracker_tasks SET status='ready',assignee='',claim_owner='',claim_until=NULL,updated_at=?,ready_at=?
 		WHERE project_id=? AND status IN ('claimed','in_progress')
 		AND (NOT ? OR EXISTS(SELECT 1 FROM tracker_claims c WHERE c.task_id=tracker_tasks.id AND julianday(c.expires_at)<=julianday(?)))
-		RETURNING id`, now, now, s.project.ID, expiredOnly, now)
+		RETURNING id`, now, now, s.projectID(), expiredOnly, now)
 	if err != nil {
 		return 0, err
 	}
@@ -909,8 +901,11 @@ func (s *Service) QueueRunning(ctx context.Context) bool {
 }
 
 func (s *Service) SetDependencies(ctx context.Context, id string, deps []string, actor string) error {
+	if err := s.requireBound(); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET depends_on=?,updated_at=? WHERE id=? AND project_id=?`,
-		jsonList(deps), time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		jsonList(deps), time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	if err != nil {
 		return err
 	}
@@ -921,10 +916,13 @@ func (s *Service) SetDependencies(ctx context.Context, id string, deps []string,
 }
 
 func (s *Service) AssignBatch(ctx context.Context, ids []string, batchID string) error {
+	if err := s.requireBound(); err != nil {
+		return err
+	}
 	now := time.Now().Format(time.RFC3339Nano)
 	for _, id := range ids {
 		_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=CASE WHEN run_id='' THEN ? ELSE run_id END,status=?,updated_at=?,ready_at=COALESCE(ready_at,?) WHERE id=? AND project_id=? AND (run_id='' OR run_id=?)`,
-			batchID, batchID, string(StatusReady), now, now, id, s.project.ID, batchID)
+			batchID, batchID, string(StatusReady), now, now, id, s.projectID(), batchID)
 		if err != nil {
 			return err
 		}
@@ -937,7 +935,7 @@ func (s *Service) AssignBatch(ctx context.Context, ids []string, batchID string)
 }
 
 func (s *Service) ByBatch(ctx context.Context, batchID string) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tracker_tasks WHERE project_id=? AND batch_id=? ORDER BY priority DESC,created_at`, s.project.ID, batchID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+taskColumns+` FROM tracker_tasks WHERE project_id=? AND batch_id=? ORDER BY priority DESC,created_at`, s.projectID(), batchID)
 	if err != nil {
 		return nil, err
 	}
@@ -959,7 +957,7 @@ func (s *Service) ByBatch(ctx context.Context, batchID string) ([]Task, error) {
 func (s *Service) FailToBacklog(ctx context.Context, id, actor, reason string) error {
 	now := time.Now().Format(time.RFC3339Nano)
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,failure_reason=?,failure_at=?,assignee='',updated_at=? WHERE id=? AND project_id=?`,
-		string(StatusBacklog), reason, now, now, id, s.project.ID)
+		string(StatusBacklog), reason, now, now, id, s.projectID())
 	if err != nil {
 		return err
 	}
@@ -973,12 +971,15 @@ func (s *Service) SetTaskStatus(ctx context.Context, id string, status TaskStatu
 }
 
 func (s *Service) StartAttempt(ctx context.Context, taskID string, attemptNo int, agentID, worker, model string) (*Attempt, error) {
+	if err := s.requireBound(); err != nil {
+		return nil, err
+	}
 	a := &Attempt{ID: domain.NewID("att"), TaskID: taskID, AttemptNo: attemptNo, AgentID: agentID, Worker: worker, Model: model, Status: "running", StartedAt: time.Now()}
 	err := requireOne(s.db.ExecContext(ctx, `INSERT INTO task_attempts(id,task_id,attempt_no,agent_id,worker,model,status,started_at)
 		SELECT ?,?,?,?,?,?,?,? FROM tracker_tasks WHERE id=? AND project_id=?
 		AND NOT EXISTS (SELECT 1 FROM task_attempts WHERE task_id=? AND status='running')
 		AND ((claim_owner='' AND status IN ('ready','in_progress')) OR (claim_owner=? AND attempts=? AND status='in_progress'))`,
-		a.ID, a.TaskID, a.AttemptNo, a.AgentID, a.Worker, a.Model, a.Status, a.StartedAt.Format(time.RFC3339Nano), taskID, s.project.ID, taskID, worker, attemptNo))
+		a.ID, a.TaskID, a.AttemptNo, a.AgentID, a.Worker, a.Model, a.Status, a.StartedAt.Format(time.RFC3339Nano), taskID, s.projectID(), taskID, worker, attemptNo))
 	if err != nil {
 		return nil, err
 	}
@@ -992,7 +993,7 @@ func (s *Service) FinishAttempt(ctx context.Context, attemptID, status, branch, 
 
 func (s *Service) Log(ctx context.Context, taskID, attemptID, level, kind, content string) {
 	if len(content) > 200_000 {
-		content = content[:200_000] + "\n…[truncated]"
+		content = content[:200_000] + "\nвЂ¦[truncated]"
 	}
 	var seq int
 	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM task_logs WHERE attempt_id=?`, attemptID).Scan(&seq)
@@ -1228,13 +1229,13 @@ func (s *Service) RefreshDependencyBlockers(ctx context.Context, taskID string) 
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_blockers WHERE task_id=? AND resolved_at IS NULL`, taskID).Scan(&unresolved)
 	if unresolved > 0 {
 		if t.Status == StatusReady {
-			_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee='',claim_owner='',claim_until=NULL,updated_at=? WHERE id=? AND project_id=?`, string(StatusBlocked), now, taskID, s.project.ID)
+			_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee='',claim_owner='',claim_until=NULL,updated_at=? WHERE id=? AND project_id=?`, string(StatusBlocked), now, taskID, s.projectID())
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, taskID)
 			_ = s.addEvent(ctx, taskID, "blocked", "queue", "waiting for dependencies")
 			s.publishBoard("task blocked by dependency: " + taskID)
 		}
 	} else if t.Status == StatusBlocked && (len(t.DependsOn) > 0 || dependencyBlockers > 0) {
-		_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,updated_at=? WHERE id=? AND project_id=?`, string(StatusReady), now, taskID, s.project.ID)
+		_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,updated_at=? WHERE id=? AND project_id=?`, string(StatusReady), now, taskID, s.projectID())
 		_ = s.addEvent(ctx, taskID, "unblocked", "queue", "dependencies satisfied")
 		s.publishBoard("task unblocked: " + taskID)
 	}
@@ -1244,7 +1245,7 @@ func (s *Service) RefreshDependencyBlockers(ctx context.Context, taskID string) 
 func (s *Service) RefreshAllDependencyBlockers(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tracker_tasks
 		WHERE project_id=? AND status IN (?,?) AND depends_on NOT IN ('', '[]')`,
-		s.project.ID, string(StatusReady), string(StatusBlocked))
+		s.projectID(), string(StatusReady), string(StatusBlocked))
 	if err != nil {
 		return err
 	}
@@ -1385,7 +1386,7 @@ func (s *Service) SetPendingResultFeedback(ctx context.Context, taskID, feedback
 
 func (s *Service) backfillResults() {
 	rows, err := s.db.QueryContext(context.Background(), `SELECT id FROM tracker_tasks WHERE project_id=? AND status=? AND NOT EXISTS (SELECT 1 FROM task_results r WHERE r.task_id=tracker_tasks.id)`,
-		s.project.ID, string(StatusReview))
+		s.projectID(), string(StatusReview))
 	if err != nil {
 		return
 	}
@@ -1481,7 +1482,7 @@ func (s *Service) SetBatchID(ctx context.Context, id, batchID, runID string) err
 	// Do not steal a task from another run; explicit orphan adoption uses
 	// AdoptRunMembership.
 	res, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=? AND (run_id='' OR run_id=?)`,
-		batchID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID, runID)
+		batchID, runID, time.Now().Format(time.RFC3339Nano), id, s.projectID(), runID)
 	if err != nil {
 		return err
 	}
@@ -1495,7 +1496,7 @@ func (s *Service) SetBatchID(ctx context.Context, id, batchID, runID string) err
 // unowned task to a run. It never moves a task that belongs to another run.
 func (s *Service) AdoptRunMembership(ctx context.Context, id, runID string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=? AND run_id='' AND batch_id=''`,
-		runID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		runID, runID, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	if err != nil {
 		return err
 	}
@@ -1507,18 +1508,18 @@ func (s *Service) AdoptRunMembership(ctx context.Context, id, runID string) erro
 
 func (s *Service) SetBaseCommit(ctx context.Context, id, commit string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET base_commit=?,updated_at=? WHERE id=? AND project_id=?`,
-		commit, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		commit, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	return err
 }
 
 func (s *Service) SetVerification(ctx context.Context, id, status, output string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET verify_status=?,verify_output=?,updated_at=? WHERE id=? AND project_id=?`,
-		status, output, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		status, output, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	return err
 }
 
 func (s *Service) SetContext(ctx context.Context, id, contextText string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET context=?,updated_at=? WHERE id=? AND project_id=?`,
-		contextText, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		contextText, time.Now().Format(time.RFC3339Nano), id, s.projectID())
 	return err
 }

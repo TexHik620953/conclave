@@ -233,5 +233,23 @@ func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"agents": s.liveAgents(ws)})
+	agents := s.liveAgents(ws)
+	payload := map[string]any{"agents": agents}
+	if len(agents) == 0 {
+		if rec, err := ws.App.Usage().LastAttempt(r.Context()); err == nil && rec != nil {
+			last := map[string]any{
+				"task_id": rec.TaskID, "attempt_id": rec.AttemptID, "agent_id": rec.AgentID,
+				"provider": rec.Provider, "model": rec.Model, "source": rec.Source,
+				"input_tokens": rec.InputTokens, "output_tokens": rec.OutputTokens,
+				"cached_tokens": rec.CachedTokens, "reasoning_tokens": rec.ReasoningTokens,
+				"requests": rec.Requests, "duration_ms": rec.DurationMS, "created_at": rec.CreatedAt,
+			}
+			if task, err := ws.App.Tracker().Get(r.Context(), rec.TaskID); err == nil && task != nil {
+				last["task_title"] = task.Title
+				last["task_status"] = string(task.Status)
+			}
+			payload["last_attempt"] = last
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }

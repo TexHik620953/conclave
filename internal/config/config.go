@@ -599,21 +599,9 @@ const seedYAML = `version: 1
 default_profile: default
 
 # API keys are read from the environment. Never commit real keys.
+# The seeded profile uses free OpenRouter models only. Local Ollama is always
+# available but is not selected as the default automatically.
 providers:
-  deepseek:
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    max_parallel: 4
-    models:
-      deepseek-chat:
-        context: 128000
-        max_output: 8192
-        capabilities: {tools: true, reasoning: false, effort: false}
-      deepseek-reasoner:
-        context: 128000
-        max_output: 65536
-        capabilities: {tools: true, reasoning: true, effort: false}
-
   ollama:
     base_url: http://127.0.0.1:11434/v1
     api_key: ollama
@@ -624,64 +612,50 @@ providers:
         max_output: 8192
         capabilities: {tools: true, reasoning: true, effort: false}
 
-  openai:
-    base_url: https://api.openai.com/v1
-    auth: chatgpt
-    max_parallel: 4
-    models:
-      gpt-6.2-sol:
-        context: 1050000
-        max_output: 131072
-        capabilities: {tools: true, reasoning: true, effort: true}
-      gpt-6-luna:
-        context: 1050000
-        max_output: 131072
-        capabilities: {tools: true, reasoning: true, effort: true}
-
   openrouter:
     base_url: https://openrouter.ai/api/v1
     api_key: ${OPENROUTER_API_KEY}
     max_parallel: 8
     models:
-      deepseek/deepseek-chat:
+      deepseek/deepseek-chat-v3-0324:free:
         context: 128000
         max_output: 8192
         capabilities: {tools: true, reasoning: false, effort: false}
-      anthropic/claude-sonnet-4:
-        context: 200000
-        max_output: 16384
-        capabilities: {tools: true, reasoning: true, effort: true}
+      qwen/qwen3-coder:free:
+        context: 128000
+        max_output: 8192
+        capabilities: {tools: true, reasoning: false, effort: false}
 
 profiles:
   default:
     agent:
-      model: openrouter/deepseek/deepseek-chat
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: medium
       max_steps: 120
     master:
-      model: openrouter/anthropic/claude-sonnet-4
+      model: openrouter/qwen/qwen3-coder:free
       effort: high
     workers:
       - id: coder
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3]
         instances: 4
         tools: [read_file, write_file, edit_file, list_dir, glob, grep, shell, git]
       - id: senior
-        model: openrouter/anthropic/claude-sonnet-4
+        model: openrouter/qwen/qwen3-coder:free
         effort: high
         complexity: [3, 4, 5]
         instances: 2
         tools: [read_file, write_file, edit_file, list_dir, glob, grep, shell, git]
       - id: researcher
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3, 4]
         instances: 3
         tools: [read_file, list_dir, glob, grep, git]
       - id: verifier
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: low
         complexity: [1, 2, 3, 4, 5]
         instances: 2

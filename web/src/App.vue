@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Cpu, Folder, FolderOpen, History, Kanban, Menu, MessageSquare, Plus, Search, Settings2, SquareTerminal, Users, X } from '@lucide/vue'
+import { Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Cpu, Folder, FolderOpen, GitBranch, History, Kanban, Menu, MessageSquare, Plus, Search, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
 import { readRoute, routePath } from './routes'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
@@ -10,7 +10,7 @@ import Mark from './components/Mark.vue'
 import ModelStatus from './components/ModelStatus.vue'
 import { api, connectGlobalEvents } from './api'
 import {
-  closeWorkspace, newSession, openSession, openWorkspace, switchModel,
+  bindProject, closeWorkspace, newSession, openSession, openWorkspace, switchModel,
   openLogs, refreshBoard, store, switchEffort, toast,
 } from './store'
 
@@ -107,6 +107,9 @@ watch(menuOpen, open => {
 }, { flush: 'post' })
 
 const session = computed(() => store.state?.session)
+const projectBinding = computed(() => store.workspace?.project_binding || null)
+function linkWorkspaceProject(projectId) { bindProject(projectId, false) }
+function createWorkspaceProject() { bindProject('', true) }
 const isConclave = computed(() => session.value?.mode === 'conclave')
 const activePage = computed(() => store.view === 'chat' && isConclave.value ? 'conclave' : store.view)
 const changingPage = ref(false)
@@ -477,6 +480,15 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
         </div>
       </header>
 
+      <div v-if="projectBinding?.status === 'needs_binding'" class="project-binding-banner" role="alert">
+        <TriangleAlert/>
+        <div>
+          <b>Project history needs confirmation</b>
+          <p>{{ projectBinding.message }}</p>
+        </div>
+        <button class="btn primary" @click="store.projectBindingOpen = true">Review projects</button>
+      </div>
+
       <div class="content">
         <ChatView v-if="store.view === 'chat'" :key="`${session?.id}:${session?.mode}`">
           <template #status>
@@ -511,6 +523,47 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
     </main>
 
     <ChatHistory ref="historyPanel" />
+    <AppDialog :open="store.projectBindingOpen" panel-class="binding-dialog" title-id="project-binding-title" fallback-focus=".project-binding-banner .btn" @close="store.projectBindingOpen = false">
+      <header class="modal-head">
+        <div>
+          <span class="modal-eyebrow">Workspace moved or copied</span>
+          <h3 id="project-binding-title">Link this folder to existing project data</h3>
+          <p>Existing projects are never linked automatically. Choose the history that belongs to <code>{{ store.workspace.path }}</code>, or create a fresh project.</p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Close project linking" @click="store.projectBindingOpen = false">×</button>
+      </header>
+      <div class="binding-body">
+        <div v-if="!projectBinding?.candidates?.length" class="binding-empty">
+          No stored projects were found in this database. You can start a new local project for this folder.
+        </div>
+        <article v-for="candidate in projectBinding?.candidates || []" :key="candidate.id" class="binding-candidate">
+          <div class="binding-candidate-head">
+            <div>
+              <b>{{ candidate.name }}</b>
+              <code>{{ candidate.key }}</code>
+              <code class="binding-id">{{ candidate.id }}</code>
+              <span class="binding-count">{{ candidate.task_count }} {{ candidate.task_count === 1 ? 'task' : 'tasks' }}</span>
+            </div>
+            <button class="btn primary" :disabled="store.projectBindingBusy" @click="linkWorkspaceProject(candidate.id)">
+              {{ store.projectBindingBusy ? 'Linking…' : 'Link this folder' }}
+            </button>
+          </div>
+          <dl>
+            <div><dt>Current stored root</dt><dd><code>{{ candidate.root }}</code></dd></div>
+            <div v-if="candidate.paths?.length > 1"><dt>Known paths</dt><dd><code v-for="path in candidate.paths" :key="path" class="binding-path">{{ path }}</code></dd></div>
+            <div v-if="candidate.origins?.length"><dt><GitBranch/> Origins</dt><dd><code v-for="origin in candidate.origins" :key="origin" class="binding-path">{{ origin }}</code></dd></div>
+            <div v-if="candidate.last_used_at"><dt>Last activity</dt><dd>{{ new Date(candidate.last_used_at).toLocaleString() }}</dd></div>
+          </dl>
+        </article>
+      </div>
+      <footer class="modal-footer">
+        <span class="form-tip">Linking changes only the folder association; it keeps the project ID and all task history. Queues stay stopped until you start them.</span>
+        <div>
+          <button type="button" class="btn" :disabled="store.projectBindingBusy" @click="createWorkspaceProject">Start a new project here</button>
+          <button type="button" class="btn ghost" @click="store.projectBindingOpen = false">Cancel</button>
+        </div>
+      </footer>
+    </AppDialog>
     <AppDialog :open="store.logsOpen" panel-class="logs-modal" title-id="server-logs-title" fallback-focus=".logs-link" @close="store.logsOpen=false">
       <header><div><h3 id="server-logs-title">Server logs</h3><p class="muted">In-memory log of API and agent requests</p></div><button class="modal-close" aria-label="Close server logs" @click="store.logsOpen=false">×</button></header>
       <pre class="logs-content">{{ store.logs.length ? store.logs.join('\n') : 'No log entries yet.' }}</pre>

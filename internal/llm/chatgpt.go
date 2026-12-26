@@ -233,7 +233,7 @@ func (c *ChatGPT) Stream(ctx context.Context, model Model, req Request, sink fun
 			}
 		}
 		emitted := false
-		err := c.streamOnce(ctx, body, model, func(e Event) error {
+		err := c.streamOnce(ctx, body, model, attempt, func(e Event) error {
 			if e.Type != EventDone {
 				emitted = true
 			}
@@ -268,7 +268,7 @@ func (c *ChatGPT) Stream(ctx context.Context, model Model, req Request, sink fun
 	return lastErr
 }
 
-func (c *ChatGPT) streamOnce(ctx context.Context, body []byte, model Model, sink func(Event) error) error {
+func (c *ChatGPT) streamOnce(ctx context.Context, body []byte, model Model, transportRetries int, sink func(Event) error) error {
 	token, err := ChatGPTAccessToken(ctx)
 	if err != nil {
 		return err
@@ -443,6 +443,7 @@ func (c *ChatGPT) streamOnce(ctx context.Context, body []byte, model Model, sink
 		return errors.New("provider disconnected before completing the response")
 	}
 	usage.Requests = 1
+	usage.TransportRetries = transportRetries
 	if err := sink(Event{Type: EventUsage, Usage: usage}); err != nil {
 		return err
 	}

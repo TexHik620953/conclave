@@ -34,6 +34,7 @@ const permissionNames = {
 const permissionConflicts = computed(() => cfg.value?.permissions?.filter(p => p.requested).length || 0)
 const profileForm = ref(null)
 const profileBaseline = ref('')
+const profileScope = ref('global')
 const newProfileName = ref('')
 const profileSwitching = ref(false)
 const savingDefault = ref(false)
@@ -203,6 +204,68 @@ function profilePayload(form) {
 const profileDirty = computed(() => {
   if (!profileForm.value) return false
   return JSON.stringify(profilePayload(profileForm.value)) !== profileBaseline.value
+})
+
+function providerOf(ref = '') {
+  return String(ref).split('/')[0] || ''
+}
+function isLocalProvider(provider) {
+  const url = cfg.value?.providers?.[provider]?.base_url || ''
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url)
+}
+const profileChain = computed(() => {
+  const p = profileForm.value
+  if (!p) return []
+  const source = (store.workspace && profileScope.value === 'workspace') || isWorkspaceOverride(profileName.value)
+    ? 'This project' : 'Default for new projects'
+  const workers = p.workers || []
+  const retries = workers.filter(w => String(w.retry_model || '').trim())
+  return [
+    { role: 'Chat', model: p.agent?.model || 'Not set', effort: p.agent?.effort || 'medium', source },
+    { role: 'Coordinator', model: p.master?.model || p.agent?.model || 'Same as Chat', effort: p.master?.effort || 'high', source },
+    { role: 'Workers', model: workers.length ? `${workers.length} ${workers.length === 1 ? 'role' : 'roles'}: ${workers.map(w => w.id).join(', ')}` : 'No workers', effort: '', source },
+    { role: 'Retry', model: retries.length ? retries.map(w => `${w.id} → ${w.retry_model}`).join(' · ') : 'Same model and effort as the first attempt', effort: retries.length ? retries.map(w => w.retry_effort || w.effort || 'medium').join(' · ') : '', source },
+  ]
+})
+const externalProviders = computed(() => {
+  const p = profileForm.value
+  if (!p) return []
+  const refs = [p.agent?.model, p.master?.model]
+  for (const w of p.workers || []) refs.push(w.model, w.retry_model)
+  const names = new Set()
+  for (const ref of refs) {
+    const provider = providerOf(ref)
+    if (provider && cfg.value?.providers?.[provider] && !isLocalProvider(provider)) names.add(provider)
+  }
+  return [...names].sort()
+})
+const forecastConcurrency = computed(() => {
+  const p = profileForm.value
+  if (!p) return ''
+  const slots = (p.workers || []).reduce((n, w) => n + Math.max(1, Number(w.instances) || 1), 0)
+  const limit = Math.max(1, Number(p.limits?.max_parallel) || 1)
+  return `Up to ${Math.min(slots, limit)} concurrent workers (${slots} configured slots, profile limit ${limit}).`
+})
+const affectedRoles = computed(() => {
+  if (!profileDirty.value || !profileBaseline.value) return []
+  let before
+  try { before = JSON.parse(profileBaseline.value) } catch { return ['Profile'] }
+  const after = profilePayload(profileForm.value)
+  const roles = []
+  if (JSON.stringify(before.agent) !== JSON.stringify(after.agent)) roles.push('Chat')
+  if (JSON.stringify(before.master) !== JSON.stringify(after.master)) roles.push('Coordinator')
+  if (JSON.stringify(before.workers) !== JSON.stringify(after.workers)) roles.push('Workers')
+  if (JSON.stringify(before.limits) !== JSON.stringify(after.limits)) roles.push('Limits')
+  return roles.length ? roles : ['Profile']
+})
+const historyModels = computed(() => {
+  const out = new Set()
+  for (const ledger of [store.conclave?.run?.ledger, store.state?.session?.ledger]) {
+    for (const [name, rec] of Object.entries(ledger?.by_model || {})) {
+      if (rec?.requests > 0) out.add(name)
+    }
+  }
+  return [...out]
 })
 
 function parsePairs(raw, label) {
@@ -531,6 +594,7 @@ function loadProfile(name, force = false) {
   deleteArmed.value = false
   clearTimeout(profileTimer)
   profileName.value = name
+  profileScope.value = isWorkspaceOverride(name) || (store.workspace && name === store.profileName) ? 'workspace' : 'global'
   const src = cfg.value?.profiles?.[name]
   if (!src) { profileForm.value = null; profileBaseline.value = ''; return true }
   const p = JSON.parse(JSON.stringify(src))
@@ -615,7 +679,7 @@ async function saveProfile() {
   const error = validateProfileForm()
   if (error) { configError.value = error; toast(error, 'error'); return }
   const profile = profilePayload(profileForm.value)
-  const workspaceId = store.workspace && isWorkspaceOverride(profileName.value) ? store.workspace.id : ''
+  const workspaceId = store.workspace && profileScope.value === 'workspace' ? store.workspace.id : ''
   savingProfile.value = true
   try {
     await api.saveProfile(profileName.value, profile, workspaceId)
@@ -642,7 +706,7 @@ async function removeProfile() {
   savingProfile.value = true
   configError.value = ''
   try {
-    const workspaceId = store.workspace && isWorkspaceOverride(profileName.value) ? store.workspace.id : ''
+    const workspaceId = store.workspace && profileScope.value === 'workspace' ? store.workspace.id : ''
     await api.deleteProfile(profileName.value, workspaceId)
     await refresh()
     loadProfile((store.workspace && store.profileName) || cfg.value.default_profile, true)
@@ -878,6 +942,23 @@ async function clearSearchKey() {
       </aside>
 
       <div v-if="profileForm" class="config-editor">
+        <section class="editor-card profile-chain-card" aria-label="Next run model chain">
+          <div class="chain-head">
+            <div><h3>Next run model chain</h3><p class="muted">What a new Chat or Team run will use. History is shown separately.</p></div>
+            <span class="mini-badge accent">{{ (store.workspace && profileScope === 'workspace') || isWorkspaceOverride(profileName) ? 'For this project' : 'Default for new projects' }}</span>
+          </div>
+          <div class="profile-chain">
+            <div v-for="item in profileChain" :key="item.role" class="chain-step">
+              <span>{{ item.role }}</span>
+              <b :title="item.model">{{ item.model }}</b>
+              <small v-if="item.effort">{{ item.effort }} · {{ item.source }}</small>
+              <small v-else>{{ item.source }}</small>
+            </div>
+          </div>
+          <p class="chain-forecast">{{ forecastConcurrency }}</p>
+          <p v-if="externalProviders.length" class="chain-external">External transmission: code, files and conversation context are sent to <b>{{ externalProviders.join(', ') }}</b>.</p>
+          <p v-if="historyModels.length" class="chain-history">Recorded in history (not the next-run setting): <code v-for="m in historyModels" :key="m">{{ m }}</code></p>
+        </section>
         <details v-if="cfg.permissions?.length" class="editor-card policy-panel" :open="permissionConflicts > 0">
           <summary>Effective permissions
             <span v-if="permissionConflicts">{{ permissionConflicts }} workspace {{ permissionConflicts === 1 ? 'override' : 'overrides' }} blocked</span>
@@ -896,6 +977,11 @@ async function clearSearchKey() {
           <div class="editor-head">
             <div><h3>{{ profileName }} <span v-if="profileDirty" class="dirty-pill">Unsaved changes</span></h3><p class="muted">Model routing and worker limits</p></div>
             <button v-if="profileName !== cfg.default_profile" class="btn ghost danger" :disabled="savingProfile" @click="removeProfile">{{ deleteArmed ? 'Confirm delete' : 'Delete profile' }}</button>
+          </div>
+          <div v-if="store.workspace" class="profile-scope-row" role="group" aria-label="Where to save this profile">
+            <button type="button" :class="{ active: profileScope === 'workspace' }" :aria-pressed="profileScope === 'workspace'" @click="profileScope = 'workspace'">For this project</button>
+            <button type="button" :class="{ active: profileScope === 'global' }" :aria-pressed="profileScope === 'global'" @click="profileScope = 'global'">Default for new projects</button>
+            <small>{{ profileScope === 'workspace' ? 'Saves to this workspace .conclave/config.yaml; other projects are unchanged.' : 'Updates the global profile; projects without an override inherit it.' }}</small>
           </div>
           <div v-if="isWorkspaceOverride(profileName)" class="workspace-override-note">
             <b>Workspace override</b>
@@ -944,8 +1030,8 @@ async function clearSearchKey() {
           <p v-if="!allModels.length" class="config-note">Add a provider and at least one model before configuring workers.</p>
         </div>
         <div class="save-profile">
-          <button class="btn primary" :disabled="savingProfile || !profileDirty" @click="saveProfile">{{ savingProfile ? 'Saving…' : 'Save profile' }}</button>
-          <span class="muted">{{ profileDirty ? 'Unsaved changes' : 'All changes saved' }}</span>
+          <button class="btn primary" :disabled="savingProfile || !profileDirty" @click="saveProfile">{{ savingProfile ? 'Saving…' : (profileScope === 'workspace' && store.workspace ? 'Save for this project' : 'Save profile') }}</button>
+          <span class="muted">{{ profileDirty ? 'Unsaved changes · affects: ' + affectedRoles.join(', ') : 'All changes saved' }}</span>
         </div>
       </div>
       <div v-else class="config-empty"><span>◇</span><h3>No profile selected</h3><p>Create a profile to configure models and workers.</p></div>

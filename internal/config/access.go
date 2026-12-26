@@ -1,6 +1,19 @@
 package config
 
-import "slices"
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"slices"
+)
+
+// ProfileVersion returns an opaque fingerprint of a profile definition so
+// metrics can distinguish runs made with different routing or limits.
+func ProfileVersion(p Profile) string {
+	b, _ := json.Marshal(p)
+	sum := sha1.Sum(b)
+	return hex.EncodeToString(sum[:6])
+}
 
 type WorkerAccess string
 

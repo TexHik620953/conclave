@@ -152,7 +152,7 @@ func (o *OpenAI) Stream(ctx context.Context, model Model, req Request, sink func
 			}
 		}
 		emitted := false
-		err := o.streamOnce(ctx, body, model, func(e Event) error {
+		err := o.streamOnce(ctx, body, model, attempt, func(e Event) error {
 			emitted = true
 			return sink(e)
 		})
@@ -172,7 +172,7 @@ func (o *OpenAI) Stream(ctx context.Context, model Model, req Request, sink func
 					return err
 				}
 				log.Printf("llm: %s produced no answer after reasoning; retrying once with reasoning disabled", model.Ref)
-				return o.streamOnce(ctx, fallback, model, sink)
+				return o.streamOnce(ctx, fallback, model, attempt+1, sink)
 			}
 		}
 		if emitted || !retryable(err) {
@@ -308,7 +308,7 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink func(Event) error) error {
+func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, transportRetries int, sink func(Event) error) error {
 	// Replace function.arguments strings for tools with function.parameters
 	// objects. Doing it on a generic map keeps the message structs readable.
 	var generic map[string]any
@@ -460,6 +460,7 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 		return fmt.Errorf("provider returned an empty response stream")
 	}
 	usage.Requests = 1
+	usage.TransportRetries = transportRetries
 	if err := sink(Event{Type: EventUsage, Usage: usage}); err != nil {
 		return err
 	}

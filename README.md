@@ -156,8 +156,6 @@ Project-specific permissions and prompt overrides may remain in
 
 ```bash
 export OPENROUTER_API_KEY=sk-or-...
-# or
-export DEEPSEEK_API_KEY=sk-...
 ```
 
 Keys can also be entered in **Web UI → Config**.
@@ -212,7 +210,7 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
     max_parallel: 8
     models:
-      deepseek/deepseek-chat:
+      deepseek/deepseek-chat-v3-0324:free:
         context: 128000
         max_output: 8192
         capabilities:
@@ -227,14 +225,14 @@ Profiles define the agent, master and worker pool:
 profiles:
   default:
     agent:
-      model: openrouter/deepseek/deepseek-chat
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: medium
     master:
-      model: openrouter/anthropic/claude-sonnet-4
+      model: openrouter/qwen/qwen3-coder:free
       effort: high
     workers:
       - id: coder
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3]
         instances: 4
@@ -403,8 +401,7 @@ conclave help                  show help
 
 | Variable | Purpose |
 |---|---|
-| `DEEPSEEK_API_KEY` | API key for the default DeepSeek provider |
-| `OPENROUTER_API_KEY` | API key for the default OpenRouter provider |
+| `OPENROUTER_API_KEY` | API key for the free OpenRouter models in the seeded profile |
 | `CONCLAVE_DB` | Override the SQLite database path |
 | `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first-token timeout |
 | `CONCLAVE_LLM_IDLE_TIMEOUT` | Fallback stream idle timeout |

@@ -43,6 +43,7 @@ func (t submitPlanTool) Spec() llm.Tool {
 							"worker":           map[string]any{"type": "string", "description": "Worker profile ID"},
 							"kind":             map[string]any{"type": "string", "enum": []string{"work", "research", "epic"}},
 							"replaces_task_id": map[string]any{"type": "string", "description": "Failed task in this run that this task replaces; required to cancel a failed requirement"},
+							"verification":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Trusted check references: check:<index> or an exact configured verification command. Other notes are manual evidence only."},
 						},
 						"required": []string{"id", "title", "spec", "worker", "write_scope"},
 					},

@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/conclave"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/llm"
@@ -26,34 +27,39 @@ import (
 )
 
 type postReq struct {
-	LastMessage  *string         `json:"last_message_id"`
-	Title        string          `json:"title"`
-	ID           string          `json:"id"`
-	Text         string          `json:"text"`
-	Value        string          `json:"value"`
-	Mode         string          `json:"mode"`
-	Model        string          `json:"model"`
-	Effort       string          `json:"effort"`
-	TaskID       string          `json:"task_id"`
-	Revision     int64           `json:"revision"`
-	Status       string          `json:"status"`
-	Reason       string          `json:"reason"`
-	Body         string          `json:"body"`
-	Action       string          `json:"action"`
-	Path         string          `json:"path"`
-	Create       bool            `json:"create"`
-	Provider     string          `json:"provider"`
-	Profile      string          `json:"profile"`
-	BaseURL      string          `json:"base_url"`
-	APIKey       string          `json:"api_key"`
-	Task         taskInput       `json:"task"`
-	PlanOnly     bool            `json:"plan_only"`
-	ExpectedPlan *bool           `json:"expected_plan"`
-	SessionID    string          `json:"session_id"`
-	RunID        string          `json:"run_id"`
-	Index        int             `json:"index"`
-	SetID        string          `json:"set_id"`
-	Answers      json.RawMessage `json:"answers"`
+	LastMessage            *string         `json:"last_message_id"`
+	Title                  string          `json:"title"`
+	ID                     string          `json:"id"`
+	Text                   string          `json:"text"`
+	Value                  string          `json:"value"`
+	Mode                   string          `json:"mode"`
+	Model                  string          `json:"model"`
+	Effort                 string          `json:"effort"`
+	TaskID                 string          `json:"task_id"`
+	Revision               int64           `json:"revision"`
+	Status                 string          `json:"status"`
+	Reason                 string          `json:"reason"`
+	Body                   string          `json:"body"`
+	Action                 string          `json:"action"`
+	Path                   string          `json:"path"`
+	Create                 bool            `json:"create"`
+	Provider               string          `json:"provider"`
+	Profile                string          `json:"profile"`
+	BaseURL                string          `json:"base_url"`
+	APIKey                 string          `json:"api_key"`
+	Task                   taskInput       `json:"task"`
+	PlanOnly               bool            `json:"plan_only"`
+	ExpectedPlan           *bool           `json:"expected_plan"`
+	SessionID              string          `json:"session_id"`
+	RunID                  string          `json:"run_id"`
+	ProjectID              string          `json:"project_id"`
+	NewProject             bool            `json:"new_project"`
+	ExpectedTargetSHA      string          `json:"expected_target_sha"`
+	ExpectedIntegrationSHA string          `json:"expected_integration_sha"`
+	AcceptUnverified       bool            `json:"accept_unverified"`
+	Index                  int             `json:"index"`
+	SetID                  string          `json:"set_id"`
+	Answers                json.RawMessage `json:"answers"`
 }
 
 type taskInput struct {
@@ -188,6 +194,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	}
 	sort.Strings(models)
 	project := ws.App.Tracker().Project()
+	binding := ws.App.Tracker().Binding()
 	sessions, _ := ws.App.Sessions(context.Background())
 	open, _ := ws.App.Tracker().CountOpen(context.Background())
 	qcount, _ := ws.App.Questions().Count(context.Background())
@@ -195,7 +202,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	agents := len(s.liveAgents(ws))
 	p := map[string]any{
 		"counters":  map[string]any{"board": open, "questions": qcount, "agents": agents},
-		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project},
+		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project, "project_binding": binding},
 		"state":     st, "models": models, "providers": ws.App.Providers(),
 		"sessions": sessions, "profile": ws.App.ProfileConfig(),
 		"profile_name": ws.App.ProfileName(), "profiles": ws.App.ProfileNames(),
@@ -535,6 +542,8 @@ func (s *Server) conclaveAction(w http.ResponseWriter, r *http.Request) {
 		err = svc.Cancel()
 	case "retry_review":
 		err = svc.RetryReview(context.Background())
+	case "reverify":
+		err = svc.Reverify(context.Background())
 	default:
 		err = fmt.Errorf("unknown action %q", req.Action)
 	}
@@ -543,6 +552,44 @@ func (s *Server) conclaveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) conclavePreview(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	svc := ws.App.Conclave()
+	preview := svc.Preview(r.Context())
+	if runID := strings.TrimSpace(r.URL.Query().Get("run_id")); runID != "" && preview.RunID != runID {
+		httpError(w, fmt.Errorf("team run changed; refresh the correct team session"), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace_id": ws.ID, "preview": preview})
+}
+
+func (s *Server) conclaveApply(w http.ResponseWriter, r *http.Request) {
+	ws, req, ok := s.postWorkspace(w, r)
+	if !ok {
+		return
+	}
+	svc := ws.App.Conclave()
+	err := svc.Apply(r.Context(), conclave.ApplyRequest{
+		RunID: req.RunID, ExpectedTargetSHA: req.ExpectedTargetSHA, ExpectedIntegrationSHA: req.ExpectedIntegrationSHA,
+		AcceptUnverified: req.AcceptUnverified,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "changed since") || strings.Contains(err.Error(), "Team run changed") {
+			status = http.StatusConflict
+		}
+		httpError(w, err, status)
+		return
+	}
+	payload := s.statePayload(ws)
+	payload["preview"] = svc.Preview(r.Context())
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) providers(w http.ResponseWriter, r *http.Request) {
@@ -1050,6 +1097,18 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 		return
 	}
+	if r.URL.Query().Get("group") == "runs" {
+		runs, err := ws.App.Usage().ByRun(r.Context())
+		if err != nil {
+			httpError(w, err, http.StatusInternalServerError)
+			return
+		}
+		if runs == nil {
+			runs = []usage.RunAgg{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+		return
+	}
 	if r.URL.Query().Get("group") == "sessions" {
 		sessions, err := ws.App.Usage().BySession(r.Context())
 		if err != nil {
@@ -1077,6 +1136,23 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
+func (s *Server) usageExport(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	data, err := ws.App.Usage().ExportJSON(r.Context())
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="conclave-metrics.json"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
 func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 	ws := s.get(r.URL.Query().Get("id"))
 	if ws == nil {
@@ -1096,7 +1172,19 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "tasks": tasks, "queue": ws.App.Queue().Status(), "team_runs": runs})
+	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "project_binding": ws.App.Tracker().Binding(), "tasks": tasks, "queue": ws.App.Queue().Status(), "team_runs": runs})
+}
+
+func (s *Server) bindProject(w http.ResponseWriter, r *http.Request) {
+	ws, req, ok := s.postWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if err := ws.App.BindProject(r.Context(), req.ProjectID, req.NewProject); err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
 func (s *Server) boardRun(w http.ResponseWriter, r *http.Request) {

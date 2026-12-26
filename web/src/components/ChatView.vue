@@ -8,8 +8,10 @@ import {
 import Mark from './Mark.vue'
 import MarkdownMessage from './MarkdownMessage.vue'
 import QuestionPrompt from './QuestionPrompt.vue'
+import AppDialog from './AppDialog.vue'
+import { api } from '../api'
 import {
-  store, chatDrafts, sendMessage, sendToTeam, openSession, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
+  store, chatDrafts, applyPayload, sendMessage, sendToTeam, openSession, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
   regenerate, continueChat, modelErrorMessage, switchPlanOnly, compactSession, toast,
 } from '../store'
 
@@ -381,6 +383,64 @@ const interrupted = computed(() => {
   return !!last && (last.role !== 'assistant' || last.interrupted || !last.content?.trim())
 })
 const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave.value?.pending_plan)
+
+const applyOpen = ref(false)
+const applyLoading = ref(false)
+const applyBusy = ref(false)
+const applyError = ref('')
+const applyPreview = ref(null)
+const acceptUnverified = ref(false)
+async function loadApplyPreview() {
+  applyLoading.value = true
+  applyError.value = ''
+  try {
+    const data = await api.conclavePreview(store.workspace.id, run.value?.id)
+    applyPreview.value = data.preview
+  } catch (e) {
+    applyError.value = e.message
+  } finally {
+    applyLoading.value = false
+  }
+}
+async function openApplyPreview() {
+  applyPreview.value = null
+  acceptUnverified.value = false
+  applyOpen.value = true
+  await loadApplyPreview()
+}
+async function reverifyApply() {
+  applyBusy.value = true
+  applyError.value = ''
+  try {
+    await conclaveAction('reverify')
+    await loadApplyPreview()
+  } finally {
+    applyBusy.value = false
+  }
+}
+async function confirmApply() {
+  const preview = applyPreview.value
+  if (!preview || applyBusy.value) return
+  applyBusy.value = true
+  applyError.value = ''
+  try {
+    const data = await api.conclaveApply(store.workspace.id, {
+      run_id: preview.run_id,
+      expected_target_sha: preview.target_sha,
+      expected_integration_sha: preview.integration_sha,
+      accept_unverified: acceptUnverified.value,
+    })
+    applyPayload(data, false)
+    applyPreview.value = data.preview || null
+    toast('Changes applied to ' + (preview.target_branch || 'target branch'))
+    applyOpen.value = false
+  } catch (e) {
+    applyError.value = e.message
+    if (e.status === 409) await loadApplyPreview()
+  } finally {
+    applyBusy.value = false
+  }
+}
 </script>
 
 <template>
@@ -560,20 +620,23 @@ const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave
         </div>
         <div v-if="run.phase === 'completed'" class="run-outcome" role="status" aria-live="polite">
           <span v-if="run.tasks?.length">{{ taskSummary }}</span>
-          <span>Integration checks: {{ run.integration_verify_status || 'not recorded' }}</span>
+          <span :class="['verify-state', run.integration_verify_status || 'none']">Integration checks: {{ run.integration_verify_status || 'not recorded' }}</span>
           <span v-if="run.integration_branch">Integration branch: <code>{{ run.integration_branch }}</code></span>
+          <span v-if="run.applied_at">Applied: <code>{{ (run.applied_sha || '').slice(0, 8) }}</code></span>
+          <span v-else>Changes not applied yet</span>
         </div>
         <div v-else-if="run.error && ['paused', 'failed'].includes(run.phase)" class="run-outcome" role="status" aria-live="polite">{{ run.error }}</div>
         <div v-else-if="run.phase === 'planning' && !conclave.running" class="conclave-hint">
           The coordinator can draft tasks on the Board. Workers start after you approve the plan.
         </div>
         <div v-if="reconcile?.reason && reconcile.reason !== run.error && !['review', 'finish', 'completed', 'cancelled'].includes(reconcile.code)" class="reconcile-note" role="status" aria-live="polite">{{ reconcile.reason }}</div>
-        <div v-if="plan || conclave.running || ['paused', 'failed'].includes(run.phase)" class="banner-actions">
+        <div v-if="plan || conclave.running || ['paused', 'failed'].includes(run.phase) || run.phase === 'completed'" class="banner-actions">
           <button v-if="plan && canAction('approve')" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
           <button v-if="conclave.running && canAction('pause')" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
           <button v-if="conclave.run?.phase === 'paused' && canAction('resume')" class="btn" @click="conclaveAction('resume')">Resume run</button>
           <button v-if="conclave.run?.phase === 'failed' && canAction('retry_review')" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry review</button>
           <button v-if="(conclave.running || conclave.run?.phase === 'paused') && canAction('cancel')" class="btn ghost" @click="conclaveAction('cancel')">Cancel run</button>
+          <button v-if="run.phase === 'completed'" class="btn primary" @click="openApplyPreview">Preview &amp; apply</button>
         </div>
       </div>
 
@@ -586,6 +649,64 @@ const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave
       </div>
     </div>
 
+    <AppDialog :open="applyOpen" panel-class="apply-dialog" title-id="apply-preview-title" fallback-focus=".model-btn" @close="applyOpen = false">
+      <header class="modal-head">
+        <div>
+          <span class="modal-eyebrow">Apply Team run</span>
+          <h3 id="apply-preview-title">Review changes before applying</h3>
+          <p>Merge the integration branch into the target branch with the exact SHA shown below.</p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Close apply preview" @click="applyOpen = false">×</button>
+      </header>
+      <div class="apply-body">
+        <div v-if="applyLoading" class="apply-note" role="status"><span class="spinner"></span> Loading preview…</div>
+        <div v-if="applyError" class="task-alert" role="alert"><AlertTriangle/><div><b>Apply preview failed</b><p>{{ applyError }}</p></div></div>
+        <template v-if="applyPreview">
+          <dl class="apply-summary">
+            <div><dt>Target</dt><dd>{{ applyPreview.target_branch || 'current branch' }} · <code>{{ (applyPreview.target_sha || '').slice(0, 12) }}</code></dd></div>
+            <div><dt>Integration</dt><dd>{{ applyPreview.integration_branch }} · <code>{{ (applyPreview.integration_sha || '').slice(0, 12) }}</code></dd></div>
+            <div><dt>Verification</dt><dd><span :class="['verify-badge', applyPreview.verification_status || 'none']">{{ applyPreview.verification_status || 'not recorded' }}</span></dd></div>
+            <div><dt>Application</dt><dd>{{ applyPreview.application_status.replaceAll('_', ' ') }}<template v-if="applyPreview.applied_sha"> · <code>{{ applyPreview.applied_sha.slice(0, 8) }}</code></template></dd></div>
+          </dl>
+          <div v-if="applyPreview.reason" :class="['apply-reason', { blocked: !applyPreview.can_apply && !applyPreview.already_applied }]">{{ applyPreview.reason }}</div>
+          <div v-for="warning in applyPreview.warnings || []" :key="warning" class="apply-warning">{{ warning }}</div>
+          <section v-if="applyPreview.conflicts?.length" class="apply-section">
+            <h4>Conflicts</h4>
+            <ul class="apply-files conflicts"><li v-for="file in applyPreview.conflicts" :key="file"><code>{{ file }}</code></li></ul>
+          </section>
+          <section v-if="applyPreview.files?.length" class="apply-section">
+            <h4>Files changed ({{ applyPreview.files.length }})</h4>
+            <ul class="apply-files"><li v-for="file in applyPreview.files" :key="file"><code>{{ file }}</code></li></ul>
+          </section>
+          <section v-if="applyPreview.verification" class="apply-section apply-evidence">
+            <h4>Verification evidence</h4>
+            <p v-if="applyPreview.verification.requested_checks?.length"><b>Requested:</b> {{ applyPreview.verification.requested_checks.join('; ') }}</p>
+            <ul v-if="applyPreview.verification.executed_checks?.length">
+              <li v-for="(check, i) in applyPreview.verification.executed_checks" :key="i"><code>{{ check.command }}</code> · exit {{ check.timed_out ? 'timeout' : check.exit_code }}</li>
+            </ul>
+            <p v-if="applyPreview.verification.manual_evidence?.length"><b>Manual evidence:</b> {{ applyPreview.verification.manual_evidence.join('; ') }}</p>
+          </section>
+          <section v-if="applyPreview.diff" class="apply-section">
+            <h4>Diff</h4>
+            <pre class="apply-diff">{{ applyPreview.diff }}</pre>
+          </section>
+        </template>
+      </div>
+      <footer class="modal-footer">
+        <span class="form-tip">
+          <template v-if="applyPreview?.requires_unverified_confirmation && applyPreview?.can_apply">
+            <label class="apply-confirm"><input v-model="acceptUnverified" type="checkbox"/> Apply without passed deterministic checks</label>
+          </template>
+          <template v-else-if="applyPreview?.already_applied">This run is already merged into the target branch.</template>
+          <template v-else>Repeated apply is safe; user worktree changes are never overwritten.</template>
+        </span>
+        <div>
+          <button v-if="applyPreview?.needs_reverification" type="button" class="btn" :disabled="applyBusy || applyLoading" @click="reverifyApply">{{ applyBusy ? 'Verifying…' : 'Reverify merged result' }}</button>
+          <button v-if="applyPreview?.can_apply" type="button" class="btn primary" :disabled="applyBusy || applyLoading || (applyPreview.requires_unverified_confirmation && !acceptUnverified)" @click="confirmApply">{{ applyBusy ? 'Applying…' : 'Apply changes' }}</button>
+          <button type="button" class="btn ghost" @click="applyOpen = false">Close</button>
+        </div>
+      </footer>
+    </AppDialog>
     <dialog ref="compactDialog" class="history-dialog revert-dialog" aria-label="Compact conversation">
       <div>
         <header>

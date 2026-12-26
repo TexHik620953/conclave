@@ -20,6 +20,8 @@ export const store = reactive({
   openQuestionId: '',
   boardFilter: '',
   boardRun: '',
+  projectBindingOpen: false,
+  projectBindingBusy: false,
   chat: [],
   ledger: { by_model: {}, by_agent: {} },
   busy: false,
@@ -169,6 +171,8 @@ export function closeWorkspace() {
   store.openQuestionId = ''
   store.boardFilter = ''
   store.boardRun = ''
+  store.projectBindingOpen = false
+  store.projectBindingBusy = false
   store.busy = false
   store.phase = ''
   store.connected = false
@@ -181,6 +185,24 @@ export async function refreshState(resetChat = false) {
   const version = ++stateVersion
   const payload = await api.state(store.workspace.id)
   if (version === stateVersion) applyPayload(payload, resetChat)
+}
+
+export async function bindProject(projectId = '', create = false) {
+  if (!store.workspace || store.projectBindingBusy) return false
+  store.projectBindingBusy = true
+  try {
+    const payload = await api.bindProject(store.workspace.id, projectId, create)
+    applyPayload(payload, false)
+    store.projectBindingOpen = false
+    toast(create ? 'Created a new project for this folder' : 'Project history linked to this folder')
+    await refreshBoard().catch(() => {})
+    return true
+  } catch (e) {
+    toast(e.message, 'error')
+    return false
+  } finally {
+    store.projectBindingBusy = false
+  }
 }
 
 export async function refreshBoard() {
@@ -585,7 +607,7 @@ export async function conclaveAction(action) {
   try {
     const payload = await api.conclave(store.workspace.id, action, store.conclave?.run?.id)
     applyPayload(payload, false)
-    const label = { approve: 'Plan approved', pause: 'Run paused', resume: 'Run resumed', cancel: 'Run cancelled', retry_review: 'Review restarted' }[action] || 'Team action applied'
+    const label = { approve: 'Plan approved', pause: 'Run paused', resume: 'Run resumed', cancel: 'Run cancelled', retry_review: 'Review restarted', reverify: 'Verification refreshed' }[action] || 'Team action applied'
     toast(label)
     return true
   } catch (e) {

@@ -705,6 +705,20 @@ func (m *Model) renderBoard() string {
 	if m.app.Tracker() == nil {
 		return m.panel("Board", m.theme.muted().Background(lipgloss.Color(m.theme.Panel)).Render("Task tracker unavailable"), uw, bodyH, true)
 	}
+	if binding := m.app.Tracker().Binding(); binding.Status != tracker.BindingLinked {
+		var body strings.Builder
+		body.WriteString(m.theme.warn().Render("Project history needs confirmation") + "\n\n")
+		body.WriteString(m.theme.base().Render(binding.Message) + "\n\n")
+		for _, c := range binding.Candidates {
+			fmt.Fprintf(&body, "%s  %s  (%d tasks)\n  root: %s\n", c.ID, c.Name, c.TaskCount, c.Root)
+			for _, p := range c.Paths {
+				fmt.Fprintf(&body, "  path: %s\n", p)
+			}
+			body.WriteString("\n")
+		}
+		body.WriteString(m.theme.muted().Render("Use /link to review, /link <project-id> to confirm, or /link new to start fresh."))
+		return m.panel("Board", body.String(), uw, bodyH, true)
+	}
 	p := m.app.Tracker().Project()
 	if m.width < 100 {
 		return m.renderBoardCompact(p, uw, bodyH)

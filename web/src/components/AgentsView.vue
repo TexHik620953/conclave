@@ -5,6 +5,7 @@ import { api } from '../api'
 import { store } from '../store'
 
 const agents = ref([])
+const lastAttempt = ref(null)
 const loading = ref(false)
 const loaded = ref(false)
 const error = ref('')
@@ -39,6 +40,7 @@ async function load() {
     const data = await api.agents(store.workspace.id)
     if (version !== requestVersion) return
     agents.value = data.agents || []
+    lastAttempt.value = data.last_attempt || null
     error.value = ''
     now.value = Date.now()
   } catch (e) {
@@ -110,6 +112,11 @@ function openTask(agent) {
 function openProfile() {
   store.configTab = 'profiles'
   store.view = 'config'
+}
+function openUsage() { store.view = 'usage' }
+function lastAttemptLabel(a) {
+  const model = [a.provider, a.model].filter(Boolean).join('/') || 'unknown model'
+  return `${model} on ${a.task_id || 'a task'}${a.attempt_id ? ' · ' + a.attempt_id : ''}`
 }
 const count = computed(() => agents.value.length)
 </script>
@@ -199,7 +206,16 @@ const count = computed(() => agents.value.length)
         <Bot/>
         <h3>No agents running</h3>
         <p>Agents appear here while a chat response, team run or board task is in progress.</p>
-        <div class="agents-empty-actions">
+        <div v-if="lastAttempt" class="last-attempt-card">
+          <span>Last attempt</span>
+          <b>{{ lastAttemptLabel(lastAttempt) }}</b>
+          <small>{{ lastAttempt.task_title ? lastAttempt.task_title + ' · ' : '' }}{{ tokens(lastAttempt.input_tokens) }} in · {{ tokens(lastAttempt.output_tokens) }} out · {{ lastAttempt.requests || 0 }} {{ lastAttempt.requests === 1 ? 'request' : 'requests' }}<template v-if="lastAttempt.duration_ms"> · {{ Math.round(lastAttempt.duration_ms / 1000) }}s</template></small>
+          <div class="agents-empty-actions">
+            <button v-if="lastAttempt.task_id" class="btn" @click="openTask(lastAttempt)">Open last task</button>
+            <button class="btn ghost" @click="openUsage">Usage by run</button>
+          </div>
+        </div>
+        <div v-else class="agents-empty-actions">
           <button class="btn" @click="store.view = 'board'">Open board</button>
           <button class="btn ghost" @click="openProfile">Profiles</button>
         </div>

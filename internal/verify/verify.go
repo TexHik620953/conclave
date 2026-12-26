@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,9 +18,11 @@ import (
 )
 
 const (
-	StatusPassed  = "passed"
-	StatusFailed  = "failed"
-	StatusSkipped = "skipped"
+	StatusPassed        = "passed"
+	StatusFailed        = "failed"
+	StatusSkipped       = "skipped"
+	StatusUnverified    = "unverified"
+	StatusNotApplicable = "not_applicable"
 
 	DefaultTimeout = 5 * time.Minute
 )
@@ -30,14 +35,16 @@ type Command struct {
 }
 
 type Result struct {
-	Status   string    `json:"status"`
-	Commands []Command `json:"commands,omitempty"`
+	Status          string    `json:"status"`
+	RequestedChecks []string  `json:"requested_checks,omitempty"`
+	Commands        []Command `json:"executed_checks,omitempty"`
+	ManualEvidence  []string  `json:"manual_evidence,omitempty"`
 }
 
 func (r Result) OK() bool { return r.Status != StatusFailed }
 
 // Commands returns configured verification commands or detects a default for
-// Go repositories.
+// single- and multi-module Go repositories.
 func Commands(cfg *config.Config, dir string) []string {
 	if cfg != nil {
 		var out []string
@@ -53,21 +60,129 @@ func Commands(cfg *config.Config, dir string) []string {
 	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
 		return []string{"go test ./..."}
 	}
-	return nil
+	var modules []string
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != dir {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "testdata" {
+				return filepath.SkipDir
+			}
+			rel, relErr := filepath.Rel(dir, path)
+			if relErr != nil || len(strings.Split(filepath.ToSlash(rel), "/")) > 3 {
+				return filepath.SkipDir
+			}
+			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+				modules = append(modules, filepath.ToSlash(rel))
+			}
+		}
+		return nil
+	})
+	sort.Strings(modules)
+	out := make([]string, 0, len(modules))
+	for _, module := range modules {
+		arg := module
+		if strings.ContainsAny(arg, " \t") {
+			arg = `"` + arg + `"`
+		}
+		out = append(out, "go -C "+arg+" test ./...")
+	}
+	return out
 }
 
-// Run executes the configured verification commands in dir.
+// Run executes all trusted verification commands in dir.
 func Run(ctx context.Context, cfg *config.Config, dir string) Result {
 	commands := Commands(cfg, dir)
 	if len(commands) == 0 {
-		return Result{Status: StatusSkipped}
+		return Result{Status: StatusUnverified}
 	}
+	return runCommands(ctx, cfg, dir, commands, commands, nil)
+}
+
+// RunForTask separates trusted check references from model/user text that is
+// only manual evidence. A check reference is either an exact trusted command
+// or check:<1-based index> (or check:<exact command>). Unresolved explicit
+// references stop verification with a failure.
+func RunForTask(ctx context.Context, cfg *config.Config, dir string, verification []string, research bool) Result {
+	trusted := Commands(cfg, dir)
+	manual := []string{}
+	requested := []string{}
+	var commands []string
+	seen := map[string]bool{}
+	for _, raw := range verification {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if ref, ok := strings.CutPrefix(item, "check:"); ok {
+			ref = strings.TrimSpace(ref)
+			resolved := ""
+			if n, err := strconv.Atoi(ref); err == nil && n >= 1 && n <= len(trusted) {
+				resolved = trusted[n-1]
+			}
+			if resolved == "" {
+				for _, candidate := range trusted {
+					if candidate == ref {
+						resolved = candidate
+						break
+					}
+				}
+			}
+			requested = append(requested, item)
+			if resolved == "" {
+				return Result{
+					Status: StatusFailed, RequestedChecks: requested, ManualEvidence: manual,
+					Commands: []Command{{Command: item, ExitCode: -1, Output: "requested check has no trusted recipe"}},
+				}
+			}
+			if !seen[resolved] {
+				seen[resolved] = true
+				commands = append(commands, resolved)
+			}
+			continue
+		}
+		matched := false
+		for _, candidate := range trusted {
+			if candidate == item {
+				matched = true
+				if !seen[candidate] {
+					seen[candidate] = true
+					commands = append(commands, candidate)
+				}
+				break
+			}
+		}
+		if matched {
+			requested = append(requested, item)
+		} else {
+			manual = append(manual, item)
+		}
+	}
+	if research {
+		return Result{Status: StatusNotApplicable, RequestedChecks: requested, ManualEvidence: manual}
+	}
+	if len(requested) == 0 && len(commands) == 0 && len(trusted) > 0 {
+		commands = append(commands, trusted...)
+		requested = append(requested, trusted...)
+	}
+	if len(commands) == 0 {
+		return Result{Status: StatusUnverified, RequestedChecks: requested, ManualEvidence: manual}
+	}
+	return runCommands(ctx, cfg, dir, commands, requested, manual)
+}
+
+func runCommands(ctx context.Context, cfg *config.Config, dir string, commands, requested, manual []string) Result {
 	if cfg != nil && cfg.Permissions.Shell == "deny" {
-		return Result{Status: StatusFailed, Commands: []Command{{
+		return Result{Status: StatusFailed, RequestedChecks: requested, ManualEvidence: manual, Commands: []Command{{
 			Command: commands[0], ExitCode: -1, Output: "verification blocked: shell is disabled by permissions",
 		}}}
 	}
-	res := Result{Status: StatusPassed}
+	res := Result{Status: StatusPassed, RequestedChecks: requested, ManualEvidence: manual}
 	_, gitErr := os.Lstat(filepath.Join(dir, ".git"))
 	checkTree := !os.IsNotExist(gitErr)
 	failTree := func(reason string) Result {
@@ -154,14 +269,23 @@ func Format(res Result, max int) string {
 	if max <= 0 {
 		max = 12000
 	}
-	switch res.Status {
-	case StatusSkipped:
-		return "verification: skipped (no verification commands)"
-	case "":
+	if res.Status == "" {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "verification: %s\n", res.Status)
+	switch res.Status {
+	case StatusSkipped:
+		b.WriteString("verification: skipped (no verification commands)\n")
+	case StatusUnverified:
+		b.WriteString("verification: unverified (no trusted check recipe)\n")
+	case StatusNotApplicable:
+		b.WriteString("verification: not_applicable\n")
+	default:
+		fmt.Fprintf(&b, "verification: %s\n", res.Status)
+	}
+	if len(res.RequestedChecks) > 0 {
+		fmt.Fprintf(&b, "requested checks: %s\n", strings.Join(res.RequestedChecks, "; "))
+	}
 	for _, c := range res.Commands {
 		switch {
 		case c.TimedOut:
@@ -179,6 +303,9 @@ func Format(res Result, max int) string {
 				b.WriteString("\n")
 			}
 		}
+	}
+	for _, evidence := range res.ManualEvidence {
+		fmt.Fprintf(&b, "manual evidence: %s\n", clip(evidence, max))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -132,14 +132,26 @@ func TestSeedLoadResolveAndValidate(t *testing.T) {
 	if path != filepath.Join(dir, ".conclave", "config.yaml") {
 		t.Fatalf("path = %s", path)
 	}
-	t.Setenv("DEEPSEEK_API_KEY", "deep-key")
 	t.Setenv("OPENROUTER_API_KEY", "router-key")
 	cfg, err := Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Providers["deepseek"].APIKey != "deep-key" {
-		t.Fatalf("env expansion failed: %q", cfg.Providers["deepseek"].APIKey)
+	if cfg.Providers["openrouter"].APIKey != "router-key" {
+		t.Fatalf("env expansion failed: %q", cfg.Providers["openrouter"].APIKey)
+	}
+	if _, ok := cfg.Providers["ollama"]; !ok {
+		t.Fatal("Ollama must always be available")
+	}
+	for provider, p := range cfg.Providers {
+		for id := range p.Models {
+			if provider == "openrouter" && !strings.HasSuffix(id, ":free") {
+				t.Fatalf("seed contains paid OpenRouter model %s", id)
+			}
+			if provider == "deepseek" || provider == "openai" {
+				t.Fatalf("seed contains paid provider %s", provider)
+			}
+		}
 	}
 	p, err := cfg.Profile("")
 	if err != nil {
@@ -148,11 +160,19 @@ func TestSeedLoadResolveAndValidate(t *testing.T) {
 	if p.Agent.Model == "" || len(p.Workers) == 0 {
 		t.Fatalf("bad profile: %#v", p)
 	}
-	m, err := cfg.ResolveModel("openrouter/deepseek/deepseek-chat")
+	if strings.HasPrefix(p.Agent.Model, "ollama/") {
+		t.Fatal("Ollama must not be the seeded default")
+	}
+	for _, w := range p.Workers {
+		if strings.HasPrefix(w.Model, "ollama/") {
+			t.Fatal("Ollama must not be assigned as a seeded worker default")
+		}
+	}
+	m, err := cfg.ResolveModel("openrouter/deepseek/deepseek-chat-v3-0324:free")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Provider != "openrouter" || m.ID != "deepseek/deepseek-chat" {
+	if m.Provider != "openrouter" || m.ID != "deepseek/deepseek-chat-v3-0324:free" || !m.Config.Capabilities.Tools {
 		t.Fatalf("resolved: %#v", m)
 	}
 }

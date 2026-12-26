@@ -144,7 +144,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		st.Close()
 		return nil, err
 	}
-	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc})
+	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, ProfileName: profileName, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc})
 	if sess == nil {
 		sess = &domain.Session{
 			ID: domain.NewID("ses"), Title: "New session", Cwd: abs,
@@ -182,21 +182,28 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		}
 	}
 	a.ensureConclave()
-	_ = tr.RefreshAllDependencyBlockers(context.Background())
-	recovered, err := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
-	if err != nil {
-		st.Close()
-		return nil, fmt.Errorf("recover interrupted tasks: %w", err)
-	}
-	if recovered > 0 {
-		bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
-	}
-	if recovered > 0 || tr.QueueRunning(ctx) {
-		_ = a.StartQueue(context.Background())
+	linked := tr.Binding().Status == tracker.BindingLinked
+	if linked {
+		_ = tr.RefreshAllDependencyBlockers(context.Background())
+		recovered, err := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
+		if err != nil {
+			st.Close()
+			return nil, fmt.Errorf("recover interrupted tasks: %w", err)
+		}
+		if recovered > 0 {
+			bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
+		}
+		if recovered > 0 || tr.QueueRunning(ctx) {
+			_ = a.StartQueue(context.Background())
+		}
+	} else {
+		// A moved/copied workspace must not resume old queues or runs until the
+		// user explicitly confirms which local project belongs here.
+		tr.SetQueueRunning(ctx, false)
 	}
 	if a.concl != nil {
 		state := a.concl.Reconcile(ctx)
-		if state.Code == "restart" {
+		if state.Code == "restart" && linked {
 			if err := a.concl.Resume(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
 				bus.Publish(domain.Event{Time: time.Now(), Type: "run.error", Text: "cannot resume after restart: " + err.Error()})
 			}
@@ -207,6 +214,9 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		defer unsubQuestions()
 		for ev := range questionsCh {
 			if ev.Type != "question.answered" && ev.Type != "question.deleted" {
+				continue
+			}
+			if a.Tracker().Binding().Status != tracker.BindingLinked {
 				continue
 			}
 			if svc := a.Conclave(); svc != nil {
@@ -308,6 +318,41 @@ func (a *App) SetProfile(name string) error {
 
 func (a *App) BoardRuns(ctx context.Context) ([]store.RunSummary, error) {
 	return a.store.BoardRuns(ctx)
+}
+
+// BindProject explicitly links a moved workspace to an existing local tracker
+// project (or creates a new local project when create is true). Existing IDs
+// and task ownership are kept unchanged, and no queue is started implicitly.
+func (a *App) BindProject(ctx context.Context, projectID string, create bool) error {
+	a.mu.Lock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running()) {
+		a.mu.Unlock()
+		return fmt.Errorf("cannot change project binding while an agent, Conclave run or queue is active")
+	}
+	tr := a.track
+	a.mu.Unlock()
+	if tr == nil {
+		return fmt.Errorf("task tracker unavailable")
+	}
+	var err error
+	if create {
+		_, err = tr.CreateProject(ctx)
+	} else {
+		_, err = tr.BindProject(ctx, projectID)
+	}
+	if err != nil {
+		return err
+	}
+	_ = tr.RefreshAllDependencyBlockers(ctx)
+	recovered, err := tr.RecoverInterrupted(ctx, "project linked after workspace move")
+	if err != nil {
+		return fmt.Errorf("recover interrupted tasks: %w", err)
+	}
+	if recovered > 0 {
+		a.bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
+	}
+	a.bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: "project data linked; review the board before starting work"})
+	return nil
 }
 
 func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
@@ -589,7 +634,7 @@ func (a *App) ensureConclave() {
 	}
 	a.conclKey = key
 	a.concl = conclave.New(conclave.Deps{
-		Config: a.cfg, Profile: a.profile, Store: a.store, Bus: a.bus,
+		Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Store: a.store, Bus: a.bus,
 		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() }, QueueStatus: a.queueState,
 	})
 }
@@ -742,6 +787,8 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 	planOnly := sess.PlanOnly
 	modelRef := sess.Model
 	effort := sess.Effort
+	profileName := a.profileName
+	profileVersion := config.ProfileVersion(a.profile)
 	a.mu.Unlock()
 	defer func() {
 		a.mu.Lock()
@@ -783,7 +830,8 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 	}
 	system := prompt.Build(a.cfg, a.profile, agentMode, a.cwd, extraPrompt)
 	cfg := agent.Config{
-		AgentID: "main", SessionID: sess.ID, Model: model, Client: client,
+		AgentID: "main", SessionID: sess.ID, Pool: "chat", ProfileName: profileName, ProfileVersion: profileVersion,
+		Model: model, Client: client,
 		System: system, Effort: effort, Cwd: a.cwd, Mode: agentMode, Tools: reg,
 		Events:      a.bus,
 		Permissions: tools.Env{Cwd: a.cwd, Mode: agentMode, Permissions: a.cfg.Permissions},
@@ -806,6 +854,7 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 	}
 	rt := agent.New(cfg)
 	res, err := rt.Run(ctx, sess.Messages)
+	a.recordMetricSpans(res.Spans)
 	if err == nil && (len(res.Messages) == 0 || strings.TrimSpace(res.Messages[len(res.Messages)-1].Content) == "") {
 		err = fmt.Errorf("model returned an empty answer")
 	}
@@ -870,15 +919,35 @@ func (a *App) saveChatResult(sess *domain.Session, source string, records []doma
 	}
 	for _, rec := range records {
 		if err := a.usage.AddTx(ctx, tx, usage.Record{
-			SessionID: sess.ID, AgentID: rec.AgentID, Provider: rec.Provider, Model: rec.Model,
-			Source: source, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
+			RunID: rec.RunID, Pool: rec.Pool, SessionID: sess.ID, TaskID: rec.TaskID, AttemptID: rec.AttemptID, AgentID: rec.AgentID,
+			Provider: rec.Provider, Model: rec.Model, Source: source,
+			Step: rec.Step, RequestID: rec.RequestID, Effort: rec.Effort, Profile: rec.Profile, ProfileVersion: rec.ProfileVersion,
+			StartedAt: rec.StartedAt, DurationMS: rec.DurationMS, SlotWaitMS: rec.SlotWaitMS, FirstTokenMS: rec.FirstTokenMS,
+			Outcome: rec.Outcome, RetryReason: rec.RetryReason, ParentStep: rec.ParentStep, TransportRetries: rec.TransportRetries,
+			InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 			CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
 			Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
 		}); err != nil {
 			return fmt.Errorf("save usage: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (a *App) recordMetricSpans(spans []domain.MetricSpan) {
+	if a.usage == nil || len(spans) == 0 {
+		return
+	}
+	ctx := context.Background()
+	for _, sp := range spans {
+		if sp.Pool == "" {
+			sp.Pool = "chat"
+		}
+		_ = a.usage.AddSpan(ctx, sp)
+	}
 }
 
 func (a *App) SetMode(mode domain.Mode) error {
@@ -1002,13 +1071,24 @@ func (a *App) Chdir(path string) error {
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	busy := a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running())
+	a.mu.Unlock()
+	if busy {
+		return fmt.Errorf("cannot change workspace while an agent, Conclave run or queue is active")
+	}
 	newMCP := mcp.Connect(context.Background(), cfg.MCP)
 	newTracker, err := tracker.New(a.store.DB(), abs)
 	if err != nil {
+		newMCP.Close()
 		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running()) {
+		newMCP.Close()
+		return fmt.Errorf("cannot change workspace while an agent, Conclave run or queue is active")
+	}
 	if a.mcpMgr != nil {
 		a.mcpMgr.Close()
 	}
@@ -1020,6 +1100,7 @@ func (a *App) Chdir(path string) error {
 	a.cwd = abs
 	a.previous = nil
 	a.track = newTracker
+	a.queue = nil
 	a.conclKey = ""
 	a.session.Cwd = abs
 	a.clients = map[string]llm.Client{}
@@ -1308,7 +1389,7 @@ func (a *App) Queue() *board.Runner {
 	defer a.mu.Unlock()
 	if a.queue == nil {
 		a.queue = board.New(board.Deps{
-			Config: a.cfg, Profile: a.profile, Tracker: a.track, Bus: a.bus,
+			Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Tracker: a.track, Bus: a.bus,
 			Cwd: a.cwd, Client: a.clientUnlocked, Usage: a.usage, Questions: a.questions, MCP: a.mcpMgr,
 		})
 	}

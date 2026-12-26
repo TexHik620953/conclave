@@ -29,16 +29,17 @@ import (
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 
 type Deps struct {
-	Config     *config.Config
-	Profile    config.Profile
-	Tracker    *tracker.Service
-	Bus        *event.Bus
-	Cwd        string
-	Client     ClientFactory
-	Usage      *usage.Service
-	Questions  *questions.Service
-	MCP        *mcp.Manager
-	ClaimScope tracker.ClaimScope
+	Config      *config.Config
+	Profile     config.Profile
+	ProfileName string
+	Tracker     *tracker.Service
+	Bus         *event.Bus
+	Cwd         string
+	Client      ClientFactory
+	Usage       *usage.Service
+	Questions   *questions.Service
+	MCP         *mcp.Manager
+	ClaimScope  tracker.ClaimScope
 }
 
 type Status struct {
@@ -68,6 +69,9 @@ func New(d Deps) *Runner {
 }
 
 func (r *Runner) Start(ctx context.Context) error {
+	if r.deps.Tracker != nil && r.deps.Tracker.Binding().Status != tracker.BindingLinked {
+		return tracker.ErrProjectBindingNeeded
+	}
 	r.mu.Lock()
 	if r.run {
 		r.mu.Unlock()
@@ -87,13 +91,21 @@ func (r *Runner) Start(ctx context.Context) error {
 
 func (r *Runner) Pause() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.cancel != nil {
 		r.cancel()
 	}
 	r.run = false
+	r.mu.Unlock()
+	r.setWaiting("")
 	r.deps.Tracker.SetQueueRunning(context.Background(), false)
 	r.publish("queue.changed", "queue paused")
+}
+
+func (r *Runner) profileLabel() string {
+	if strings.TrimSpace(r.deps.ProfileName) != "" {
+		return r.deps.ProfileName
+	}
+	return "default"
 }
 
 func (r *Runner) Status() Status {
@@ -111,16 +123,38 @@ func (r *Runner) Status() Status {
 }
 
 func (r *Runner) setWaiting(reason string) {
+	now := time.Now()
+	var span *domain.MetricSpan
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if reason == "" {
-		r.waiting = ""
-		r.waitingSince = time.Time{}
+	if r.waitingSince.IsZero() && reason != "" {
+		r.waiting = reason
+		r.waitingSince = now
+		r.mu.Unlock()
 		return
 	}
-	if r.waiting != reason {
+	if r.waiting != reason || reason == "" {
+		if !r.waitingSince.IsZero() {
+			kind := "waiting_dependency"
+			lower := strings.ToLower(r.waiting)
+			if strings.Contains(lower, "slot") || strings.Contains(lower, "model") || strings.Contains(lower, "worker") {
+				kind = "waiting_slot"
+			}
+			span = &domain.MetricSpan{
+				Kind: "interval", Name: kind, Reason: r.waiting,
+				StartedAt: r.waitingSince, EndedAt: now,
+				DurationMS: now.Sub(r.waitingSince).Milliseconds(),
+			}
+		}
 		r.waiting = reason
-		r.waitingSince = time.Now()
+		if reason == "" {
+			r.waitingSince = time.Time{}
+		} else {
+			r.waitingSince = now
+		}
+	}
+	r.mu.Unlock()
+	if span != nil && r.deps.Usage != nil && span.DurationMS > 0 {
+		_ = r.deps.Usage.AddSpan(context.Background(), *span)
 	}
 }
 
@@ -153,6 +187,7 @@ func (r *Runner) loop(ctx context.Context) {
 		r.mu.Lock()
 		r.run = false
 		r.mu.Unlock()
+		r.setWaiting("")
 	}()
 	for {
 		if ctx.Err() != nil {
@@ -294,7 +329,15 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		_, _ = r.deps.Tracker.TransitionAt(context.Background(), task.ID, task.Revision, tracker.StatusReady, w.ID, "")
 		return
 	}
-	outcome := tracker.Outcome{TaskID: task.ID, AttemptID: attempt.ID, Owner: w.ID, Revision: task.Revision, AttemptNo: task.Attempts, RunID: "board_" + short}
+	runID := strings.TrimSpace(task.RunID)
+	if runID == "" {
+		runID = "board_" + short
+	}
+	profileVersion := config.ProfileVersion(r.deps.Profile)
+	outcome := tracker.Outcome{
+		TaskID: task.ID, AttemptID: attempt.ID, Owner: w.ID, Revision: task.Revision, AttemptNo: task.Attempts, RunID: runID,
+		AgentID: agentID, Model: modelName, Effort: attemptWorker.Effort, Profile: r.profileLabel(), ProfileVersion: profileVersion, StartedAt: time.Now(),
+	}
 	fail := func(err error) { r.fail(ctx, outcome, err) }
 	repoDir, err := gitx.ResolveRepo(ctx, r.deps.Cwd, append(append([]string{}, task.WriteScope...), task.Component, task.Title, task.Description)...)
 	if err != nil {
@@ -310,10 +353,12 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
 		Content: "Execute this project task. Inspect the worktree, implement the change, verify it, and leave the result committed.",
 	}
-	runID := outcome.RunID
 	var base, branch, dir string
 	var history []domain.Message
-	checkpoint, resumed := loadTaskCheckpoint(boardDir, task.ID)
+	checkpoint, resumed := loadTaskCheckpoint(ctx, r.deps.Cwd, boardDir, task.ID)
+	if !resumed && taskCheckpointExists(boardDir, task.ID) {
+		r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "ignored checkpoint because its worktree or repository path is outside this workspace")
+	}
 	if resumed {
 		dir, branch, base = checkpoint.Dir, checkpoint.Branch, checkpoint.Base
 		history = repairCheckpointMessages(checkpoint.Messages)
@@ -326,7 +371,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		})
 		r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "resuming interrupted attempt in "+dir)
 		r.publish("board.changed", "task resumed: "+task.ID)
-	} else if oldDir, oldBranch, ok := findExistingWorktree(ctx, boardDir, task.ID); ok {
+	} else if oldDir, oldBranch, ok := findExistingWorktree(ctx, r.deps.Cwd, boardDir, task.ID, repoDir); ok {
 		// Worktrees created before checkpoint support are still useful: keep
 		// their files and ask the agent to continue instead of starting over.
 		dir, branch = oldDir, oldBranch
@@ -392,9 +437,10 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	outcome.Branch = branch
 	r.publish("board.changed", "task started: "+task.ID)
 	cp := &taskCheckpoint{TaskID: task.ID, RepoDir: repoDir, Branch: branch, Dir: dir, Base: base, Messages: append([]domain.Message(nil), history...)}
-	saveTaskCheckpoint(boardDir, cp)
+	r.saveCheckpoint(boardDir, cp, runID, attempt.ID, agentID)
 	rt := agent.New(agent.Config{
-		AgentID: agentID, SessionID: "board", RunID: runID, TaskID: task.ID,
+		AgentID: agentID, SessionID: task.OriginSessionID, RunID: runID, AttemptID: attempt.ID, Pool: "board", TaskID: task.ID,
+		ProfileName: r.profileLabel(), ProfileVersion: profileVersion,
 		Model: model, Client: client, System: system, Effort: attemptWorker.Effort, MaxSteps: attemptWorker.MaxSteps,
 		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config, r.deps.MCP, attemptWorker, dir), Events: r.deps.Bus,
 		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
@@ -403,7 +449,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		},
 		OnMessage: func(msg domain.Message) {
 			cp.Messages = append(cp.Messages, msg)
-			saveTaskCheckpoint(boardDir, cp)
+			r.saveCheckpoint(boardDir, cp, runID, attempt.ID, agentID)
 		},
 	})
 	taskCtx, cancel := context.WithCancel(ctx)
@@ -448,12 +494,27 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	if r.deps.Usage != nil {
 		for _, rec := range res.Records {
 			_ = r.deps.Usage.Add(context.Background(), usage.Record{
-				SessionID: task.OriginSessionID, TaskID: task.ID, AttemptID: attempt.ID, AgentID: agentID,
+				RunID: runID, Pool: "board", SessionID: task.OriginSessionID, TaskID: task.ID, AttemptID: attempt.ID, AgentID: agentID,
 				Provider: rec.Provider, Model: rec.Model, Source: "worker",
+				Step: rec.Step, RequestID: rec.RequestID, Effort: rec.Effort, Profile: rec.Profile, ProfileVersion: rec.ProfileVersion,
+				StartedAt: rec.StartedAt, DurationMS: rec.DurationMS, SlotWaitMS: rec.SlotWaitMS, FirstTokenMS: rec.FirstTokenMS,
+				Outcome: rec.Outcome, RetryReason: rec.RetryReason, ParentStep: rec.ParentStep, TransportRetries: rec.TransportRetries,
 				InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 				CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
 				Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
 			})
+		}
+		for _, sp := range res.Spans {
+			if sp.RunID == "" {
+				sp.RunID = runID
+			}
+			if sp.Pool == "" {
+				sp.Pool = "board"
+			}
+			if sp.SessionID == "" {
+				sp.SessionID = task.OriginSessionID
+			}
+			_ = r.deps.Usage.AddSpan(context.Background(), sp)
 		}
 	}
 	if runErr != nil || ctx.Err() != nil {
@@ -464,9 +525,12 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		fail(runErr)
 		return
 	}
-	if !readOnly {
+	if readOnly {
+		vres := verify.Result{Status: verify.StatusNotApplicable, ManualEvidence: append([]string(nil), task.Verification...)}
+		outcome.VerifyStatus, outcome.VerifyOutput = vres.Status, verify.Format(vres, 12000)
+	} else {
 		verifyCtx, verifyCancel := context.WithTimeout(taskCtx, verify.DefaultTimeout*2+30*time.Second)
-		vres := verify.Run(verifyCtx, r.deps.Config, dir)
+		vres := verify.RunForTask(verifyCtx, r.deps.Config, dir, task.Verification, task.Kind == "research")
 		verifyCancel()
 		if ctx.Err() != nil {
 			fail(ctx.Err())
@@ -537,6 +601,27 @@ func (r *Runner) appendCheckpointFeedback(boardDir string, cp *taskCheckpoint, t
 	saveTaskCheckpoint(boardDir, cp)
 }
 
+func (r *Runner) saveCheckpoint(boardDir string, cp *taskCheckpoint, runID, attemptID, agentID string) {
+	if cp == nil {
+		return
+	}
+	start := time.Now()
+	saveTaskCheckpoint(boardDir, cp)
+	if r.deps.Usage == nil {
+		return
+	}
+	size := int64(0)
+	if info, err := os.Stat(checkpointPath(boardDir, cp.TaskID)); err == nil {
+		size = info.Size()
+	}
+	now := time.Now()
+	_ = r.deps.Usage.AddSpan(context.Background(), domain.MetricSpan{
+		Kind: "checkpoint", Name: cp.TaskID, RunID: runID, Pool: "board", TaskID: cp.TaskID,
+		AttemptID: attemptID, AgentID: agentID, StartedAt: start, EndedAt: now,
+		DurationMS: now.Sub(start).Milliseconds(), SizeAfter: size, Outcome: "written",
+	})
+}
+
 func (r *Runner) logEvent(attemptID, taskID string, ev domain.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -576,7 +661,37 @@ func workerForAttempt(w config.WorkerConfig, attempt int) config.WorkerConfig {
 func (r *Runner) finalize(o tracker.Outcome) {
 	if _, err := r.deps.Tracker.FinalizeAttempt(context.Background(), o); err != nil {
 		r.publish("queue.error", "cannot finalize "+o.TaskID+": "+err.Error())
+		return
 	}
+	if r.deps.Usage == nil {
+		return
+	}
+	ended := time.Now()
+	started := o.StartedAt
+	if started.IsZero() {
+		started = ended
+	}
+	_ = r.deps.Usage.AddSpan(context.Background(), domain.MetricSpan{
+		Kind: "attempt", Name: "worker", RunID: o.RunID, Pool: "board", TaskID: o.TaskID, AttemptID: o.AttemptID,
+		AgentID: o.AgentID, Provider: splitProvider(o.Model), Model: o.Model, Worker: o.Owner, Effort: o.Effort,
+		Profile: o.Profile, ProfileVersion: o.ProfileVersion, StartedAt: started, EndedAt: ended,
+		DurationMS: ended.Sub(started).Milliseconds(), Outcome: string(o.To), Reason: o.RetryReason,
+		ErrorCount: boolInt(o.To != tracker.StatusReview), TransportRetries: 0,
+	})
+}
+
+func splitProvider(ref string) string {
+	if provider, _, ok := strings.Cut(ref, "/"); ok {
+		return provider
+	}
+	return ""
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func (r *Runner) fail(ctx context.Context, o tracker.Outcome, err error) {
@@ -585,17 +700,39 @@ func (r *Runner) fail(ctx context.Context, o tracker.Outcome, err error) {
 	o.To = tracker.StatusReady
 	switch {
 	case ctx.Err() != nil:
-		o.Cancelled, o.Summary = true, "cancelled"
+		o.Cancelled, o.Summary, o.RetryReason = true, "cancelled", "cancelled"
 	case errors.As(err, &scopeBlocked) && o.AttemptNo < 2:
-		o.Summary = "write_scope violation; retrying once from checkpoint with scope guidance"
+		o.Summary, o.RetryReason = "write_scope violation; retrying once from checkpoint with scope guidance", "write_scope"
 	case errors.As(err, &scopeBlocked) || errors.As(err, &scopeErr):
-		o.To, o.Summary = tracker.StatusBlocked, "blocked by write_scope/read-only restriction: "+err.Error()
+		o.To, o.Summary, o.RetryReason = tracker.StatusBlocked, "blocked by write_scope/read-only restriction: "+err.Error(), "write_scope"
 	case o.AttemptNo <= maxTaskRetries:
 		o.Summary = fmt.Sprintf("attempt %d/%d failed: %s; retrying from checkpoint", o.AttemptNo, maxTaskRetries+1, err.Error())
+		o.RetryReason = retryReason(err)
 	default:
-		o.To, o.Summary = tracker.StatusBacklog, fmt.Sprintf("failed after %d attempts: %s", o.AttemptNo, err.Error())
+		o.To, o.Summary, o.RetryReason = tracker.StatusBacklog, fmt.Sprintf("failed after %d attempts: %s", o.AttemptNo, err.Error()), retryReason(err)
 	}
 	r.finalize(o)
+}
+
+func retryReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "output limit"):
+		return "output_limit"
+	case strings.Contains(text, "verification failed"):
+		return "verification_failed"
+	case strings.Contains(text, "timeout") || strings.Contains(text, "timed out") || errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case strings.Contains(text, "context window"):
+		return "context_limit"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	default:
+		return "attempt_failed"
+	}
 }
 
 func (r *Runner) publish(typ, text string) {

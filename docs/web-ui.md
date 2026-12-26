@@ -29,6 +29,16 @@ Deleting `.conclave/` is always a manual operation.
 
 An active workspace cannot be forgotten until its agents and queue stop.
 
+### Moved or copied workspaces
+
+If a database contains project history but the current folder cannot be matched
+by a known path or origin, a warning banner appears and the board stays empty
+until you confirm a binding. **Review projects** lists stored projects with
+their task count, known paths, origins and IDs. **Link this folder** keeps the
+existing project ID and task history; **Start a new project here** leaves old
+projects untouched. Queues stay stopped until you start them. Saved
+conversations remain available in History.
+
 ### Direct links
 
 The home page is `/`. Global settings use `/settings/<tab>`.
@@ -59,6 +69,13 @@ The top bar shows the workspace, section and current conversation. Use
 - **Team** opens a coordinator. Describe a goal, review the proposed tasks,
   then choose **Approve & start** to dispatch workers. **Team settings**
   opens Profiles for coordinator and worker configuration.
+
+For a completed run **Preview & apply** opens the shared apply dialog. It shows
+target and integration SHAs, changed files, conflicts, diff, verification
+evidence and whether the result was applied. **Reverify merged result** checks
+the merge against the current target base. When deterministic checks are not
+`passed`, apply requires an explicit **Apply without passed deterministic
+checks** confirmation. Conflicts and dirty worktrees cannot be overwritten.
 
 After planning, Team uses the saved run phase to show recovery actions.
 A completed run shows accepted and cancelled task counts, the recorded
@@ -237,13 +254,14 @@ Questions are displayed as board-like columns:
 
 | Column | Meaning |
 |---|---|
-| **Needs answer** | Waiting for a human or pending answer |
-| **Coordinator review** | Pending coordinator review |
+| **Needs your answer** | Waiting for a human answer |
+| **Coordinator deciding** | The coordinator is handling the decision |
 | **Answered by me** | Answered by the user |
 | **Answered by AI** | Answered by a non-human actor |
 
 Answering is available only for unanswered questions. Resolved questions show
-the selected/custom answers and the answer time.
+the selected/custom answers and the answer time. A blocked task links directly
+to its question, and a question links back to its board task.
 
 Question sets can be deleted from their card.
 
@@ -252,10 +270,18 @@ Question sets can be deleted from their card.
 Usage can be grouped by:
 
 - model;
-- session.
+- session;
+- run → task → attempt.
 
-The view shows input/output tokens, request counts and context-window usage.
-Usage is attributed to sessions, tasks and agents where available.
+Model and session views show input/output tokens, cache/reasoning and request
+counts. **By run** expands each run into tasks and attempts, with calendar time,
+worker sum, union of active intervals, waiting, pause, unclassified time,
+retries, actual model/effort and cached tokens. Missing timings appear as `—`.
+
+`GET /api/usage/export?id=<workspace>` and `conclave metrics export [--db path]
+[--out file]` export anonymized metrics without a live model server. IDs are
+hashed; prompts, tool arguments, file contents, keys and absolute paths are not
+included.
 
 ## Agents
 
@@ -274,9 +300,20 @@ Actions:
 
 - **Open task** switches to Board and opens the task detail modal.
 - **Profile** switches to Config → Profiles.
+- When no agent is running, **Last attempt** links to the latest task attempt
+  and to Usage by run.
 
 The list is refreshed every two seconds while the view is open. Agents
 disappear when their run finishes or is cancelled.
+
+### Profile chain and scope
+
+Profiles shows the next-run chain **Chat → Coordinator → Workers → Retry** with
+the source of each value, configured worker slots versus `max_parallel`, and a
+warning when external providers receive code/context. **For this project**
+writes a workspace override; **Default for new projects** writes the global
+profile. Unsaved changes list the affected roles, and models recorded in history
+are shown separately from the next-run setting.
 
 ## Global config
 

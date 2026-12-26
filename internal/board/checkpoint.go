@@ -12,6 +12,7 @@ import (
 
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/gitx"
+	"github.com/texhik/conclave/internal/pathx"
 )
 
 // taskCheckpoint keeps the worktree and conversation of an unfinished task.
@@ -31,16 +32,29 @@ func checkpointPath(boardDir, taskID string) string {
 	return filepath.Join(boardDir, name+".resume.json")
 }
 
-func loadTaskCheckpoint(boardDir, taskID string) (*taskCheckpoint, bool) {
+func taskCheckpointExists(boardDir, taskID string) bool {
+	_, err := os.Stat(checkpointPath(boardDir, taskID))
+	return err == nil
+}
+
+func loadTaskCheckpoint(ctx context.Context, workspaceRoot, boardDir, taskID string) (*taskCheckpoint, bool) {
 	b, err := os.ReadFile(checkpointPath(boardDir, taskID))
 	if err != nil {
 		return nil, false
 	}
 	var cp taskCheckpoint
-	if json.Unmarshal(b, &cp) != nil || cp.Dir == "" {
+	if json.Unmarshal(b, &cp) != nil || cp.Dir == "" || cp.RepoDir == "" {
+		return nil, false
+	}
+	// A copied workspace carries checkpoints with absolute paths from the old
+	// location. Never resume commands or Git operations through those paths.
+	if !pathx.Within(workspaceRoot, cp.RepoDir) || !pathx.Within(workspaceRoot, cp.Dir) || !pathx.Within(boardDir, cp.Dir) {
 		return nil, false
 	}
 	if _, err := os.Stat(cp.Dir); err != nil {
+		return nil, false
+	}
+	if !gitx.WorktreeOwnedBy(ctx, gitx.Repo{Dir: cp.RepoDir}, cp.Dir) {
 		return nil, false
 	}
 	return &cp, true
@@ -67,7 +81,7 @@ func removeTaskCheckpoint(boardDir, taskID string) {
 	_ = os.Remove(checkpointPath(boardDir, taskID))
 }
 
-func findExistingWorktree(ctx context.Context, boardDir, taskID string) (string, string, bool) {
+func findExistingWorktree(ctx context.Context, workspaceRoot, boardDir, taskID, repoDir string) (string, string, bool) {
 	matches, _ := filepath.Glob(filepath.Join(boardDir, taskID+"-a*"))
 	sort.Slice(matches, func(i, j int) bool {
 		si, ei := os.Stat(matches[i])
@@ -77,14 +91,15 @@ func findExistingWorktree(ctx context.Context, boardDir, taskID string) (string,
 		}
 		return si.ModTime().After(sj.ModTime())
 	})
+	root := gitx.Repo{Dir: repoDir}
 	for _, dir := range matches {
 		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 			continue
 		}
-		repo := gitx.Repo{Dir: dir}
-		if !repo.IsRepo(ctx) {
+		if !pathx.Within(workspaceRoot, dir) || !pathx.Within(boardDir, dir) || !gitx.WorktreeOwnedBy(ctx, root, dir) {
 			continue
 		}
+		repo := gitx.Repo{Dir: dir}
 		branch, err := repo.CurrentBranch(ctx)
 		if err != nil || branch == "" || branch == "HEAD" {
 			continue

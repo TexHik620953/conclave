@@ -20,6 +20,7 @@ import (
 	"github.com/texhik/conclave/internal/jobs"
 	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/mcp"
+	"github.com/texhik/conclave/internal/pathx"
 	"github.com/texhik/conclave/internal/prompt"
 	"github.com/texhik/conclave/internal/questions"
 	"github.com/texhik/conclave/internal/store"
@@ -34,6 +35,7 @@ type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 type Deps struct {
 	Config      *config.Config
 	Profile     config.Profile
+	ProfileName string
 	Store       *store.Store
 	Bus         *event.Bus
 	SessionID   string
@@ -52,6 +54,7 @@ type Deps struct {
 type Service struct {
 	cfg         *config.Config
 	profile     config.Profile
+	profileName string
 	store       *store.Store
 	bus         *event.Bus
 	sessionID   string
@@ -79,6 +82,8 @@ type Service struct {
 	planSubmitted bool
 	stopTurn      bool
 	lastSummary   string
+	pausedSince   time.Time
+	pausedReason  string
 	cancel        context.CancelFunc
 	runIDValue    atomic.Value
 }
@@ -100,8 +105,12 @@ func New(deps Deps) *Service {
 	if master == "" {
 		master = deps.Profile.Agent.Model
 	}
+	profileName := strings.TrimSpace(deps.ProfileName)
+	if profileName == "" {
+		profileName = "default"
+	}
 	s := &Service{
-		cfg: deps.Config, profile: deps.Profile, store: deps.Store, bus: deps.Bus,
+		cfg: deps.Config, profile: deps.Profile, profileName: profileName, store: deps.Store, bus: deps.Bus,
 		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue, queueStatus: deps.QueueStatus,
 		run: &domain.Run{
 			ID: domain.NewID("run"), SessionID: deps.SessionID,
@@ -134,9 +143,24 @@ func New(deps Deps) *Service {
 		}
 	}
 	if s.run.Phase == domain.RunRunning || s.run.Phase == domain.RunReviewing {
+		restartStart := s.run.UpdatedAt
 		s.run.Phase = domain.RunPaused
 		s.run.Error = "server restarted; resume the run to continue"
 		s.save()
+		if deps.Usage != nil {
+			now := time.Now()
+			if restartStart.IsZero() || !now.After(restartStart) {
+				restartStart = now
+			}
+			_ = deps.Usage.AddSpan(context.Background(), domain.MetricSpan{
+				Kind: "interval", Name: "paused", RunID: s.run.ID, SessionID: deps.SessionID,
+				Reason: "server_restart", StartedAt: restartStart, EndedAt: now,
+				DurationMS: now.Sub(restartStart).Milliseconds(),
+			})
+			s.pausedSince, s.pausedReason = now, "server_restart"
+		}
+	} else if s.run.Phase == domain.RunPaused && s.pausedSince.IsZero() && !s.run.UpdatedAt.IsZero() {
+		s.pausedSince, s.pausedReason = s.run.UpdatedAt, "paused"
 	}
 	s.runIDValue.Store(s.run.ID)
 	if deps.Store != nil {
@@ -220,13 +244,42 @@ func (s *Service) recordUsage(rec domain.UsageRecord, agentID string) {
 	} else if agentID == "master-review" {
 		source = "reviewer"
 	}
+	runID := rec.RunID
+	if runID == "" {
+		runID = s.runID()
+	}
 	_ = s.usage.Add(context.Background(), usage.Record{
-		SessionID: s.sessionID, TaskID: rec.TaskID, AgentID: agentID,
+		RunID: runID, Pool: rec.Pool, SessionID: s.sessionID, TaskID: rec.TaskID, AttemptID: rec.AttemptID, AgentID: agentID,
 		Provider: rec.Provider, Model: rec.Model, Source: source,
+		Step: rec.Step, RequestID: rec.RequestID, Effort: rec.Effort, Profile: rec.Profile, ProfileVersion: rec.ProfileVersion,
+		StartedAt: rec.StartedAt, DurationMS: rec.DurationMS, SlotWaitMS: rec.SlotWaitMS, FirstTokenMS: rec.FirstTokenMS,
+		Outcome: rec.Outcome, RetryReason: rec.RetryReason, ParentStep: rec.ParentStep, TransportRetries: rec.TransportRetries,
 		InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 		CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
 		Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
 	})
+}
+
+func (s *Service) recordSpans(spans []domain.MetricSpan) {
+	if s.usage == nil {
+		return
+	}
+	for _, sp := range spans {
+		if sp.RunID == "" {
+			sp.RunID = s.runID()
+		}
+		if sp.SessionID == "" {
+			sp.SessionID = s.sessionID
+		}
+		_ = s.usage.AddSpan(context.Background(), sp)
+	}
+}
+
+func (s *Service) profileLabel() string {
+	if strings.TrimSpace(s.profileName) != "" {
+		return s.profileName
+	}
+	return "default"
 }
 
 func (s *Service) Messages() []domain.Message {
@@ -440,7 +493,8 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 	streamed := false
 	s.resetTurnStop()
 	rt := agent.New(agent.Config{
-		AgentID: "master", SessionID: s.sessionID, RunID: s.runID(),
+		AgentID: "master", SessionID: s.sessionID, RunID: s.runID(), AttemptID: domain.NewID("att"), Pool: "planning",
+		ProfileName: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: s.profile.Master.MaxSteps,
 		Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
 		Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
@@ -463,6 +517,7 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 		s.run.Ledger.Add(rec)
 		s.recordUsage(rec, rec.AgentID)
 	}
+	s.recordSpans(res.Spans)
 	if s.pendingPlan != nil && s.run.Phase == domain.RunPlanning {
 		s.run.Phase = domain.RunApproval
 	}
@@ -530,6 +585,9 @@ func (s *Service) pauseRun(reason string) {
 	if s.run != nil {
 		s.run.Phase = domain.RunPaused
 		s.run.Error = reason
+		if s.pausedSince.IsZero() {
+			s.pausedSince, s.pausedReason = time.Now(), reason
+		}
 	}
 	s.running = false
 	s.mu.Unlock()
@@ -569,6 +627,10 @@ func (s *Service) Approve(ctx context.Context) error {
 	if s.run.Phase != domain.RunApproval {
 		s.mu.Unlock()
 		return fmt.Errorf("run is not awaiting approval (phase: %s)", s.run.Phase)
+	}
+	if err := validateRunWorkspacePaths(s.run, s.cwd); err != nil {
+		s.mu.Unlock()
+		return err
 	}
 	plan := *s.pendingPlan
 	s.pendingPlan = nil
@@ -632,6 +694,9 @@ func (s *Service) Pause() error {
 	runID := s.run.ID
 	s.run.Phase = domain.RunPaused
 	s.running = false
+	if s.pausedSince.IsZero() {
+		s.pausedSince, s.pausedReason = time.Now(), "user_pause"
+	}
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -655,7 +720,24 @@ func (s *Service) Resume(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("run is %w", domain.ErrAlreadyRunning)
 	}
+	if err := validateRunWorkspacePaths(s.run, s.cwd); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.tasks != nil && s.tasks.Binding().Status != tracker.BindingLinked {
+		s.mu.Unlock()
+		return tracker.ErrProjectBindingNeeded
+	}
 	runID := s.run.ID
+	var pausedSpan *domain.MetricSpan
+	if !s.pausedSince.IsZero() {
+		now := time.Now()
+		pausedSpan = &domain.MetricSpan{
+			Kind: "interval", Name: "paused", RunID: runID, SessionID: s.sessionID, Reason: s.pausedReason,
+			StartedAt: s.pausedSince, EndedAt: now, DurationMS: now.Sub(s.pausedSince).Milliseconds(),
+		}
+		s.pausedSince, s.pausedReason = time.Time{}, ""
+	}
 	for i := range s.run.Tasks {
 		if s.run.Tasks[i].Status == domain.TaskRunning || s.run.Tasks[i].Status == domain.TaskQueued {
 			s.run.Tasks[i].Status = domain.TaskPending
@@ -664,6 +746,9 @@ func (s *Service) Resume(ctx context.Context) error {
 	s.run.Phase = domain.RunRunning
 	s.run.Error = ""
 	s.mu.Unlock()
+	if pausedSpan != nil && s.usage != nil {
+		_ = s.usage.AddSpan(ctx, *pausedSpan)
+	}
 	s.save()
 	if s.tasks != nil && s.startQueue != nil {
 		var ids []string
@@ -706,6 +791,9 @@ func (s *Service) rollbackResume(err error) {
 	if s.run != nil {
 		s.run.Phase = domain.RunPaused
 		s.run.Error = "cannot start queue: " + err.Error()
+		if s.pausedSince.IsZero() {
+			s.pausedSince, s.pausedReason = time.Now(), "resume_failed"
+		}
 	}
 	s.running = false
 	s.cancel = nil
@@ -728,6 +816,14 @@ func (s *Service) RetryReview(ctx context.Context) error {
 	if s.run.Phase != domain.RunFailed && s.run.Phase != domain.RunPaused {
 		s.mu.Unlock()
 		return fmt.Errorf("run is not failed or paused (phase: %s)", s.run.Phase)
+	}
+	if err := validateRunWorkspacePaths(s.run, s.cwd); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.tasks != nil && s.tasks.Binding().Status != tracker.BindingLinked {
+		s.mu.Unlock()
+		return tracker.ErrProjectBindingNeeded
 	}
 	s.run.Phase = domain.RunRunning
 	s.run.Error = ""
@@ -809,24 +905,6 @@ func (s *Service) Cancel() error {
 	}
 	s.save()
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunCancelled})
-	return nil
-}
-
-func (s *Service) Apply(ctx context.Context) error {
-	s.mu.Lock()
-	run := cloneRun(s.run)
-	s.mu.Unlock()
-	if run == nil || run.IntegrationBranch == "" {
-		return fmt.Errorf("no integration branch for this run")
-	}
-	if run.Phase != domain.RunCompleted {
-		return fmt.Errorf("run is not complete (phase: %s)", run.Phase)
-	}
-	repo := gitx.Repo{Dir: s.cwd}
-	if err := repo.CheckoutMerge(ctx, run.IntegrationBranch); err != nil {
-		return err
-	}
-	s.publish("run.applied", "Applied "+run.IntegrationBranch, nil)
 	return nil
 }
 
@@ -918,7 +996,7 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 				Complexity: maxInt(complexity, 1), Priority: maxInt(priority, 1), Status: tracker.StatusBacklog,
 				Component: "", Labels: nil, Epic: "",
 				WriteScope: t.WriteScope, Acceptance: t.Acceptance,
-				Kind: t.Kind, WorkerID: t.WorkerID,
+				Kind: t.Kind, WorkerID: t.WorkerID, Verification: t.Verification,
 				CreatedBy: "master", OriginSessionID: s.sessionID,
 				RunID: runID, BatchID: runID, ReplacesTaskID: t.ReplacesTaskID,
 			}, "master")
@@ -1351,7 +1429,12 @@ func findCycle(tasks []domain.Task) string {
 }
 
 func (s *Service) watchBatch(ctx context.Context, seq uint64) {
+	var waitingUserStart time.Time
+	var waitingUserRun string
 	defer func() {
+		if !waitingUserStart.IsZero() {
+			s.recordInterval(waitingUserRun, "waiting_user", "questions", "", waitingUserStart, time.Now())
+		}
 		s.mu.Lock()
 		if s.watchSeq == seq {
 			s.watching = false
@@ -1381,6 +1464,14 @@ func (s *Service) watchBatch(ctx context.Context, seq uint64) {
 		s.includeBatchTasks(tasks)
 		s.syncRunFromBoard(tasks)
 		state := s.Reconcile(ctx)
+		if state.Code == "questions" {
+			if waitingUserStart.IsZero() {
+				waitingUserStart, waitingUserRun = time.Now(), runID
+			}
+		} else if !waitingUserStart.IsZero() {
+			s.recordInterval(waitingUserRun, "waiting_user", "questions", "", waitingUserStart, time.Now())
+			waitingUserStart = time.Time{}
+		}
 		switch state.Code {
 		case "questions":
 			if !sleepCtx(ctx, time.Second) {
@@ -1589,6 +1680,9 @@ func (s *Service) pauseForPlanning(boardID string) {
 	s.run.Phase = domain.RunPaused
 	s.run.Error = message
 	s.running = false
+	if s.pausedSince.IsZero() {
+		s.pausedSince, s.pausedReason = time.Now(), "needs_planning"
+	}
 	s.mu.Unlock()
 	s.save()
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunPaused, "error": message, "awaiting": "needs_planning", "task_id": boardID})
@@ -1647,6 +1741,9 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 		s.run.Tasks[i].Commit = bt.Commit
 		s.run.Tasks[i].VerifyStatus = bt.VerifyStatus
 		s.run.Tasks[i].VerifyOutput = bt.VerifyOutput
+		if len(bt.Verification) > 0 {
+			s.run.Tasks[i].Verification = append([]string(nil), bt.Verification...)
+		}
 		s.run.Tasks[i].ReplacesTaskID = bt.ReplacesTaskID
 		s.run.Tasks[i].CancelReason = bt.CancelReason
 		switch bt.Status {
@@ -1686,12 +1783,31 @@ func (s *Service) verifyIntegration(ctx context.Context) error {
 	if run == nil || run.IntegrationDir == "" {
 		return nil
 	}
+	if !pathx.IsAbs(run.IntegrationDir) || s.cwd == "" || !pathx.Within(s.cwd, run.IntegrationDir) {
+		return fmt.Errorf("integration worktree %q is outside the current workspace %q", run.IntegrationDir, s.cwd)
+	}
+	started := time.Now()
 	res := verify.Run(ctx, s.cfg, run.IntegrationDir)
+	if s.usage != nil {
+		ended := time.Now()
+		_ = s.usage.AddSpan(ctx, domain.MetricSpan{
+			Kind: "interval", Name: "verify", RunID: run.ID, SessionID: s.sessionID,
+			StartedAt: started, EndedAt: ended, DurationMS: ended.Sub(started).Milliseconds(), Outcome: res.Status,
+		})
+	}
 	text := verify.Format(res, 12000)
+	evidence := verificationEvidence(res)
+	integrationSHA, _ := (gitx.Repo{Dir: run.IntegrationDir}).Head(ctx)
+	targetSHA, _ := targetBranchHead(ctx, gitx.Repo{Dir: s.cwd}, run)
+	now := time.Now()
 	s.mu.Lock()
 	if s.run != nil {
 		s.run.IntegrationVerifyStatus = res.Status
 		s.run.IntegrationVerifyOutput = text
+		s.run.IntegrationVerification = evidence
+		s.run.IntegrationVerifiedSHA = integrationSHA
+		s.run.IntegrationVerifiedTargetSHA = targetSHA
+		s.run.VerifiedAt = &now
 	}
 	s.mu.Unlock()
 	s.save()
@@ -1700,6 +1816,13 @@ func (s *Service) verifyIntegration(ctx context.Context) error {
 		return fmt.Errorf("%s", clipText(text, 2500))
 	}
 	return nil
+}
+
+func targetBranchHead(ctx context.Context, repo gitx.Repo, run *domain.Run) (string, error) {
+	if run != nil && run.TargetBranch != "" {
+		return repo.BranchHead(ctx, run.TargetBranch)
+	}
+	return repo.Head(ctx)
 }
 
 func (s *Service) setPendingTaskBases(ctx context.Context) error {
@@ -1940,6 +2063,11 @@ func (s *Service) prepareWorkspace(ctx context.Context, repo gitx.Repo) error {
 	if err := os.MkdirAll(runsDir, 0o755); err == nil {
 		_ = os.WriteFile(filepath.Join(runsDir, ".gitignore"), []byte("*\n"), 0o644)
 	}
+	targetBranch, _ := repo.CurrentBranch(ctx)
+	if targetBranch == "HEAD" {
+		targetBranch = ""
+	}
+	targetBase, _ := repo.Head(ctx)
 	base, err := repo.Snapshot(ctx)
 	if err != nil {
 		return err
@@ -1956,6 +2084,8 @@ func (s *Service) prepareWorkspace(ctx context.Context, repo gitx.Repo) error {
 	}
 	s.mu.Lock()
 	s.run.BaseRef = base
+	s.run.TargetBranch = targetBranch
+	s.run.TargetBaseSHA = targetBase
 	s.run.RunDir = runDir
 	s.run.IntegrationDir = integrationDir
 	s.run.IntegrationBranch = branch
@@ -2021,6 +2151,9 @@ func (s *Service) executePool(ctx context.Context, repo gitx.Repo) error {
 			t := &s.run.Tasks[i]
 			if t.Status != domain.TaskQueued || inFlight[i] {
 				continue
+			}
+			if t.AttemptID == "" {
+				t.AttemptID = domain.NewID("att")
 			}
 			w, err := s.worker(t.WorkerID)
 			if err != nil {
@@ -2092,7 +2225,38 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	err   error
 }) {
 	out.task = task
+	attemptStart := time.Now()
+	runID := ""
+	modelRef := w.Model
+	effort := w.Effort
+	if effort == "" {
+		effort = "medium"
+	}
+	defer func() {
+		if s.usage == nil {
+			return
+		}
+		ended := time.Now()
+		status := string(out.task.Status)
+		if status == "" {
+			status = "failed"
+		}
+		reason := ""
+		if out.err != nil {
+			reason = coarseRetryReason(out.err)
+		}
+		_ = s.usage.AddSpan(context.Background(), domain.MetricSpan{
+			Kind: "attempt", Name: "worker", SessionID: s.sessionID, RunID: runID, Pool: "pool",
+			TaskID: firstNonEmpty(task.BoardID, task.ID), AttemptID: task.AttemptID, AgentID: agentID,
+			Model: modelRef, Worker: w.ID, Effort: effort, Profile: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile),
+			StartedAt: attemptStart, EndedAt: ended, DurationMS: ended.Sub(attemptStart).Milliseconds(),
+			Outcome: status, Reason: reason, ErrorCount: boolInt(out.err != nil),
+		})
+	}()
 	client, model, err := s.client(w.Model)
+	if err == nil && model.Ref != "" {
+		modelRef = model.Ref
+	}
 	if err != nil {
 		out.err = err
 		out.task.Status = domain.TaskFailed
@@ -2101,6 +2265,13 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	s.mu.Lock()
 	run := cloneRun(s.run)
 	s.mu.Unlock()
+	runID = run.ID
+	if err := validateRunWorkspacePaths(run, s.cwd); err != nil {
+		out.err = err
+		out.task.Status = domain.TaskFailed
+		out.task.Error = err.Error()
+		return
+	}
 	short := strings.ReplaceAll(run.ID, "run_", "")
 	if len(short) > 12 {
 		short = short[:12]
@@ -2150,12 +2321,10 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 		reg.Add(questions.AskTool{Svc: s.questions, Autonomous: true})
 	}
 	system := prompt.WorkerSystem(s.cfg, task, w, taskDir)
-	effort := w.Effort
-	if effort == "" {
-		effort = "medium"
-	}
 	rt := agent.New(agent.Config{
-		AgentID: agentID, SessionID: s.sessionID, RunID: run.ID, TaskID: firstNonEmpty(task.BoardID, task.ID),
+		AgentID: agentID, SessionID: s.sessionID, RunID: run.ID, AttemptID: task.AttemptID,
+		Pool: fmt.Sprintf("pool-%d", run.Iteration+1), TaskID: firstNonEmpty(task.BoardID, task.ID),
+		ProfileName: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: w.MaxSteps,
 		Cwd: taskDir, Mode: domain.ModeBuild, Tools: reg, Events: s.bus,
 		Permissions: tools.Env{Cwd: taskDir, Mode: domain.ModeBuild, Permissions: s.cfg.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
@@ -2176,6 +2345,7 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 		s.run.Ledger.Add(rec)
 		s.recordUsage(rec, rec.AgentID)
 	}
+	s.recordSpans(res.Spans)
 	s.mu.Unlock()
 	if err != nil {
 		out.err = err
@@ -2275,12 +2445,29 @@ func (s *Service) applyOutcome(ctx context.Context, repo gitx.Repo, out struct {
 	s.publish("task.finished", "", map[string]any{"task": out.task, "error": errorString(out.err)})
 }
 
-func (s *Service) reviewWithMaster(ctx context.Context) error {
+func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
 	s.mu.Lock()
 	s.run.Phase = domain.RunReviewing
 	runID := s.run.ID
 	masterRef := s.MasterModel()
 	s.mu.Unlock()
+	reviewedAt := time.Now()
+	reviewReason := ""
+	defer func() {
+		if s.usage == nil {
+			return
+		}
+		ended := time.Now()
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
+		}
+		_ = s.usage.AddSpan(context.Background(), domain.MetricSpan{
+			Kind: "interval", Name: "review", RunID: runID, SessionID: s.sessionID,
+			StartedAt: reviewedAt, EndedAt: ended, DurationMS: ended.Sub(reviewedAt).Milliseconds(),
+			Outcome: outcome, Reason: reviewReason,
+		})
+	}()
 	s.save()
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunReviewing, "run_id": runID})
 
@@ -2318,7 +2505,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		"- Do not call create_task to fix current run tasks.\n" +
 		"- Keep tool-call arguments compact: do not include extra fields, task specs, or long prose in review_results/submit_plan."
 
-	runReview := func(reviewEffort, extra string) (agent.Result, error) {
+	runReview := func(reviewEffort, extra, retryReason string) (agent.Result, error) {
 		report := s.buildReviewReport(ctx)
 		s.mu.Lock()
 		before := len(s.messages)
@@ -2326,7 +2513,8 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		streamed := false
 		s.resetTurnStop()
 		rt := agent.New(agent.Config{
-			AgentID: "master-review", SessionID: s.sessionID, RunID: runID,
+			AgentID: "master-review", SessionID: s.sessionID, RunID: runID, AttemptID: domain.NewID("att"),
+			Pool: "review", ProfileName: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile), RetryReason: retryReason,
 			Model: model, Client: client, System: prompt.ReviewSystem(s.cfg, s.run) + extra,
 			Effort: reviewEffort, MaxSteps: s.profile.Master.MaxSteps, Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
 			Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
@@ -2349,6 +2537,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 			s.run.Ledger.Add(rec)
 			s.recordUsage(rec, rec.AgentID)
 		}
+		s.recordSpans(res.Spans)
 		s.mu.Unlock()
 		if runErr != nil {
 			// Roll back partial streamed output from a failed review turn so a
@@ -2367,14 +2556,15 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		s.mu.Unlock()
 		return res, nil
 	}
-	_, err = runReview(effort, "")
+	_, err = runReview(effort, "", "")
 	if err != nil && ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "output limit") {
 		retryEffort := effort
 		if retryEffort == "high" || retryEffort == "ultra" {
 			retryEffort = "medium"
 		}
+		reviewReason = "output_limit"
 		extra := "\n\nIMPORTANT: the previous review response hit the output limit. Be concise: do not output long reasoning, do not restate task specs or diffs, and keep review_results/submit_plan arguments short. Make decisions now."
-		_, err = runReview(retryEffort, extra)
+		_, err = runReview(retryEffort, extra, "output_limit")
 	}
 	err = errors.Join(err, s.persistMessages())
 	s.save()

@@ -20,6 +20,11 @@ type Config struct {
 	AgentID        string
 	SessionID      string
 	RunID          string
+	AttemptID      string
+	Pool           string
+	ProfileName    string
+	ProfileVersion string
+	RetryReason    string
 	TaskID         string
 	Model          llm.Model
 	Client         llm.Client
@@ -42,6 +47,7 @@ type Result struct {
 	Messages         []domain.Message
 	Usage            domain.Usage
 	Records          []domain.UsageRecord
+	Spans            []domain.MetricSpan
 	LastPromptTokens int
 }
 
@@ -82,6 +88,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 	var total domain.Usage
 	var added []domain.Message
 	var records []domain.UsageRecord
+	var spans []domain.MetricSpan
 	lastPrompt := 0
 	seenCalls := map[string]int{}
 	warnedSteps := false
@@ -97,7 +104,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 	reqTools := r.cfg.Tools.Specs()
 	for step := 0; step < r.cfg.MaxSteps; step++ {
 		if err := ctx.Err(); err != nil {
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 		}
 		if !warnedSteps && r.cfg.MaxSteps > 3 && step >= r.cfg.MaxSteps-3 {
 			warnedSteps = true
@@ -109,13 +116,19 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		var content, reasoning strings.Builder
 		var calls []domain.ToolCall
 		var stepUsage domain.Usage
-		r.publish("assistant.started", "", map[string]any{"agent_id": r.cfg.AgentID, "step": step})
+		requestID := domain.NewID("req")
+		stepStarted := time.Now()
+		var firstTokenAt time.Time
+		r.publish("assistant.started", "", map[string]any{"agent_id": r.cfg.AgentID, "step": step, "request_id": requestID})
 		err := r.cfg.Client.Stream(ctx, r.cfg.Model, llm.Request{
 			Messages:    msgs,
 			Tools:       reqTools,
 			Effort:      r.cfg.Effort,
 			Temperature: r.cfg.Temperature,
 		}, func(e llm.Event) error {
+			if firstTokenAt.IsZero() && (e.Type == llm.EventText || e.Type == llm.EventReason || e.Type == llm.EventTool) {
+				firstTokenAt = time.Now()
+			}
 			switch e.Type {
 			case llm.EventText:
 				content.WriteString(e.Text)
@@ -134,18 +147,37 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			return nil
 		})
 		total.Add(stepUsage)
+		outcome := "ok"
+		if err != nil {
+			outcome = "error"
+			if errors.Is(err, context.Canceled) {
+				outcome = "cancelled"
+			}
+		}
+		firstMS := int64(0)
+		if !firstTokenAt.IsZero() {
+			firstMS = firstTokenAt.Sub(stepStarted).Milliseconds()
+		}
+		parentStep := 0
+		if step > 0 {
+			parentStep = step - 1
+		}
 		rec := domain.UsageRecord{
+			RunID: r.cfg.RunID, Pool: r.cfg.Pool, AttemptID: r.cfg.AttemptID,
 			Provider: r.cfg.Model.Provider, Model: r.cfg.Model.ID,
 			AgentID: r.cfg.AgentID, TaskID: r.cfg.TaskID,
-			InputTokens: stepUsage.PromptTokens, OutputTokens: stepUsage.CompletionTokens,
+			Step: step, RequestID: requestID, Effort: r.cfg.Effort,
+			Profile: r.cfg.ProfileName, ProfileVersion: r.cfg.ProfileVersion,
+			StartedAt: stepStarted, DurationMS: time.Since(stepStarted).Milliseconds(), FirstTokenMS: firstMS,
+			Outcome: outcome, RetryReason: r.cfg.RetryReason, ParentStep: parentStep,
+			TransportRetries: stepUsage.TransportRetries,
+			InputTokens:      stepUsage.PromptTokens, OutputTokens: stepUsage.CompletionTokens,
 			CachedTokens: stepUsage.CachedTokens, ReasoningTokens: stepUsage.ReasoningTokens,
 			Requests: stepUsage.Requests, LastContext: lastPrompt,
 			ContextWindow: r.cfg.Model.Context,
 		}
-		if err == nil || stepUsage.Requests > 0 {
-			records = append(records, rec)
-			r.publish("usage.updated", "", rec)
-		}
+		records = append(records, rec)
+		r.publish("usage.updated", "", rec)
 		if err != nil {
 			if content.Len() > 0 || reasoning.Len() > 0 {
 				partial := domain.Message{ID: domain.NewID("msg"), Role: domain.RoleAssistant, Content: content.String(), Reasoning: reasoning.String(), Interrupted: true, CreatedAt: time.Now()}
@@ -160,7 +192,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			} else {
 				r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
 			}
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 		}
 		assistant := domain.Message{
 			ID: domain.NewID("msg"), Role: domain.RoleAssistant,
@@ -178,7 +210,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			}
 			err = fmt.Errorf("model returned an empty response")
 			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 		}
 		msgs = append(msgs, assistant)
 		added = append(added, assistant)
@@ -187,13 +219,16 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		}
 		r.publish("assistant.completed", "", assistant)
 		if len(calls) == 0 {
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, nil
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, nil
 		}
-		results := r.runToolBatch(ctx, calls, seenCalls)
+		results := r.runToolBatch(ctx, calls, seenCalls, step, requestID)
 		duplicates := 0
 		madeProgress := false
 		lastScopeError := ""
 		for _, res := range results {
+			if res.span.Kind != "" {
+				spans = append(spans, res.span)
+			}
 			if res.duplicate {
 				duplicates++
 			}
@@ -229,16 +264,16 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		}
 		if r.cfg.AfterTools != nil {
 			if err := r.cfg.AfterTools(added); err != nil {
-				return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+				return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 			}
 		}
 		if r.cfg.StopAfterTools != nil && r.cfg.StopAfterTools(added) {
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, nil
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, nil
 		}
 		if scopeErrors >= 3 {
 			err := &ScopeBlockedError{Count: scopeErrors, Last: lastScopeError}
 			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 		}
 		if madeProgress {
 			noProgressSteps = 0
@@ -248,12 +283,12 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		if noProgressSteps >= 3 {
 			err := fmt.Errorf("agent made no progress for %d consecutive steps (repeated identical calls or failing tools)", noProgressSteps)
 			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
-			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 		}
 	}
 	err := fmt.Errorf("agent exceeded maximum steps (%d)", r.cfg.MaxSteps)
 	r.publish("agent.error", err.Error(), nil)
-	return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+	return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, err
 }
 
 type toolOutcome struct {
@@ -262,9 +297,18 @@ type toolOutcome struct {
 	err       error
 	batchID   string
 	duplicate bool
+	span      domain.MetricSpan
 }
 
-func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, seen map[string]int) []toolOutcome {
+func (r *Runtime) baseSpan(kind, name string) domain.MetricSpan {
+	return domain.MetricSpan{
+		Kind: kind, Name: name, SessionID: r.cfg.SessionID, RunID: r.cfg.RunID,
+		Pool: r.cfg.Pool, TaskID: r.cfg.TaskID, AttemptID: r.cfg.AttemptID,
+		AgentID: r.cfg.AgentID, Profile: r.cfg.ProfileName, ProfileVersion: r.cfg.ProfileVersion,
+	}
+}
+
+func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, seen map[string]int, step int, requestID string) []toolOutcome {
 	out := make([]toolOutcome, len(calls))
 	if len(calls) == 0 {
 		return out
@@ -279,11 +323,18 @@ func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, see
 		key := call.Name + "\x00" + strings.TrimSpace(call.Arguments)
 		if seen[key] > 0 {
 			duplicate[i] = true
+			now := time.Now()
+			span := r.baseSpan("tool", call.Name)
+			span.ParentID = call.ID
+			span.Step, span.RequestID = step, requestID
+			span.StartedAt, span.EndedAt = now, now
+			span.ResultType, span.Outcome = "duplicate", "skipped"
 			out[i] = toolOutcome{
 				call:      call,
 				text:      "Duplicate tool call skipped: this exact call already executed earlier in this task. Do not repeat it; use the previous result and produce your final answer or take the next distinct step.",
 				batchID:   batchID,
 				duplicate: true,
+				span:      span,
 			}
 		}
 	}
@@ -297,8 +348,8 @@ func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, see
 	runOne := func(i int) {
 		call := calls[i]
 		r.publish("tool.started", "", map[string]any{"agent_id": r.cfg.AgentID, "call": call, "batch_id": batchID})
-		text, err := r.runTool(ctx, call)
-		out[i] = toolOutcome{call: call, text: text, err: err, batchID: batchID}
+		text, err, span := r.runTool(ctx, call, step, requestID)
+		out[i] = toolOutcome{call: call, text: text, err: err, batchID: batchID, span: span}
 	}
 	runParallel := func(indexes []int) {
 		if len(indexes) == 0 {
@@ -423,13 +474,31 @@ func shellReadOnly(raw string) bool {
 	return true
 }
 
-func (r *Runtime) runTool(ctx context.Context, call domain.ToolCall) (string, error) {
+func (r *Runtime) runTool(ctx context.Context, call domain.ToolCall, step int, requestID string) (string, error, domain.MetricSpan) {
+	started := time.Now()
+	span := r.baseSpan("tool", call.Name)
+	span.ParentID = call.ID
+	span.Step, span.RequestID = step, requestID
+	span.SizeBefore = int64(len(call.Arguments))
+	span.ChangedPaths = safeToolPaths(call, r.cfg.Cwd)
+	finish := func(text string, err error) domain.MetricSpan {
+		span.EndedAt = time.Now()
+		span.DurationMS = span.EndedAt.Sub(started).Milliseconds()
+		span.SizeAfter = int64(len(text))
+		switch {
+		case err != nil:
+			span.ResultType, span.Outcome, span.ErrorCount = "error", "error", 1
+		default:
+			span.ResultType, span.Outcome = "text", "ok"
+		}
+		return span
+	}
 	t, ok := r.cfg.Tools.Get(call.Name)
 	if !ok {
-		return "", fmt.Errorf("unknown tool %q", call.Name)
+		return "", fmt.Errorf("unknown tool %q", call.Name), finish("", fmt.Errorf("unknown tool %q", call.Name))
 	}
 	if !json.Valid([]byte(call.Arguments)) {
-		return "", fmt.Errorf("invalid JSON arguments")
+		return "", fmt.Errorf("invalid JSON arguments"), finish("", fmt.Errorf("invalid JSON arguments"))
 	}
 	env := r.cfg.Permissions
 	env.Mode = r.cfg.Mode
@@ -464,16 +533,41 @@ func (r *Runtime) runTool(ctx context.Context, call domain.ToolCall) (string, er
 	for {
 		select {
 		case out := <-ch:
-			return out.text, out.err
+			return out.text, out.err, finish(out.text, out.err)
 		case <-ticker.C:
 			r.publish("tool.running", "", map[string]any{"agent_id": r.cfg.AgentID, "name": call.Name, "elapsed_seconds": int(time.Since(start).Seconds())})
 		case <-toolCtx.Done():
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				err := ctx.Err()
+				return "", err, finish("", err)
 			}
-			return "", fmt.Errorf("tool %s timed out after %s; narrow the request or add filters", call.Name, timeout)
+			err := fmt.Errorf("tool %s timed out after %s; narrow the request or add filters", call.Name, timeout)
+			return "", err, finish("", err)
 		}
 	}
+}
+
+// safeToolPaths extracts only file paths from tool arguments for metrics; the
+// arguments themselves (and file contents) are never persisted in metrics.
+func safeToolPaths(call domain.ToolCall, cwd string) []string {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal([]byte(call.Arguments), &in) != nil || strings.TrimSpace(in.Path) == "" {
+		return nil
+	}
+	switch call.Name {
+	case "read_file", "write_file", "edit_file", "list_dir", "glob", "grep":
+	default:
+		return nil
+	}
+	p := strings.TrimSpace(in.Path)
+	if filepath.IsAbs(p) {
+		if rel, err := filepath.Rel(cwd, p); err == nil {
+			p = rel
+		}
+	}
+	return []string{filepath.ToSlash(filepath.Clean(p))}
 }
 
 func toolTimeout(name string) time.Duration {

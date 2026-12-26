@@ -252,14 +252,14 @@ func TestDeleteLastProviderReassignsProfiles(t *testing.T) {
 		t.Fatal("openrouter still exists")
 	}
 	p := cfg.Profiles["default"]
-	if !strings.HasPrefix(p.Agent.Model, "deepseek/") {
+	if !strings.HasPrefix(p.Agent.Model, "ollama/") {
 		t.Fatalf("agent model = %s", p.Agent.Model)
 	}
-	if !strings.HasPrefix(p.Master.Model, "deepseek/") {
+	if !strings.HasPrefix(p.Master.Model, "ollama/") {
 		t.Fatalf("master model = %s", p.Master.Model)
 	}
 	for _, w := range p.Workers {
-		if !strings.HasPrefix(w.Model, "deepseek/") {
+		if !strings.HasPrefix(w.Model, "ollama/") {
 			t.Fatalf("worker %s model = %s", w.ID, w.Model)
 		}
 	}

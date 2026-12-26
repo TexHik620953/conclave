@@ -59,6 +59,7 @@ type Usage struct {
 	ReasoningTokens  int `json:"reasoning_tokens"`
 	CachedTokens     int `json:"cached_tokens"`
 	Requests         int `json:"requests"`
+	TransportRetries int `json:"transport_retries,omitempty"`
 }
 
 func (u *Usage) Add(other Usage) {
@@ -67,6 +68,7 @@ func (u *Usage) Add(other Usage) {
 	u.ReasoningTokens += other.ReasoningTokens
 	u.CachedTokens += other.CachedTokens
 	u.Requests += other.Requests
+	u.TransportRetries += other.TransportRetries
 }
 
 func (u Usage) TotalTokens() int {
@@ -74,17 +76,68 @@ func (u Usage) TotalTokens() int {
 }
 
 type UsageRecord struct {
-	Provider        string `json:"provider"`
-	Model           string `json:"model"`
-	AgentID         string `json:"agent_id,omitempty"`
-	TaskID          string `json:"task_id,omitempty"`
-	InputTokens     int    `json:"input_tokens"`
-	OutputTokens    int    `json:"output_tokens"`
-	CachedTokens    int    `json:"cached_tokens,omitempty"`
-	ReasoningTokens int    `json:"reasoning_tokens,omitempty"`
-	Requests        int    `json:"requests"`
-	LastContext     int    `json:"last_context"`
-	ContextWindow   int    `json:"context_window"`
+	RunID            string    `json:"run_id,omitempty"`
+	Pool             string    `json:"pool,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	AttemptID        string    `json:"attempt_id,omitempty"`
+	Provider         string    `json:"provider"`
+	Model            string    `json:"model"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	TaskID           string    `json:"task_id,omitempty"`
+	Step             int       `json:"step,omitempty"`
+	RequestID        string    `json:"request_id,omitempty"`
+	Effort           string    `json:"effort,omitempty"`
+	Profile          string    `json:"profile,omitempty"`
+	ProfileVersion   string    `json:"profile_version,omitempty"`
+	StartedAt        time.Time `json:"started_at,omitempty"`
+	DurationMS       int64     `json:"duration_ms,omitempty"`
+	SlotWaitMS       int64     `json:"slot_wait_ms,omitempty"`
+	FirstTokenMS     int64     `json:"first_token_ms,omitempty"`
+	Outcome          string    `json:"outcome,omitempty"`
+	RetryReason      string    `json:"retry_reason,omitempty"`
+	ParentStep       int       `json:"parent_step,omitempty"`
+	TransportRetries int       `json:"transport_retries,omitempty"`
+	InputTokens      int       `json:"input_tokens"`
+	OutputTokens     int       `json:"output_tokens"`
+	CachedTokens     int       `json:"cached_tokens,omitempty"`
+	ReasoningTokens  int       `json:"reasoning_tokens,omitempty"`
+	Requests         int       `json:"requests"`
+	LastContext      int       `json:"last_context"`
+	ContextWindow    int       `json:"context_window"`
+}
+
+// MetricSpan is a structured, privacy-safe timing record. It never contains
+// prompts, tool arguments, API keys or file contents.
+type MetricSpan struct {
+	ID               string    `json:"id,omitempty"`
+	Kind             string    `json:"kind"`
+	Name             string    `json:"name,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	RunID            string    `json:"run_id,omitempty"`
+	Pool             string    `json:"pool,omitempty"`
+	TaskID           string    `json:"task_id,omitempty"`
+	AttemptID        string    `json:"attempt_id,omitempty"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	ParentID         string    `json:"parent_id,omitempty"`
+	Step             int       `json:"step,omitempty"`
+	RequestID        string    `json:"request_id,omitempty"`
+	Provider         string    `json:"provider,omitempty"`
+	Model            string    `json:"model,omitempty"`
+	Worker           string    `json:"worker,omitempty"`
+	Effort           string    `json:"effort,omitempty"`
+	Profile          string    `json:"profile,omitempty"`
+	ProfileVersion   string    `json:"profile_version,omitempty"`
+	StartedAt        time.Time `json:"started_at,omitempty"`
+	EndedAt          time.Time `json:"ended_at,omitempty"`
+	DurationMS       int64     `json:"duration_ms,omitempty"`
+	SizeBefore       int64     `json:"size_before,omitempty"`
+	SizeAfter        int64     `json:"size_after,omitempty"`
+	ResultType       string    `json:"result_type,omitempty"`
+	Outcome          string    `json:"outcome,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+	ChangedPaths     []string  `json:"changed_paths,omitempty"`
+	ErrorCount       int       `json:"error_count,omitempty"`
+	TransportRetries int       `json:"transport_retries,omitempty"`
 }
 
 func (r *UsageRecord) Add(other UsageRecord) {
@@ -93,11 +146,21 @@ func (r *UsageRecord) Add(other UsageRecord) {
 	r.CachedTokens += other.CachedTokens
 	r.ReasoningTokens += other.ReasoningTokens
 	r.Requests += other.Requests
+	r.TransportRetries += other.TransportRetries
 	if other.LastContext > 0 {
 		r.LastContext = other.LastContext
 	}
 	if other.ContextWindow > 0 {
 		r.ContextWindow = other.ContextWindow
+	}
+	if r.RunID == "" {
+		r.RunID = other.RunID
+	}
+	if r.AttemptID == "" {
+		r.AttemptID = other.AttemptID
+	}
+	if r.TaskID == "" {
+		r.TaskID = other.TaskID
 	}
 }
 
@@ -223,6 +286,7 @@ type Task struct {
 	Status         TaskStatus `json:"status"`
 	Attempts       int        `json:"attempts"`
 	Branch         string     `json:"branch,omitempty"`
+	AttemptID      string     `json:"attempt_id,omitempty"`
 	BaseCommit     string     `json:"base_commit,omitempty"`
 	Worktree       string     `json:"worktree,omitempty"`
 	Commit         string     `json:"commit,omitempty"`
@@ -237,6 +301,21 @@ type Task struct {
 	LastAgentID    string     `json:"last_agent_id,omitempty"`
 	ReplacesTaskID string     `json:"replaces_task_id,omitempty"`
 	CancelReason   string     `json:"cancel_reason,omitempty"`
+	Verification   []string   `json:"verification,omitempty"`
+}
+
+type VerificationCheck struct {
+	Command  string `json:"command"`
+	ExitCode int    `json:"exit_code"`
+	TimedOut bool   `json:"timed_out,omitempty"`
+	Output   string `json:"output,omitempty"`
+}
+
+type VerificationEvidence struct {
+	Status          string              `json:"status"`
+	RequestedChecks []string            `json:"requested_checks,omitempty"`
+	ExecutedChecks  []VerificationCheck `json:"executed_checks,omitempty"`
+	ManualEvidence  []string            `json:"manual_evidence,omitempty"`
 }
 
 type Plan struct {
@@ -260,28 +339,36 @@ type RunSummary struct {
 }
 
 type Run struct {
-	ID                      string      `json:"id"`
-	SessionID               string      `json:"session_id"`
-	Phase                   RunPhase    `json:"phase"`
-	Goal                    string      `json:"goal,omitempty"`
-	OriginalGoal            string      `json:"original_goal,omitempty"`
-	OriginalAcceptance      []string    `json:"original_acceptance,omitempty"`
-	OriginalConstraints     []string    `json:"original_constraints,omitempty"`
-	PoolGoal                string      `json:"pool_goal,omitempty"`
-	Plans                   []Plan      `json:"plans,omitempty"`
-	Plan                    *Plan       `json:"plan,omitempty"`
-	Tasks                   []Task      `json:"tasks,omitempty"`
-	Iteration               int         `json:"iteration"`
-	MaxIterations           int         `json:"max_iterations"`
-	BaseRef                 string      `json:"base_ref,omitempty"`
-	IntegrationBranch       string      `json:"integration_branch,omitempty"`
-	IntegrationDir          string      `json:"integration_worktree,omitempty"`
-	RunDir                  string      `json:"run_dir,omitempty"`
-	IntegrationVerifyStatus string      `json:"integration_verify_status,omitempty"`
-	IntegrationVerifyOutput string      `json:"integration_verify_output,omitempty"`
-	Error                   string      `json:"error,omitempty"`
-	Usage                   Usage       `json:"usage"`
-	Ledger                  UsageLedger `json:"ledger,omitempty"`
-	CreatedAt               time.Time   `json:"created_at"`
-	UpdatedAt               time.Time   `json:"updated_at"`
+	ID                           string                `json:"id"`
+	SessionID                    string                `json:"session_id"`
+	Phase                        RunPhase              `json:"phase"`
+	Goal                         string                `json:"goal,omitempty"`
+	OriginalGoal                 string                `json:"original_goal,omitempty"`
+	OriginalAcceptance           []string              `json:"original_acceptance,omitempty"`
+	OriginalConstraints          []string              `json:"original_constraints,omitempty"`
+	PoolGoal                     string                `json:"pool_goal,omitempty"`
+	Plans                        []Plan                `json:"plans,omitempty"`
+	Plan                         *Plan                 `json:"plan,omitempty"`
+	Tasks                        []Task                `json:"tasks,omitempty"`
+	Iteration                    int                   `json:"iteration"`
+	MaxIterations                int                   `json:"max_iterations"`
+	BaseRef                      string                `json:"base_ref,omitempty"`
+	TargetBranch                 string                `json:"target_branch,omitempty"`
+	TargetBaseSHA                string                `json:"target_base_sha,omitempty"`
+	IntegrationBranch            string                `json:"integration_branch,omitempty"`
+	IntegrationDir               string                `json:"integration_worktree,omitempty"`
+	RunDir                       string                `json:"run_dir,omitempty"`
+	IntegrationVerifyStatus      string                `json:"integration_verify_status,omitempty"`
+	IntegrationVerifyOutput      string                `json:"integration_verify_output,omitempty"`
+	IntegrationVerification      *VerificationEvidence `json:"integration_verification,omitempty"`
+	IntegrationVerifiedSHA       string                `json:"integration_verified_sha,omitempty"`
+	IntegrationVerifiedTargetSHA string                `json:"integration_verified_target_sha,omitempty"`
+	VerifiedAt                   *time.Time            `json:"verified_at,omitempty"`
+	AppliedAt                    *time.Time            `json:"applied_at,omitempty"`
+	AppliedSHA                   string                `json:"applied_sha,omitempty"`
+	Error                        string                `json:"error,omitempty"`
+	Usage                        Usage                 `json:"usage"`
+	Ledger                       UsageLedger           `json:"ledger,omitempty"`
+	CreatedAt                    time.Time             `json:"created_at"`
+	UpdatedAt                    time.Time             `json:"updated_at"`
 }

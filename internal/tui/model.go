@@ -181,6 +181,10 @@ type Model struct {
 	boardCol    int
 	boardDetail bool
 	boardSearch string
+
+	applyRunID          string
+	applyTargetSHA      string
+	applyIntegrationSHA string
 }
 
 func New(a *app.App) *Model {

@@ -15,7 +15,7 @@ type Issue struct {
 // Audit reads persisted state without repairing it. It can run before the
 // importer/migration on an old database to explain what will change.
 func (s *Service) Audit(ctx context.Context) ([]Issue, error) {
-	return AuditDB(ctx, s.db, s.project.ID)
+	return AuditDB(ctx, s.db, s.projectID())
 }
 
 func AuditDB(ctx context.Context, db *sql.DB, projectID string) ([]Issue, error) {

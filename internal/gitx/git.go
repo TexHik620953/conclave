@@ -125,6 +125,20 @@ func (r Repo) WorktreeAdd(ctx context.Context, dir, branch, base string) error {
 	return err
 }
 
+func (r Repo) WorktreeAddDetached(ctx context.Context, dir, base string) error {
+	_, err := r.git(ctx, "worktree", "add", "--detach", dir, base)
+	return err
+}
+
+func (r Repo) RevParse(ctx context.Context, rev string) (string, error) {
+	out, err := r.git(ctx, "rev-parse", "--verify", rev)
+	return strings.TrimSpace(out), err
+}
+
+func (r Repo) BranchHead(ctx context.Context, branch string) (string, error) {
+	return r.RevParse(ctx, "refs/heads/"+branch)
+}
+
 func (r Repo) WorktreeRemove(ctx context.Context, dir string, force bool) error {
 	args := []string{"worktree", "remove"}
 	if force {
@@ -361,6 +375,19 @@ func (r Repo) Merge(ctx context.Context, branch, message string) error {
 	return nil
 }
 
+// MergeConclave is used for temporary verification merges where no user
+// identity may be configured.
+func (r Repo) MergeConclave(ctx context.Context, branch, message string) error {
+	cmd := exec.CommandContext(ctx, "git", "-c", "user.name=conclave", "-c", "user.email=conclave@localhost", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_, _ = r.git(ctx, "merge", "--abort")
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (r Repo) Diff(ctx context.Context, base string) (string, error) {
 	out, err := r.git(ctx, "diff", "--stat", "--patch", base)
 	return out, err
@@ -397,8 +424,61 @@ func (r Repo) CheckoutMerge(ctx context.Context, branch string) error {
 	if dirty {
 		return fmt.Errorf("workspace has uncommitted changes; commit or stash them before /apply")
 	}
-	_, err = r.git(ctx, "merge", "--no-ff", "--no-gpg-sign", branch, "-m", "conclave: apply "+branch)
-	return err
+	cmd := exec.CommandContext(ctx, "git", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", "conclave: apply "+branch)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_, _ = r.git(ctx, "merge", "--abort")
+		text := strings.TrimSpace(string(out))
+		if strings.Contains(text, "CONFLICT") || strings.Contains(text, "Automatic merge failed") {
+			return fmt.Errorf("merge conflict applying %s: %s", branch, text)
+		}
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, text)
+	}
+	return nil
+}
+
+// PreviewMerge merges branch into a detached copy of targetSHA without
+// touching the user's worktree and reports files, conflicts and diff.
+func (r Repo) PreviewMerge(ctx context.Context, targetSHA, branch string) ([]string, []string, string, error) {
+	parent, err := os.MkdirTemp("", "conclave-preview-*")
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer os.RemoveAll(parent)
+	dir := filepath.Join(parent, "work")
+	if err := r.WorktreeAddDetached(ctx, dir, targetSHA); err != nil {
+		return nil, nil, "", err
+	}
+	defer func() {
+		_ = r.WorktreeRemove(context.Background(), dir, true)
+		_ = r.PruneWorktrees(context.Background())
+	}()
+	wt := Repo{Dir: dir}
+	mergeArgs := []string{"-c", "user.name=conclave", "-c", "user.email=conclave@localhost", "merge", "--no-ff", "--no-gpg-sign", "--no-commit", branch}
+	mergeOut, mergeErr := wt.git(ctx, mergeArgs...)
+	conflicts := splitGitLines(func() string { out, _ := wt.git(ctx, "diff", "--name-only", "--diff-filter=U"); return out }())
+	files := splitGitLines(func() string { out, _ := wt.git(ctx, "diff", "--name-only", targetSHA); return out }())
+	diff, _ := wt.git(ctx, "diff", "--no-color", targetSHA)
+	_, _ = wt.git(ctx, "merge", "--abort")
+	if mergeErr != nil {
+		if len(conflicts) > 0 {
+			return files, conflicts, diff, nil
+		}
+		return nil, nil, "", fmt.Errorf("%w: %s", mergeErr, strings.TrimSpace(mergeOut))
+	}
+	return files, conflicts, diff, nil
+}
+
+func splitGitLines(out string) []string {
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 func (r Repo) BranchExists(ctx context.Context, branch string) bool {

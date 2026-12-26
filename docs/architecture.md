@@ -69,6 +69,12 @@ A workspace is a directory registered in the global workspace registry.
   board/            isolated worker worktrees and checkpoints
 ```
 
+`conclave.db` also stores `usage_records` (per-request provider/model/effort,
+step, request, timings, tokens and outcome) and `metric_spans` (tool,
+checkpoint, attempt and phase/queue intervals). Spans never contain prompts,
+tool arguments, API keys or file contents. Run reports merge these with run/task
+rows to show calendar time, worker sum, active union and unclassified time.
+
 One workspace has:
 
 - one board;
@@ -83,6 +89,13 @@ Multiple browser tabs share the same server-side workspace state.
 The global registry lives under the user config/data directory and is separate
 from the workspace files. **Forget** removes a registry entry; it never deletes
 `.conclave/`.
+
+The tracker stores a stable local project ID plus histories of workspace paths
+and normalized Git origins. A known path or origin links automatically; an
+unmatched workspace opens a pending binding with candidates and requires an
+explicit confirmation before tasks or queues can be used. Persisted checkpoint,
+commit-intent and run/worktree paths are scoped to the current workspace before
+resume or recovery.
 
 ## Sessions
 

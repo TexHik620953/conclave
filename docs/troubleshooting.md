@@ -130,6 +130,20 @@ appear as **Request failed**.
 If an old error remains visible, dismiss it or reload the page. The server clears
 the error on a paused/cancelled run phase.
 
+## Board is empty after moving or copying the workspace
+
+Conclave does not link old project history by path alone when the workspace is
+on a new path and has no matching `origin`. A banner says **Project history
+needs confirmation**. Open **Review projects** in Web or run `/link` in TUI,
+check the stored project paths/origins/task count, then choose **Link this
+folder** (`/link <project-id>`) or **Start a new project here** (`/link new`).
+The old project ID and task history are kept when linked.
+
+If an old paused run or task checkpoint points to the previous location,
+Conclave rejects resuming it (`stale_paths` or an ignored checkpoint) and never
+runs commands or Git operations through the old absolute path. Saved
+conversations remain visible in History.
+
 ## Paused tasks restart from scratch
 
 A paused worker should preserve:
@@ -269,6 +283,21 @@ If the server process was terminated:
 1. restart it;
 2. reload the browser;
 3. if a run was active, use **Resume run** or retry the interrupted task.
+
+## Apply is blocked
+
+Run **Preview & apply** in Web (or `/apply` in TUI) to see the reason. Common
+states:
+
+- `dirty_worktree`: commit or stash your changes; apply never overwrites them.
+- `wrong_branch`: return to the run's target branch.
+- `needs_reverification`: the target or integration SHA changed after
+  verification; click **Reverify merged result** (web) or run `/apply reverify`.
+- `merge_conflict`: the preview lists conflicting files; resolve them outside
+  the apply dialog and prepare a new result.
+- `unverified` / `skipped`: no deterministic recipe passed; confirm explicitly
+  if you accept that risk. An external merge already present in Git is shown as
+  `applied externally` and repeating apply is safe.
 
 ## Board state needs inspection
 

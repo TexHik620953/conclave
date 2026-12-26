@@ -21,6 +21,7 @@ import (
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/tui"
+	"github.com/texhik/conclave/internal/usage"
 	"github.com/texhik/conclave/internal/web"
 )
 
@@ -61,6 +62,8 @@ func run() error {
 		return sessionsCmd()
 	case "board":
 		return boardCmd(cwd, args)
+	case "metrics":
+		return metricsCmd(cwd, args)
 	case "serve":
 		return serveCmd(args)
 	case "tui":
@@ -97,7 +100,7 @@ func configCmd(cwd string, args []string) error {
 			return err
 		}
 		fmt.Println("created", path)
-		fmt.Println("set DEEPSEEK_API_KEY and/or OPENROUTER_API_KEY, then run `conclave`")
+		fmt.Println("set OPENROUTER_API_KEY for free OpenRouter models (local Ollama is always available), then run `conclave`")
 		return nil
 	case "path":
 		fmt.Println(config.ProjectPath(cwd))
@@ -304,6 +307,70 @@ func boardCmd(cwd string, args []string) error {
 	return nil
 }
 
+func metricsCmd(cwd string, args []string) error {
+	action := "export"
+	dbPath := ""
+	outPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "export":
+			action = "export"
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--out":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			outPath = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave metrics export [--db path] [--out file]")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave metrics export [--db path] [--out file]")
+		}
+	}
+	if action != "export" {
+		return fmt.Errorf("usage: conclave metrics export [--db path] [--out file]")
+	}
+	if dbPath == "" {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return err
+		}
+		dbPath = filepath.Join(abs, ".conclave", "conclave.db")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("no workspace database at %s", dbPath)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	u, err := usage.New(st.DB())
+	if err != nil {
+		return err
+	}
+	data, err := u.ExportJSON(context.Background())
+	if err != nil {
+		return err
+	}
+	if outPath != "" {
+		if err := os.WriteFile(outPath, append(data, '\n'), 0o600); err != nil {
+			return err
+		}
+		fmt.Println("wrote", outPath)
+		return nil
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
 func sessionsCmd() error {
 	st, err := store.Open("")
 	if err != nil {
@@ -425,10 +492,11 @@ Usage:
   conclave sessions             list recent sessions
   conclave board audit [--repair]  report or repair Board state without approving results
   conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
+  conclave metrics export [--db path] [--out file]  export anonymized timing/token metrics
   conclave version
 
 Environment:
-  DEEPSEEK_API_KEY, OPENROUTER_API_KEY   provider keys
+  OPENROUTER_API_KEY                     free OpenRouter models key
   CONCLAVE_DB                            override the SQLite database path
   CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT       first-token timeout (default 180s)
   CONCLAVE_LLM_IDLE_TIMEOUT              stream idle timeout (default 180s)
