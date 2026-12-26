@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ChevronLeft, ChevronRight, GitBranch, Info, Kanban, List, MessageSquare, MoreHorizontal, Pause, Play, Plus, Search, SearchX, TriangleAlert, UserRound, X } from '@lucide/vue'
 import { api } from '../api'
 import { highlight } from '../highlight'
-import { store, toast, refreshBoard, refreshState, conclaveAction, openSession } from '../store'
+import { store, toast, refreshBoard, refreshState, conclaveAction, openSession, readSignal } from '../store'
 import { modeLabel, titleOf } from '../conversations'
 import AppSelect from './AppSelect.vue'
 import AppDialog from './AppDialog.vue'
@@ -69,6 +69,7 @@ function formatClock(value) {
 const search = ref('')
 const searchQuery = computed(() => search.value.trim())
 const searchActive = computed(() => !!searchQuery.value)
+const detailActive = computed(() => ['claimed', 'in_progress'].includes(detail.value?.task?.status))
 function clearSearch() { search.value = '' }
 const lanes = ref(null)
 const canScrollLeft = ref(false)
@@ -95,11 +96,13 @@ onMounted(() => {
   window.addEventListener('resize', measureLanes)
   document.addEventListener('keydown', onEscape)
   document.addEventListener('pointerdown', onDocumentPointerDown)
+  document.addEventListener('visibilitychange', onLogVisibility)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', measureLanes)
   document.removeEventListener('keydown', onEscape)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
+  document.removeEventListener('visibilitychange', onLogVisibility)
   laneObserver.disconnect()
 })
 function shiftLanes(direction) {
@@ -208,7 +211,7 @@ const filteredTasks = computed(() => {
     if (filter === 'attention' && !isAttention(t)) return false
     if (filter === 'done' && t.status !== 'done') return false
     if (filter === 'cancelled' && t.status !== 'cancelled') return false
-    if (q && ![t.id, t.title, t.description, t.context, t.component, t.assignee, t.created_by, t.replaced_by_task_id, t.replaces_task_id, ...(t.labels || [])].join(' ').toLowerCase().includes(q)) return false
+    if (q && ![t.id, t.title, t.description, t.component, t.assignee, t.created_by, t.replaced_by_task_id, t.replaces_task_id, ...(t.labels || [])].join(' ').toLowerCase().includes(q)) return false
     return true
   })
 })
@@ -246,19 +249,30 @@ function openNew(status = 'backlog') {
   formOpen.value = true
   nextTick(() => titleInput.value?.focus())
 }
-function openEdit(task) {
+async function openEdit(task) {
+  let source = task
+  if (!source?.id) return
+  if (!Array.isArray(source.acceptance) || !('write_scope' in source)) {
+    try {
+      const data = await api.taskDetail(store.workspace.id, source.id, { signal: readSignal() })
+      source = data.task || source
+    } catch (e) {
+      toast(e.message, 'error')
+      return
+    }
+  }
   if (store.openTaskId) store.openTaskId = ''
-  editing.value = task
+  editing.value = source
   formError.value = ''
   Object.assign(form, {
-    title: task.title, description: task.description, context: task.context,
-    complexity: task.complexity, priority: task.priority,
-    component: task.component || '', labels: (task.labels || []).join(', '), epic: task.epic || '',
-    acceptance: (task.acceptance || []).join('\n'), depends_on: (task.depends_on || []).join(', '),
-    write_scope: (task.write_scope || []).join(', '), status: task.status,
-    requirements: (task.requirements || []).join('\n'), constraints: (task.constraints || []).join('\n'),
-    verification: (task.verification || []).join('\n'), out_of_scope: (task.out_of_scope || []).join('\n'),
-    complexity_reason: task.complexity_reason || '', kind: task.kind || 'work', parent_id: task.parent_id || '',
+    title: source.title, description: source.description, context: source.context,
+    complexity: source.complexity, priority: source.priority,
+    component: source.component || '', labels: (source.labels || []).join(', '), epic: source.epic || '',
+    acceptance: (source.acceptance || []).join('\n'), depends_on: (source.depends_on || []).join(', '),
+    write_scope: (source.write_scope || []).join(', '), status: source.status,
+    requirements: (source.requirements || []).join('\n'), constraints: (source.constraints || []).join('\n'),
+    verification: (source.verification || []).join('\n'), out_of_scope: (source.out_of_scope || []).join('\n'),
+    complexity_reason: source.complexity_reason || '', kind: source.kind || 'work', parent_id: source.parent_id || '',
   })
   formOpen.value = true
   nextTick(() => titleInput.value?.focus())
@@ -412,7 +426,7 @@ async function loadDetail(id, keepTab = false) {
   const version = ++detailVersion
   const previousAttempt = selectedAttempt.value
   try {
-    const data = await api.taskDetail(store.workspace.id, id)
+    const data = await api.taskDetail(store.workspace.id, id, { signal: readSignal() })
     if (version !== detailVersion || store.openTaskId !== id) return
     detail.value = data
     const attempts = data.attempts || []
@@ -434,20 +448,43 @@ async function loadDetail(id, keepTab = false) {
     closeDetail()
   }
 }
+let logFailures = 0
 async function loadLogs() {
-  if (!detail.value?.task?.id || !selectedAttempt.value) { logs.value = []; return }
-  try { logs.value = (await api.taskLogs(store.workspace.id, detail.value.task.id, selectedAttempt.value)).logs || [] }
-  catch (e) { toast(e.message, 'error') }
+  if (!detail.value?.task?.id || !selectedAttempt.value) { logs.value = []; return true }
+  try {
+    logs.value = (await api.taskLogs(store.workspace.id, detail.value.task.id, selectedAttempt.value, { signal: readSignal() })).logs || []
+    logFailures = 0
+    return true
+  } catch (e) {
+    logFailures++
+    if (!document.hidden) toast(e.message, 'error')
+    return false
+  }
 }
 function setDetailTab(tab) {
   detailTab.value = tab
   if (tab === 'logs') { loadLogs(); startLogPolling() } else stopLogPolling()
 }
-function startLogPolling() {
-  stopLogPolling()
-  logTimer = setInterval(loadLogs, 2000)
+function scheduleLogPolling(delay = 2000) {
+  if (logTimer) { clearTimeout(logTimer); logTimer = null }
+  if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
+  logTimer = setTimeout(async () => {
+    logTimer = null
+    if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
+    const ok = await loadLogs()
+    if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
+    scheduleLogPolling(ok ? 2000 : Math.min(2000 * 2 ** Math.min(logFailures, 4), 30000))
+  }, delay)
 }
-function stopLogPolling() { if (logTimer) { clearInterval(logTimer); logTimer = null } }
+function startLogPolling() {
+  if (document.hidden || !detailActive.value) { stopLogPolling(); return }
+  scheduleLogPolling()
+}
+function stopLogPolling() { if (logTimer) { clearTimeout(logTimer); logTimer = null } }
+function onLogVisibility() {
+  if (document.hidden) { stopLogPolling(); return }
+  if (detailTab.value === 'logs' && store.openTaskId) { loadLogs(); startLogPolling() }
+}
 function closeDetail() {
   detailMoreOpen.value = false
   deleteConfirmOpen.value = false

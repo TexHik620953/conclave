@@ -276,6 +276,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 		_ = s.RefreshDependencyBlockers(ctx, id)
 		task, _ = s.Get(ctx, id)
 	}
+	s.publishBoard("task created: " + id)
 	return task, nil
 }
 
@@ -446,6 +447,7 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 		return s.Transition(ctx, id, in.Status, actor)
 	}
 	_ = s.RefreshDependencyBlockers(ctx, id)
+	s.publishBoard("task updated: " + id)
 	return s.Get(ctx, id)
 }
 
@@ -535,6 +537,7 @@ func (s *Service) TransitionAt(ctx context.Context, id string, revision int64, t
 		_ = s.RefreshDependencyBlockers(ctx, id)
 	}
 	s.refreshDependents(ctx, id)
+	s.publishBoard("task " + id + ": " + string(to))
 	return s.Get(ctx, id)
 }
 

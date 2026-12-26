@@ -39,6 +39,19 @@ export const store = reactive({
   workspaceNames: {},
   usageRevision: 0,
   questionsRevision: 0,
+  resyncRevision: 0,
+  transcriptMessages: [],
+  transcriptOffset: 0,
+  transcriptTotal: 0,
+  transcriptHasOlder: false,
+  transcriptNextBefore: null,
+  transcriptLastMessageId: '',
+  transcriptLoading: false,
+  transcriptLoadingOlder: false,
+  resources: {},
+  serverGeneration: '',
+  stale: { state: false, board: false, transcript: false, questions: false, usage: false, agents: false },
+  lastEventSeq: 0,
   _watchdog: null,
   _disconnect: null,
 })
@@ -70,12 +83,12 @@ function messageToChat(m, index) {
 
 export function syncChat() {
   if (!store.state) return
-  const messages = store.state.session.mode === 'conclave'
-    ? (store.state.session.conclave_messages || [])
-    : (store.state.session.messages || [])
+  const messages = store.transcriptMessages || []
+  const base = store.transcriptOffset || 0
   const out = []
   const toolMap = new Map()
-  messages.forEach((m, index) => {
+  messages.forEach((m, localIndex) => {
+    const index = base + localIndex
     const simple = messageToChat(m, index)
     if (simple) out.push(simple)
     if (m.role === 'assistant') {
@@ -98,18 +111,133 @@ export const chatDrafts = reactive(new Map())
 let workspaceVersion = 0
 let stateVersion = 0
 let boardVersion = 0
+let transcriptKey = ''
+let stateResetFlag = false
+let jobs = {}
+let workspaceAbort = typeof AbortController !== 'undefined' ? new AbortController() : null
+export function readSignal() { return workspaceAbort?.signal }
+
+function queueJob(name, runner, { immediate = false, delay = 150 } = {}) {
+  const job = jobs[name] ||= { timer: null, running: null, pending: false, pendingImmediate: false, waiters: [], runner: null }
+  job.runner = runner
+  const promise = new Promise(resolve => job.waiters.push(resolve))
+  const launch = (imm) => {
+    if (job.running) {
+      job.pending = true
+      if (imm) job.pendingImmediate = true
+      return
+    }
+    clearTimeout(job.timer)
+    job.timer = null
+    const token = {}
+    job.running = token
+    const version = workspaceVersion
+    Promise.resolve().then(() => job.runner(version)).catch(() => {}).finally(() => {
+      if (jobs[name] !== job || job.running !== token) return
+      job.running = null
+      if (job.pending && version === workspaceVersion) {
+        const nextImmediate = job.pendingImmediate
+        job.pending = false
+        job.pendingImmediate = false
+        launch(nextImmediate)
+        return
+      }
+      job.pending = false
+      job.pendingImmediate = false
+      for (const resolve of job.waiters.splice(0)) resolve()
+    })
+  }
+  if (immediate) launch(true)
+  else if (job.running) job.pending = true
+  else if (!job.timer) job.timer = setTimeout(() => { job.timer = null; launch(false) }, delay)
+  return promise
+}
+
+function clearJobs() {
+  for (const job of Object.values(jobs)) {
+    if (job.timer) clearTimeout(job.timer)
+    for (const resolve of job.waiters.splice(0)) resolve()
+  }
+  jobs = {}
+}
+
+function resetTranscriptState() {
+  store.transcriptMessages = []
+  store.transcriptOffset = 0
+  store.transcriptTotal = 0
+  store.transcriptHasOlder = false
+  store.transcriptNextBefore = null
+  store.transcriptLastMessageId = ''
+  store.transcriptLoading = false
+  store.transcriptLoadingOlder = false
+  store.chat = []
+}
+
+function setInlineTranscript(messages) {
+  store.transcriptMessages = messages
+  store.transcriptOffset = 0
+  store.transcriptTotal = messages.length
+  store.transcriptHasOlder = false
+  store.transcriptNextBefore = null
+  store.transcriptLastMessageId = messages.at(-1)?.id || ''
+  if (store.state?.session) {
+    store.state.session.message_count = messages.length
+    store.state.session.last_message_id = store.transcriptLastMessageId
+  }
+  syncChat()
+}
+
+function applyTranscriptPage(page, prepend = false) {
+  if (!page || !Array.isArray(page.messages)) return
+  if (prepend) {
+    if (page.offset + page.messages.length !== store.transcriptOffset) return
+    store.transcriptMessages = [...page.messages, ...store.transcriptMessages]
+    store.transcriptOffset = page.offset
+  } else {
+    store.transcriptMessages = page.messages
+    store.transcriptOffset = page.offset || 0
+  }
+  store.transcriptTotal = page.total || 0
+  store.transcriptHasOlder = !!page.has_older
+  store.transcriptNextBefore = page.next_before ?? null
+  if (!prepend) {
+    store.transcriptLastMessageId = page.last_message_id || store.transcriptMessages.at(-1)?.id || ''
+  } else if (store.transcriptLastMessageId && store.transcriptMessages.at(-1)?.id) {
+    store.transcriptLastMessageId = store.transcriptMessages.at(-1).id
+  }
+  if (store.state?.session) {
+    store.state.session.message_count = store.transcriptTotal
+    store.state.session.last_message_id = store.transcriptLastMessageId
+  }
+  store.ledger = store.state?.session?.ledger || store.ledger
+  syncChat()
+}
+
+function inlineTranscript(session) {
+  if (!session) return null
+  const list = session.mode === 'conclave' ? session.conclave_messages : session.messages
+  return Array.isArray(list) ? list : null
+}
 
 export function applyPayload(payload, resetChat = true) {
-  if (payload.workspace.id !== store.workspace?.id) return
+  if (!payload?.workspace || payload.workspace.id !== store.workspace?.id) return
+  const previous = store.state?.session
+  const next = payload.state?.session
+  const previousKey = previous ? `${previous.id}:${previous.mode}` : ''
+  const nextKey = next ? `${next.id}:${next.mode}` : ''
+  const sessionChanged = nextKey !== transcriptKey && (!!transcriptKey || previousKey !== nextKey)
   stateVersion++
-  if (store.state?.session?.id !== payload.state?.session?.id ||
-      store.state?.session?.mode !== payload.state?.session?.mode) {
+  if (sessionChanged) {
+    resetTranscriptState()
     store.lastError = ''
     store.pendingQuestion = null
     resetChat = true
+    transcriptKey = nextKey
+  } else if (!transcriptKey && nextKey) {
+    transcriptKey = nextKey
   }
-  if (!payload.state?.busy && payload.state?.session?.mode === 'build' &&
-      store.state?.session?.messages?.at(-1)?.id !== payload.state.session.messages?.at(-1)?.id) resetChat = true
+  if (!payload.state?.busy && next?.mode === 'build' &&
+      previous?.last_message_id !== next?.last_message_id) resetChat = true
   store.workspace = payload.workspace
   store.state = payload.state
   store.models = payload.models || []
@@ -123,11 +251,78 @@ export function applyPayload(payload, resetChat = true) {
   store.reconcile = payload.reconcile || null
   store.pendingQuestion = payload.pending_question || null
   store.ledger = payload.state?.session?.ledger || store.ledger
-  if (resetChat || (store.busy && !payload.state?.busy)) syncChat()
+  store.resources = payload.resources || store.resources
+  if (payload.server?.generation) store.serverGeneration = payload.server.generation
+  const inline = inlineTranscript(next)
+  if (inline) {
+    setInlineTranscript(inline)
+  } else if (sessionChanged) {
+    syncChat()
+  }
   store.busy = !!payload.state?.busy
   if (store.busy) armWatchdog()
-  else { clearWatchdog(); store.phase = ''; store.requestStartedAt = 0 }
+  else {
+    clearWatchdog()
+    store.phase = ''
+    store.requestStartedAt = 0
+  }
   if (store.busy && !store.requestStartedAt) store.requestStartedAt = Date.now()
+}
+
+async function loadTranscriptIfNeeded(payload) {
+  if (!inlineTranscript(payload?.state?.session)) await refreshTranscript(true)
+}
+
+let transcriptToken = 0
+function scheduleTranscriptRefresh(immediate = false) {
+  if (!store.workspace) return Promise.resolve()
+  const requestToken = ++transcriptToken
+  return queueJob('transcript', async version => {
+    const session = store.state?.session
+    if (!session) return
+    const wsId = store.workspace?.id
+    const sessionId = session.id
+    const mode = session.mode
+    store.transcriptLoading = true
+    try {
+      const page = await api.transcript(wsId, sessionId, mode, '', { signal: workspaceAbort?.signal })
+      if (version !== workspaceVersion || store.workspace?.id !== wsId || requestToken !== transcriptToken) return
+      if (store.state?.session?.id !== sessionId || store.state?.session?.mode !== mode) return
+      store.stale.transcript = false
+      applyTranscriptPage(page, false)
+    } catch (e) {
+      if (version === workspaceVersion && e?.name !== 'AbortError') store.stale.transcript = true
+    } finally {
+      if (version === workspaceVersion && requestToken === transcriptToken) store.transcriptLoading = false
+    }
+  }, { immediate, delay: 120 })
+}
+
+export function refreshTranscript(immediate = true) {
+  return scheduleTranscriptRefresh(immediate)
+}
+
+export async function loadOlderTranscript() {
+  if (!store.workspace || !store.transcriptHasOlder || store.transcriptNextBefore == null || store.transcriptLoadingOlder || store.transcriptLoading) return false
+  const version = workspaceVersion
+  const wsId = store.workspace.id
+  const session = store.state?.session
+  if (!session) return false
+  const before = store.transcriptNextBefore
+  store.transcriptLoadingOlder = true
+  try {
+    const page = await api.transcript(wsId, session.id, session.mode, before, { signal: workspaceAbort?.signal })
+    if (version !== workspaceVersion || store.workspace?.id !== wsId) return false
+    if (store.state?.session?.id !== session.id || store.state?.session?.mode !== session.mode) return false
+    applyTranscriptPage(page, true)
+    store.stale.transcript = false
+    return true
+  } catch (e) {
+    if (version === workspaceVersion && e?.name !== 'AbortError') store.stale.transcript = true
+    return false
+  } finally {
+    if (version === workspaceVersion) store.transcriptLoadingOlder = false
+  }
 }
 
 export async function openWorkspace(path, create, view = 'chat') {
@@ -138,11 +333,14 @@ export async function openWorkspace(path, create, view = 'chat') {
   store.workspace = payload.workspace
   store.view = view
   applyPayload(payload, true)
+  await refreshTranscript(true)
   let opened = false
   store._disconnect = connectEvents(store.workspace.id, handleEvent, connected => {
     store.connected = connected
-    if (connected && (opened || store.busy)) refreshState(false).catch(() => {})
-    if (connected) opened = true
+    if (connected) {
+      if (opened || store.busy) resyncWorkspace('reconnect')
+      opened = true
+    }
   })
   return payload
 }
@@ -152,12 +350,18 @@ export function closeWorkspace() {
   stateVersion++
   boardVersion++
   clearWatchdog()
+  clearJobs()
+  if (workspaceAbort) workspaceAbort.abort()
+  workspaceAbort = typeof AbortController !== 'undefined' ? new AbortController() : null
+  stateResetFlag = false
+  transcriptKey = ''
   if (store._disconnect) store._disconnect()
   store._disconnect = null
   store.workspace = null
   store.view = 'chat'
   store.state = null
   store.chat = []
+  resetTranscriptState()
   store.sessions = []
   store.board = { tasks: [], project: null, queue: { running: false, active: 0 } }
   store.logsOpen = false
@@ -178,13 +382,89 @@ export function closeWorkspace() {
   store.connected = false
   store.usageRevision = 0
   store.questionsRevision = 0
+  store.resources = {}
+  store.serverGeneration = ''
+  store.lastEventSeq = 0
+  for (const key of Object.keys(store.stale)) store.stale[key] = false
+}
+
+function scheduleStateRefresh({ resetChat = false, immediate = false } = {}) {
+  if (!store.workspace) return Promise.resolve()
+  if (resetChat) stateResetFlag = true
+  const requestToken = ++stateVersion
+  return queueJob('state', async version => {
+    const wsId = store.workspace?.id
+    if (!wsId) return
+    const reset = stateResetFlag
+    stateResetFlag = false
+    try {
+      const payload = await api.state(wsId, { signal: workspaceAbort?.signal })
+      if (version !== workspaceVersion || store.workspace?.id !== wsId || requestToken !== stateVersion) return
+      store.stale.state = false
+      const previousKey = store.state?.session ? `${store.state.session.id}:${store.state.session.mode}` : ''
+      const previousLast = store.state?.session?.last_message_id
+      applyPayload(payload, reset)
+      const next = store.state?.session
+      if (!inlineTranscript(next)) {
+        const nextKey = next ? `${next.id}:${next.mode}` : ''
+        if (reset || nextKey !== previousKey) await refreshTranscript(true)
+        else if (next?.last_message_id && next.last_message_id !== store.transcriptLastMessageId && next.last_message_id !== previousLast) scheduleTranscriptRefresh(false)
+      }
+    } catch (e) {
+      if (version === workspaceVersion && e?.name !== 'AbortError') store.stale.state = true
+    }
+  }, { immediate, delay: 150 })
 }
 
 export async function refreshState(resetChat = false) {
   if (!store.workspace) return
-  const version = ++stateVersion
-  const payload = await api.state(store.workspace.id)
-  if (version === stateVersion) applyPayload(payload, resetChat)
+  if (resetChat) {
+    await scheduleStateRefresh({ resetChat: true, immediate: true })
+    return
+  }
+  await scheduleStateRefresh({ resetChat: false, immediate: true })
+}
+
+function scheduleBoardRefresh(immediate = false) {
+  if (!store.workspace) return Promise.resolve()
+  const requestVersion = ++boardVersion
+  return queueJob('board', async version => {
+    const wsId = store.workspace?.id
+    if (!wsId) return
+    try {
+      const data = await api.board(wsId, { signal: workspaceAbort?.signal })
+      if (version !== workspaceVersion || store.workspace?.id !== wsId || requestVersion !== boardVersion) return
+      store.stale.board = false
+      data.tasks = data.tasks || []
+      store.board = data
+    } catch (e) {
+      if (version === workspaceVersion && e?.name !== 'AbortError') store.stale.board = true
+    }
+  }, { immediate, delay: 150 })
+}
+
+export function refreshBoard() {
+  return scheduleBoardRefresh(true)
+}
+
+export function resyncWorkspace() {
+  if (!store.workspace) return
+  store.resyncRevision++
+  scheduleStateRefresh({ resetChat: false, immediate: true })
+  if (store.view === 'board') scheduleBoardRefresh(true)
+  if (store.view === 'chat') refreshTranscript(true)
+}
+
+export function retryStaleResources() {
+  if (!store.workspace) return
+  for (const key of Object.keys(store.stale)) store.stale[key] = false
+  resyncWorkspace()
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && store.workspace) resyncWorkspace()
+  })
 }
 
 export async function bindProject(projectId = '', create = false) {
@@ -203,15 +483,6 @@ export async function bindProject(projectId = '', create = false) {
   } finally {
     store.projectBindingBusy = false
   }
-}
-
-export async function refreshBoard() {
-  if (!store.workspace) return
-  const version = ++boardVersion
-  const data = await api.board(store.workspace.id)
-  if (version !== boardVersion) return
-  data.tasks = data.tasks || []
-  store.board = data
 }
 
 export async function sendMessage(text) {
@@ -254,7 +525,11 @@ function isCancellation(text = '') {
   return t.includes('context canceled') || t.includes('context cancelled')
 }
 
-function handleEvent(ev) {
+export function handleEvent(ev) {
+  if (ev.seq) {
+    if (store.lastEventSeq && ev.seq > store.lastEventSeq + 1) resyncWorkspace('event_gap')
+    if (ev.seq > store.lastEventSeq) store.lastEventSeq = ev.seq
+  }
   if (['usage.updated', 'workspace.finished', 'task.finished', 'queue.changed', 'board.changed', 'run.phase_changed'].includes(ev.type)) {
     store.usageRevision++
   }
@@ -332,18 +607,18 @@ function handleEvent(ev) {
       if (ev.agent_id === 'master' || ev.agent_id === 'master-review') { store.busy = true; store.phase = 'Coordinator is thinking…'; store.requestStartedAt = Date.now(); armWatchdog() }
       break
     case 'agent.finished':
-      if (ev.agent_id === 'master' || ev.agent_id === 'master-review') refreshState(true).catch(() => {})
+      if (ev.agent_id === 'master' || ev.agent_id === 'master-review') scheduleStateRefresh({ resetChat: true, immediate: true })
       break
     case 'workspace.finished':
       if (ev.session_id && ev.session_id !== store.state?.session?.id) break
       store.pendingQuestion = null
       if (ev.text && (!isCancellation(ev.text) || ev.text.includes('save response:'))) store.lastError = ev.text
-      refreshState(true).catch(() => { if (store.busy) armWatchdog() })
+      scheduleStateRefresh({ resetChat: true, immediate: true }).catch(() => { if (store.busy) armWatchdog() })
       break
     case 'agent.error':
       if (ev.agent_id === 'main') break // wait for the saved turn
       if (!ev.agent_id || ['main', 'master', 'master-review'].includes(ev.agent_id)) {
-        clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); setTimeout(() => refreshState(true), 400)
+        clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); scheduleStateRefresh({ resetChat: true, immediate: true })
       }
       break
     case 'agent.cancelled':
@@ -352,40 +627,40 @@ function handleEvent(ev) {
       break // workspace.finished follows after persistence and releases the composer
     case 'run.error':
       if (isCancellation(ev.text)) { clearWatchdog(); store.busy = false; store.phase = ''; break }
-      clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); setTimeout(() => refreshState(true), 400)
+      clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = ev.text || 'agent error'; toast(modelErrorMessage(store.lastError), 'error'); scheduleStateRefresh({ resetChat: true, immediate: true })
       break
     case 'queue.changed':
-      refreshState(false).catch(() => {})
-      if (store.view === 'board') refreshBoard()
+      scheduleStateRefresh()
+      if (store.view === 'board') scheduleBoardRefresh()
       break
     case 'board.changed':
     case 'task.finished':
       toast(ev.text || 'board updated')
-      if (store.view === 'board') refreshBoard()
-      refreshState(false).catch(() => {})
+      if (store.view === 'board') scheduleBoardRefresh()
+      scheduleStateRefresh()
       break
     case 'question.created':
       if (!ev.task_id && ev.payload?.id && ev.session_id && ev.session_id === store.state?.session?.id) {
         store.pendingQuestion = ev.payload
       }
-      refreshState(false).catch(() => {})
+      scheduleStateRefresh()
       break
     case 'question.escalated':
-      refreshState(false).catch(() => {})
+      scheduleStateRefresh()
       break
     case 'question.answered':
     case 'question.deleted':
       if (!ev.payload?.id || !store.pendingQuestion || ev.payload.id === store.pendingQuestion.id) store.pendingQuestion = null
-      refreshState(false).catch(() => {})
+      scheduleStateRefresh()
       break
     case 'plan.ready':
       toast('Team plan is ready for approval')
-      if (store.state) refreshState(true).catch(() => {})
+      if (store.state) scheduleStateRefresh({ resetChat: true, immediate: true })
       break
     case 'run.phase_changed':
-      if (store.view === 'board') refreshBoard().catch(() => {})
+      if (store.view === 'board') scheduleBoardRefresh()
       if (ev.payload?.phase === 'paused' || ev.payload?.phase === 'cancelled') store.lastError = ''
-      if (store.state) refreshState(!store.busy).catch(() => {})
+      if (store.state) scheduleStateRefresh({ resetChat: !store.busy })
       break
     case 'job.finished':
       toast(ev.text || 'background job finished')
@@ -465,6 +740,7 @@ export async function revertTo(index, text = '') {
     if (version !== workspaceVersion) return false
     store.lastError = ''
     applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
     const session = payload.state?.session
     if (session?.id && text) chatDrafts.set(`${store.workspace.id}:${session.id}:${session.mode}`, text)
     toast('Prompt moved to input')
@@ -481,6 +757,7 @@ export async function forkAt(index) {
     const payload = await api.fork(store.workspace.id, index + 1, store.state.session)
     if (version !== workspaceVersion) return
     applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
     toast('Conversation forked')
   } catch (e) { toast(e.message, 'error') }
 }
@@ -510,7 +787,7 @@ export async function newSession(mode = store.state?.session?.mode) {
   // An unsent draft already is a new chat: keep its id and input instead of
   // minting another empty session.
   const draft = session && !store.sessions.some(s => s.id === session.id) &&
-    !(session.messages?.length) && !(session.conclave_messages?.length)
+    !((session.message_count ?? (session.messages?.length || 0) + (session.conclave_messages?.length || 0)) > 0)
   if (draft && session.mode === mode) {
     window.dispatchEvent(new CustomEvent('conclave-focus-composer'))
     return
@@ -518,7 +795,10 @@ export async function newSession(mode = store.state?.session?.mode) {
   const version = workspaceVersion
   try {
     const payload = await api.newSession(store.workspace.id, mode)
-    if (version === workspaceVersion) applyPayload(payload, true)
+    if (version === workspaceVersion) {
+      applyPayload(payload, true)
+      await loadTranscriptIfNeeded(payload)
+    }
   } catch (e) { toast(e.message, 'error') }
 }
 export async function sendToTeam(text) {
@@ -531,6 +811,7 @@ export async function sendToTeam(text) {
     const key = `${store.workspace.id}:${payload.state.session.id}:conclave`
     chatDrafts.set(key, text)
     applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
   } catch (e) { toast(e.message, 'error') }
 }
 
@@ -544,6 +825,7 @@ export async function openSession(id, mode) {
       return false
     }
     applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
     return true
   } catch (e) {
     // A route can point at a draft that vanished after a server restart.
@@ -567,7 +849,9 @@ export async function deleteSession(id) {
   if (!id) return false
   try {
     const key = `${store.workspace.id}:${id}`
-    applyPayload(await api.deleteSession(store.workspace.id, id), true)
+    const payload = await api.deleteSession(store.workspace.id, id)
+    applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
     for (const mode of ['build', 'conclave']) chatDrafts.delete(`${key}:${mode}`)
     return true
   }
@@ -575,7 +859,8 @@ export async function deleteSession(id) {
 }
 export async function compactSession() {
   if (!store.workspace || store.busy || store.compacting) return
-  if ((store.state?.session?.messages?.length || 0) < 4) {
+  const count = store.state?.session?.message_count ?? store.transcriptTotal ?? store.state?.session?.messages?.length ?? 0
+  if (count < 4) {
     toast('Compaction becomes available after at least 4 messages', 'error')
     return
   }
@@ -586,6 +871,7 @@ export async function compactSession() {
     if (version !== workspaceVersion) return
     store.lastError = ''
     applyPayload(payload, true)
+    await loadTranscriptIfNeeded(payload)
     toast('Context compacted')
   } catch (e) {
     if (version === workspaceVersion) toast(e.message, 'error')
@@ -597,7 +883,7 @@ export async function clearWorkspace(mode) {
   try {
     const data = await api.clearWorkspace(store.workspace.id, mode)
     if (mode === 'all') { closeWorkspace(); return }
-    applyPayload(data, true); toast('workspace data cleared')
+    applyPayload(data, true); await loadTranscriptIfNeeded(data); toast('workspace data cleared')
   } catch (e) { toast(e.message, 'error') }
 }
 export async function openLogs() {

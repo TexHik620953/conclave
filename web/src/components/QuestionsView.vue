@@ -2,7 +2,7 @@
 import { ChevronRight, CircleCheck } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
-import { openSession, store, toast } from '../store'
+import { openSession, readSignal, store, toast } from '../store'
 import { modeLabel, titleOf } from '../conversations'
 
 const sets = ref([])
@@ -15,6 +15,7 @@ const deleteArmed = ref('')
 const submitting = ref('')
 let refreshTimer = null
 let deleteTimer = null
+let pendingReload = false
 
 const columns = [
   { key: 'needs_answer', label: 'Needs your answer', hint: 'waiting for you' },
@@ -26,6 +27,7 @@ const columns = [
 let request = 0
 function scheduleRefresh() {
   clearTimeout(refreshTimer)
+  if (document.hidden) return
   refreshTimer = setTimeout(() => { if (!document.hidden) load(true) }, 250)
 }
 function onVisibility() {
@@ -42,6 +44,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibility)
 })
 watch(() => store.questionsRevision, scheduleRefresh)
+watch(() => store.resyncRevision, scheduleRefresh)
 watch(() => store.openQuestionId, focusRequested)
 
 function ensureAnswers(set) {
@@ -62,7 +65,11 @@ function focusRequested() {
 }
 
 async function load(silent = false) {
-  if (!store.workspace || (silent && loading.value)) return
+  if (!store.workspace) return
+  if (loading.value) {
+    if (silent) pendingReload = true
+    return
+  }
   const version = ++request
   if (!silent) {
     loading.value = true
@@ -70,20 +77,26 @@ async function load(silent = false) {
   }
   let success = false
   try {
-    const data = await api.questions(store.workspace.id)
+    const data = await api.questions(store.workspace.id, '', { signal: readSignal() })
     if (version !== request) return
     sets.value = data.questions || []
     for (const set of sets.value) ensureAnswers(set)
     error.value = ''
+    store.stale.questions = false
     success = true
   } catch (e) {
     if (version !== request) return
+    store.stale.questions = true
     if (!silent) error.value = e.message
   } finally {
     if (version === request) {
       if (!silent) loading.value = false
       loaded.value = true
       if (success) focusRequested()
+      if (pendingReload) {
+        pendingReload = false
+        if (!document.hidden) setTimeout(() => load(true), 0)
+      }
     }
   }
 }

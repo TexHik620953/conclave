@@ -65,8 +65,9 @@ type responsesRequest struct {
 }
 
 type chatgptHTTPError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *chatgptHTTPError) Error() string {
@@ -226,10 +227,8 @@ func (c *ChatGPT) Stream(ctx context.Context, model Model, req Request, sink fun
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 800 * time.Millisecond):
+			if err := retrySleep(ctx, retryDelay(attempt, retryAfterOf(lastErr))); err != nil {
+				return err
 			}
 		}
 		emitted := false
@@ -298,7 +297,7 @@ func (c *ChatGPT) streamOnce(ctx context.Context, body []byte, model Model, tran
 		if resp.StatusCode == 401 || resp.StatusCode == 403 {
 			text += " вЂ” check that Sign in with ChatGPT is active and has plan-usage permission"
 		}
-		return &chatgptHTTPError{Status: resp.StatusCode, Body: text}
+		return &chatgptHTTPError{Status: resp.StatusCode, Body: text, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 
 	type callState struct {

@@ -134,6 +134,8 @@ func Builtins() *Registry {
 	r.Add(listDir{})
 	r.Add(globTool{})
 	r.Add(grepTool{})
+	r.Add(readSymbolTool{})
+	r.Add(goCheckTool{})
 	r.Add(shellTool{})
 	r.Add(gitTool{})
 	r.Add(projectMapTool{})
@@ -142,7 +144,7 @@ func Builtins() *Registry {
 }
 
 func ReadOnly() *Registry {
-	return Builtins().Only("read_file", "list_dir", "glob", "grep", "git", "project_map", "web_fetch")
+	return Builtins().Only("read_file", "read_symbol", "list_dir", "glob", "grep", "git", "project_map", "web_fetch")
 }
 
 func safePath(cwd, p string, perms config.Permissions) (string, error) {

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChartNoAxesColumn, ChevronRight } from '@lucide/vue'
 import { api } from '../api'
-import { store, toast } from '../store'
+import { readSignal, store, toast } from '../store'
 
 const tab = ref('models')
 const loading = ref(false)
@@ -14,6 +14,7 @@ const titles = ref({})
 const expanded = ref({})
 let requestVersion = 0
 let refreshTimer = null
+let pendingReload = false
 
 const totals = computed(() => {
   const list = tab.value === 'models' ? models.value : tab.value === 'runs' ? runs.value : sessions.value
@@ -50,6 +51,7 @@ function taskLabel(task) { return task.task_id === 'coordinator' ? 'Coordinator 
 
 function scheduleRefresh() {
   clearTimeout(refreshTimer)
+  if (document.hidden) return
   refreshTimer = setTimeout(() => { if (!document.hidden) load(true) }, 300)
 }
 function onVisibilityChange() {
@@ -65,10 +67,14 @@ onBeforeUnmount(() => {
 })
 watch(tab, () => load())
 watch(() => store.usageRevision, scheduleRefresh)
+watch(() => store.resyncRevision, scheduleRefresh)
 
 async function load(silent = false) {
   if (!store.workspace) return
-  if (silent && loading.value) return
+  if (loading.value) {
+    if (silent) pendingReload = true
+    return
+  }
   const version = ++requestVersion
   const group = tab.value
   if (!silent) {
@@ -76,7 +82,7 @@ async function load(silent = false) {
     error.value = ''
   }
   try {
-    const data = await api.usage(store.workspace.id, group)
+    const data = await api.usage(store.workspace.id, group, { signal: readSignal() })
     if (version !== requestVersion) return
     if (group === 'models') models.value = data.models || []
     else if (group === 'runs') runs.value = data.runs || []
@@ -84,15 +90,23 @@ async function load(silent = false) {
       sessions.value = data.sessions || []
       titles.value = data.titles || {}
     }
-    if (silent) error.value = ''
+    store.stale.usage = false
+    error.value = ''
   } catch (e) {
     if (version !== requestVersion) return
+    store.stale.usage = true
     if (!silent) {
       error.value = e.message
       toast(e.message, 'error')
     }
   } finally {
-    if (version === requestVersion && !silent) loading.value = false
+    if (version === requestVersion) {
+      if (!silent) loading.value = false
+      if (pendingReload) {
+        pendingReload = false
+        if (!document.hidden) setTimeout(() => load(true), 0)
+      }
+    }
   }
 }
 function fmt(n) {

@@ -1,8 +1,8 @@
 <script setup>
 import { Bot } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
-import { store } from '../store'
+import { readSignal, store } from '../store'
 
 const agents = ref([])
 const lastAttempt = ref(null)
@@ -13,44 +13,86 @@ const now = ref(Date.now())
 let loadTimer = null
 let tickTimer = null
 let requestVersion = 0
+let stopped = true
+let failures = 0
+let inFlight = null
+let pending = false
 
-function refresh() {
-  if (document.hidden) return
+function pollDelay() {
+  return Math.min(2000 * 2 ** Math.min(failures, 4), 30000)
+}
+function clearPollTimer() {
+  if (loadTimer) { clearTimeout(loadTimer); loadTimer = null }
+}
+function syncPolling(delay = pollDelay()) {
+  clearPollTimer()
+  if (stopped || document.hidden || !agents.value.length) return
+  loadTimer = setTimeout(async () => {
+    loadTimer = null
+    if (stopped || document.hidden) return
+    now.value = Date.now()
+    await load()
+  }, delay)
+}
+function onVisibility() {
+  if (document.hidden) { clearPollTimer(); return }
   now.value = Date.now()
   load()
 }
 onMounted(() => {
+  stopped = false
   load()
-  loadTimer = setInterval(refresh, 2000)
-  tickTimer = setInterval(() => { now.value = Date.now() }, 1000)
-  document.addEventListener('visibilitychange', refresh)
+  tickTimer = setInterval(() => { if (!document.hidden) now.value = Date.now() }, 1000)
+  document.addEventListener('visibilitychange', onVisibility)
 })
 onBeforeUnmount(() => {
-  if (loadTimer) clearInterval(loadTimer)
+  stopped = true
   if (tickTimer) clearInterval(tickTimer)
-  document.removeEventListener('visibilitychange', refresh)
+  clearPollTimer()
+  document.removeEventListener('visibilitychange', onVisibility)
 })
+watch(() => [store.usageRevision, store.resyncRevision], () => { if (!document.hidden) load() })
 
 async function load() {
-  if (!store.workspace) return
-  if (loading.value) return
+  if (!store.workspace) return false
+  if (inFlight) { pending = true; return inFlight }
   const version = ++requestVersion
   loading.value = true
-  try {
-    const data = await api.agents(store.workspace.id)
-    if (version !== requestVersion) return
-    agents.value = data.agents || []
-    lastAttempt.value = data.last_attempt || null
-    error.value = ''
-    now.value = Date.now()
-  } catch (e) {
-    if (version === requestVersion) error.value = e.message
-  } finally {
-    if (version === requestVersion) {
-      loading.value = false
-      loaded.value = true
+  inFlight = (async () => {
+    let ok = false
+    try {
+      const data = await api.agents(store.workspace.id, { signal: readSignal() })
+      if (version !== requestVersion) return false
+      agents.value = data.agents || []
+      lastAttempt.value = data.last_attempt || null
+      error.value = ''
+      store.stale.agents = false
+      failures = 0
+      now.value = Date.now()
+      ok = true
+    } catch (e) {
+      if (version === requestVersion) {
+        failures++
+        store.stale.agents = true
+        error.value = e.message
+      }
+    } finally {
+      if (version === requestVersion) {
+        loading.value = false
+        loaded.value = true
+      }
     }
+    return ok
+  })()
+  const ok = await inFlight
+  inFlight = null
+  if (pending) {
+    pending = false
+    if (!stopped && !document.hidden) load()
+  } else if (!stopped && !document.hidden) {
+    syncPolling(ok ? 2000 : pollDelay())
   }
+  return ok
 }
 
 function duration(agent) {

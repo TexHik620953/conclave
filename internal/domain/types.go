@@ -319,10 +319,14 @@ type VerificationEvidence struct {
 }
 
 type Plan struct {
-	Goal        string   `json:"goal"`
-	Constraints []string `json:"constraints,omitempty"`
-	Acceptance  []string `json:"acceptance,omitempty"`
-	Tasks       []Task   `json:"tasks"`
+	Goal                   string   `json:"goal"`
+	Constraints            []string `json:"constraints,omitempty"`
+	Acceptance             []string `json:"acceptance,omitempty"`
+	Tasks                  []Task   `json:"tasks"`
+	IndependentBranches    int      `json:"independent_branches,omitempty"`
+	AvailableSlots         int      `json:"available_slots,omitempty"`
+	SequentialReviewStages int      `json:"sequential_review_stages,omitempty"`
+	RecommendChat          bool     `json:"recommend_chat,omitempty"`
 }
 
 // RunSummary is the session-independent Team status contract for the Web API.

@@ -1219,3 +1219,13 @@ body :is(button, summary, a, [tabindex], input, select, textarea):focus-visible 
   .profile-chain { grid-template-columns: 1fr; }
   .chain-head { flex-direction: column; }
 }
+
+/* Plan preview statistics */
+.plan-stats { margin: 6px 0 8px; color: var(--muted); font-size: 11.5px; }
+.plan-stats b { color: var(--text); }
+.plan-chat-hint { margin: 0 0 8px; padding: 7px 9px; border: 1px solid rgba(247, 196, 113, .28); border-radius: 8px; background: rgba(247, 196, 113, .08); color: var(--yellow); font-size: 11.5px; line-height: 1.45; }
+
+/* W2: paged transcript and stale-data indicator */
+.load-older-row { display: flex; justify-content: center; padding: 8px 0 12px; }
+.stale-banner { display: flex; align-items: center; gap: 10px; margin: 8px 18px 0; padding: 8px 12px; border: 1px solid rgba(247, 196, 113, .28); border-radius: 9px; background: rgba(247, 196, 113, .08); color: var(--yellow); font-size: 12px; }
+.stale-banner span { flex: 1; }

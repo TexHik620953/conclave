@@ -31,7 +31,15 @@ func WorkerRegistry(cfg *config.Config, w config.WorkerConfig, dir string) *Regi
 		reg = reg.Only(w.Tools...)
 	}
 	if cfg.Permissions.Shell == "deny" {
-		reg = reg.Without("shell")
+		reg = reg.Without("shell", "go_check")
+	}
+	if access != config.Write {
+		reg = reg.Without("go_check")
+	}
+	// Reading a Go symbol is read-only and safe for every role.
+	reg.Add(readSymbolTool{})
+	if access == config.Write && cfg.Permissions.Shell != "deny" {
+		reg.Add(goCheckTool{})
 	}
 	reg.Add(ProjectMapTool())
 	AddWebTools(reg, cfg.Search)

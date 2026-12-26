@@ -234,7 +234,7 @@ func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agents := s.liveAgents(ws)
-	payload := map[string]any{"agents": agents}
+	payload := map[string]any{"agents": agents, "revision": ws.portfolio()["agents"]}
 	if len(agents) == 0 {
 		if rec, err := ws.App.Usage().LastAttempt(r.Context()); err == nil && rec != nil {
 			last := map[string]any{

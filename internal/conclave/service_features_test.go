@@ -451,3 +451,49 @@ func TestNormalizeReviewDecisionsRepairsMalformedOutput(t *testing.T) {
 		t.Fatal("conflicting verdicts must reject the whole batch")
 	}
 }
+
+func TestSetPendingTaskBasesRefreshesAfterIntegrationMerge(t *testing.T) {
+	dir, tr := featureRepo(t)
+	head := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
+	dep := createTrackerTask(t, tr, tracker.CreateInput{Title: "dependency", Description: "dep"})
+	moveDone(t, tr, dep.ID)
+	if err := tr.SetExecution(context.Background(), dep.ID, "dep-branch", head, "run_bases"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetVerification(context.Background(), dep.ID, "passed", "passed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.SaveResult(context.Background(), dep.ID, "att", 1, "dependency ready"); err != nil {
+		t.Fatal(err)
+	}
+	child := createTrackerTask(t, tr, tracker.CreateInput{Title: "dependent", Description: "child", WriteScope: []string{"child.txt"}})
+	if err := tr.SetBaseCommit(context.Background(), child.ID, "old-base"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetDependencies(context.Background(), child.ID, []string{dep.ID}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{
+		tasks: tr, sessionID: "ses_bases", cwd: dir,
+		run: &domain.Run{
+			ID: "run_bases", IntegrationDir: dir,
+			Tasks: []domain.Task{
+				{ID: dep.ID, BoardID: dep.ID, Title: dep.Title, Status: domain.TaskDone, Commit: head},
+				{ID: child.ID, BoardID: child.ID, Title: child.Title, Status: domain.TaskPending},
+			},
+		},
+	}
+	if err := svc.setPendingTaskBases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tr.Get(context.Background(), child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BaseCommit != head {
+		t.Fatalf("dependent base = %q, want current integration head %q", got.BaseCommit, head)
+	}
+	if !strings.Contains(got.Context, "[dependency "+dep.ID+" commit ") {
+		t.Fatalf("dependent context was not refreshed: %s", got.Context)
+	}
+}

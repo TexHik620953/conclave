@@ -267,8 +267,8 @@ func (s *Store) BoardRuns(ctx context.Context) ([]RunSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.session_id,r.phase,s.title
 		FROM runs r JOIN sessions s ON s.id=r.session_id
 		WHERE r.phase IN (?,?,?,?,?) AND r.id=(SELECT id FROM runs
-		WHERE session_id=r.session_id ORDER BY updated_at DESC LIMIT 1)
-		ORDER BY r.updated_at DESC`,
+		WHERE session_id=r.session_id ORDER BY updated_at DESC, rowid DESC LIMIT 1)
+		ORDER BY r.updated_at DESC, r.rowid DESC`,
 		domain.RunApproval, domain.RunPaused, domain.RunFailed, domain.RunRunning, domain.RunReviewing)
 	if err != nil {
 		return nil, err
@@ -316,7 +316,7 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string, limit int) ([]*d
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT ?`, sessionID, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC, rowid DESC LIMIT ?`, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +338,7 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string, limit int) ([]*d
 
 func (s *Store) LatestRun(ctx context.Context, sessionID string) (*domain.Run, error) {
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1`, sessionID).Scan(&data)
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1`, sessionID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -50,11 +50,15 @@ func (r Repo) MatchesAttempt(ctx context.Context, head, parent, attempt string) 
 }
 
 func (r Repo) Dirty(ctx context.Context) (bool, error) {
-	out, err := r.git(ctx, "status", "--porcelain")
+	out, err := r.StatusPorcelain(ctx)
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(out) != "", nil
+}
+
+func (r Repo) StatusPorcelain(ctx context.Context) (string, error) {
+	return r.git(ctx, "status", "--porcelain", "--untracked-files=all")
 }
 
 // Snapshot creates a hidden commit of the current working tree, including

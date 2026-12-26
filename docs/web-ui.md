@@ -349,10 +349,15 @@ The workspace list refreshes when global events arrive.
 
 The frontend treats the server as authoritative:
 
-- state is loaded from `/api/state`;
-- chat history is rebuilt from the server snapshot;
-- reconnects trigger a full state refresh;
-- important events trigger state refresh;
+- workspace summary is loaded from `/api/state` without transcript history;
+- chat history is loaded in pages from `/api/transcript` with a stable global
+  cursor (older pages keep message indexes for revert/fork/regenerate);
+- Board lists are compact summaries; specs, diffs, comments and logs load from
+  the task detail/log endpoints on demand;
+- reconnects, visibility returns and event sequence gaps resync the affected
+  resources; background failures set a visible stale-data banner;
+- related events are coalesced per resource with one request in flight and one
+  deferred request, and reads are cancelled on workspace switch;
 - streamed deltas update the visible chat for responsiveness.
 
 This means a browser reload during an agent run should restore the session,

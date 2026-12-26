@@ -12,6 +12,31 @@ import (
 	"github.com/texhik/conclave/internal/usage"
 )
 
+func TestBenchReportCLI(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "observations.json")
+	output := filepath.Join(dir, "report.md")
+	raw := `[
+ {"scenario":"fix","variant":"A","run":1,"duration_ms":1000,"requests":8,"success":true,"checks_passed":true},
+ {"scenario":"fix","variant":"B","run":1,"duration_ms":600,"requests":5,"success":true,"checks_passed":true},
+ {"scenario":"fix","variant":"A","run":2,"duration_ms":1000,"requests":8,"success":true,"checks_passed":true},
+ {"scenario":"fix","variant":"B","run":2,"duration_ms":600,"requests":5,"success":true,"checks_passed":true}
+]`
+	if err := os.WriteFile(input, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := benchCmd([]string{"report", "--input", input, "--out", output}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "Median active") || !strings.Contains(string(data), "accepted") {
+		t.Fatalf("report = %s", data)
+	}
+}
+
 func TestMetricsExportWorksOffline(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, ".conclave", "conclave.db")

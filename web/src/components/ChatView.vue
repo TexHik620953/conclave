@@ -12,7 +12,7 @@ import AppDialog from './AppDialog.vue'
 import { api } from '../api'
 import {
   store, chatDrafts, applyPayload, sendMessage, sendToTeam, openSession, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
-  regenerate, continueChat, modelErrorMessage, switchPlanOnly, compactSession, toast,
+  regenerate, continueChat, modelErrorMessage, switchPlanOnly, compactSession, loadOlderTranscript, toast,
 } from '../store'
 
 const draftKey = computed(() => `${store.workspace?.id}:${store.state?.session?.id}:${store.state?.session?.mode}`)
@@ -31,7 +31,7 @@ const switching = ref(false)
 const contextLimit = computed(() => store.state?.context_limit || 0)
 const contextUsed = computed(() => store.state?.session?.context_tokens || 0)
 const percent = computed(() => Math.min(100, Math.round(100 * contextUsed.value / (contextLimit.value || 1))))
-const canCompact = computed(() => (store.state?.session?.messages?.length || 0) >= 4)
+const canCompact = computed(() => (store.state?.session?.message_count ?? store.transcriptTotal ?? 0) >= 4)
 function requestCompact() {
   if (!canCompact.value) return toast('Compaction requires at least 4 messages.', 'error')
   if (!store.busy && !store.compacting) compactDialog.value.showModal()
@@ -210,6 +210,16 @@ watch(() => [store.chat.length, store.chat.at(-1)?.content, store.chat.at(-1)?.r
   }
 })
 
+async function loadOlder() {
+  const el = scroller.value
+  if (!el || !store.transcriptHasOlder || store.transcriptLoadingOlder || store.transcriptLoading) return
+  const previousHeight = el.scrollHeight
+  const previousTop = el.scrollTop
+  if (await loadOlderTranscript()) {
+    await nextTick()
+    if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight - previousHeight + previousTop
+  }
+}
 function onScroll() {
   if (!scroller.value) return
   const el = scroller.value
@@ -340,11 +350,11 @@ const turns = computed(() => {
     if (m.kind === 'user') {
       flush()
       turn = null
-      out.push({ kind: 'user', item: m, index })
+      out.push({ kind: 'user', item: m, index, key: 'user-' + (m.messageIndex ?? index) })
       return
     }
     if (!turn) {
-      turn = { kind: 'assistant', entries: [], answer: null, key: 'assistant-' + index }
+      turn = { kind: 'assistant', entries: [], answer: null, key: 'assistant-' + (m.messageIndex ?? index) }
       out.push(turn)
     }
     turn.entries.push({ item: m, index })
@@ -371,12 +381,12 @@ const taskSummary = computed(() => {
   const cancelled = count('cancelled')
   return `${count('done')} accepted` + (cancelled ? ` · ${cancelled} cancelled` : '')
 })
-const lastMessage = computed(() => (team.value ? store.state?.session?.conclave_messages : store.state?.session?.messages)?.at(-1))
+const lastMessage = computed(() => store.transcriptMessages?.at(-1))
 const stopped = computed(() => !team.value && store.state?.session?.cancelled)
 const forkPrompt = computed(() => !team.value && store.state?.session?.truncated && lastMessage.value?.role === 'user')
 const interrupted = computed(() => {
   const session = store.state?.session
-  if (!session || store.busy || !canRecoverTurn.value) return false
+  if (!session || store.busy || store.transcriptLoading || !canRecoverTurn.value) return false
   if (stopped.value || forkPrompt.value) return true
   if (session.cancelled || session.truncated) return false
   const last = lastMessage.value
@@ -472,7 +482,10 @@ async function confirmApply() {
         </div>
       </div>
 
-      <template v-for="(turn, t) in turns" :key="turn.kind === 'user' ? 'user-' + turn.index : turn.key">
+      <div v-if="store.transcriptHasOlder" class="load-older-row">
+        <button class="btn ghost small" :disabled="store.transcriptLoadingOlder" @click="loadOlder">{{ store.transcriptLoadingOlder ? 'Loading earlier messages…' : 'Load earlier messages' }}</button>
+      </div>
+      <template v-for="(turn, t) in turns" :key="turn.key">
         <article v-if="turn.kind === 'user'" class="msg user">
           <div class="prompt-block" @click="toggleActions(turn.index)">{{ turn.item.content }}</div>
           <div v-if="turn.item.messageIndex !== undefined" :class="['msg-actions', 'user-actions', { visible: activeActions === turn.index }]">
@@ -489,7 +502,7 @@ async function confirmApply() {
           <div class="assistant-avatar" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M18.2 7.8A7.2 7.2 0 1 0 18.2 16.2"/></svg>
           </div>
-          <template v-for="{ item: m, index: i } in turn.entries" :key="i">
+          <template v-for="{ item: m, index: i } in turn.entries" :key="m.id || m.messageIndex || i">
             <div v-if="m.kind === 'assistant'" class="turn-part assistant-part">
               <div v-if="m.reasoning" :class="['thinking-block', { live: m.streaming && !m.content }]">
                 <button class="thinking-head" :aria-expanded="!!thinkingOpen[i]" @click="toggleThinking(i)">
@@ -613,6 +626,10 @@ async function confirmApply() {
         </div>
         <div v-if="plan" class="plan-box">
           <p>{{ plan.goal }}</p>
+          <p v-if="plan.independent_branches || plan.available_slots || plan.sequential_review_stages" class="plan-stats">
+            Independent branches: <b>{{ plan.independent_branches || 1 }}</b> · available slots: <b>{{ plan.available_slots || '—' }}</b> · sequential review stages: <b>{{ plan.sequential_review_stages || 1 }}</b>
+          </p>
+          <p v-if="plan.recommend_chat" class="plan-chat-hint">This is a small package. Chat is usually faster than a Team run; approving still runs it with Team.</p>
           <div v-for="task in plan.tasks" :key="task.id" class="plan-task">
             <span>{{ task.id }}</span><b>{{ task.title }}</b><em>C{{ task.complexity || 3 }} · {{ task.worker }} · {{ conclave.worker_access?.[task.worker] || 'unassigned' }}</em>
           </div>

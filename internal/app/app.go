@@ -635,7 +635,7 @@ func (a *App) ensureConclave() {
 	a.conclKey = key
 	a.concl = conclave.New(conclave.Deps{
 		Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Store: a.store, Bus: a.bus,
-		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() }, QueueStatus: a.queueState,
+		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() }, QueueStatus: a.queueState, HoldDispatch: func() func() { return a.Queue().HoldDispatch() },
 	})
 }
 

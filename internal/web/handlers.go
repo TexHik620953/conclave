@@ -175,6 +175,7 @@ func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 		defer unsub()
 		for ev := range ch {
 			ev.WorkspaceID = ws.ID
+			ws.noteEvent(ev)
 			s.trackAgent(ws, ev)
 			s.global.Publish(ev)
 		}
@@ -203,14 +204,16 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	p := map[string]any{
 		"counters":  map[string]any{"board": open, "questions": qcount, "agents": agents},
 		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project, "project_binding": binding},
-		"state":     st, "models": models, "providers": ws.App.Providers(),
+		"state":     stateDTO(st), "models": models, "providers": ws.App.Providers(),
 		"sessions": sessions, "profile": ws.App.ProfileConfig(),
 		"profile_name": ws.App.ProfileName(), "profiles": ws.App.ProfileNames(),
 		"pending_question": pendingQuestion,
+		"server":           map[string]any{"generation": s.generation},
+		"resources":        ws.portfolio(),
 	}
 	if st.Session.Mode == domain.ModeConclave {
 		svc := ws.App.Conclave()
-		p["conclave"] = svc.Snapshot()
+		p["conclave"] = snapshotDTO(svc.Snapshot())
 		p["reconcile"] = svc.Reconcile(context.Background())
 	}
 	return p
@@ -223,6 +226,39 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) transcript(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	before := -1
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &before); err != nil || before < 0 {
+			httpError(w, fmt.Errorf("invalid before cursor"), http.StatusBadRequest)
+			return
+		}
+	}
+	limit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &limit); err != nil || limit < 1 {
+			httpError(w, fmt.Errorf("invalid limit"), http.StatusBadRequest)
+			return
+		}
+	}
+	page, err := ws.App.Transcript(r.URL.Query().Get("session_id"), r.URL.Query().Get("mode"), before, limit)
+	if err != nil {
+		httpError(w, err, http.StatusConflict)
+		return
+	}
+	pageDTO := map[string]any{
+		"session_id": page.SessionID, "mode": page.Mode, "messages": page.Messages,
+		"offset": page.Offset, "total": page.Total, "has_older": page.HasOlder,
+		"next_before": page.NextBefore, "last_message_id": page.LastMessageID,
+	}
+	writeJSON(w, http.StatusOK, pageDTO)
 }
 
 func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspace, postReq, bool) {
@@ -1058,7 +1094,7 @@ func (s *Server) questionsList(w http.ResponseWriter, r *http.Request) {
 	if sets == nil {
 		sets = []questions.Set{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"questions": sets})
+	writeJSON(w, http.StatusOK, map[string]any{"questions": sets, "revision": ws.portfolio()["questions"]})
 }
 
 func (s *Server) questionsAnswer(w http.ResponseWriter, r *http.Request) {
@@ -1106,7 +1142,7 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		if runs == nil {
 			runs = []usage.RunAgg{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+		writeJSON(w, http.StatusOK, map[string]any{"runs": runs, "revision": ws.portfolio()["usage"]})
 		return
 	}
 	if r.URL.Query().Get("group") == "sessions" {
@@ -1122,7 +1158,7 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		if titles == nil {
 			titles = map[string]string{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles})
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles, "revision": ws.portfolio()["usage"]})
 		return
 	}
 	models, err := ws.App.Usage().ByModel(r.Context())
@@ -1133,7 +1169,7 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 	if models == nil {
 		models = []usage.ModelAgg{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	writeJSON(w, http.StatusOK, map[string]any{"models": models, "revision": ws.portfolio()["usage"]})
 }
 
 func (s *Server) usageExport(w http.ResponseWriter, r *http.Request) {
@@ -1172,7 +1208,11 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "project_binding": ws.App.Tracker().Binding(), "tasks": tasks, "queue": ws.App.Queue().Status(), "team_runs": runs})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project": ws.App.Tracker().Project(), "project_binding": ws.App.Tracker().Binding(),
+		"tasks": summarizeBoardTasks(tasks), "queue": ws.App.Queue().Status(), "team_runs": runs,
+		"revision": ws.portfolio()["board"],
+	})
 }
 
 func (s *Server) bindProject(w http.ResponseWriter, r *http.Request) {

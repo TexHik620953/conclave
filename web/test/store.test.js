@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { api } from '../src/api.js'
-import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, newSession, openSession, refreshBoard, refreshState, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
+import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, handleEvent, loadOlderTranscript, newSession, openSession, refreshBoard, refreshState, refreshTranscript, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
 import { transcripts, titleOf } from '../src/conversations.js'
 
 const workspace = { id: 'ws_1' }
@@ -150,5 +150,126 @@ test('inline question answers are sent and cleared from server state', async t =
   assert.equal(await answerQuestion('q1', answers), true)
   assert.deepEqual(sent, { id: 'ws_1', setId: 'q1', answers })
   assert.equal(store.pendingQuestion, null)
+  closeWorkspace()
+})
+
+function transcriptState() {
+  return {
+    workspace,
+    state: { session: { id: 'ses_1', mode: 'build', message_count: 4, last_message_id: 'm3' } },
+  }
+}
+
+test('transcript pages use stable global indices and preserve earlier messages', async t => {
+  store.workspace = workspace
+  applyPayload(transcriptState(), true)
+  const pages = {
+    '': {
+      session_id: 'ses_1', mode: 'build', offset: 2, total: 4, has_older: true, next_before: 2, last_message_id: 'm3',
+      messages: [{ id: 'm2', role: 'user', content: 'two' }, { id: 'm3', role: 'assistant', content: 'three' }],
+    },
+    2: {
+      session_id: 'ses_1', mode: 'build', offset: 0, total: 4, has_older: false, last_message_id: 'm3',
+      messages: [{ id: 'm0', role: 'user', content: 'zero' }, { id: 'm1', role: 'assistant', content: 'one' }],
+    },
+  }
+  t.mock.method(api, 'transcript', async (id, sessionId, mode, before) => pages[before])
+  await refreshTranscript(true)
+  assert.equal(store.transcriptOffset, 2)
+  assert.equal(store.transcriptHasOlder, true)
+  assert.deepEqual(store.chat.map(m => m.content), ['two', 'three'])
+  assert.deepEqual(store.chat.map(m => m.messageIndex), [2, 3])
+  assert.equal(await loadOlderTranscript(), true)
+  assert.equal(store.transcriptOffset, 0)
+  assert.equal(store.transcriptHasOlder, false)
+  assert.deepEqual(store.chat.map(m => m.content), ['zero', 'one', 'two', 'three'])
+  assert.deepEqual(store.chat.map(m => m.messageIndex), [0, 1, 2, 3])
+  closeWorkspace()
+})
+
+test('50 events in 100ms coalesce to at most one background read and one pending read', async t => {
+  store.workspace = workspace
+  store.view = 'board'
+  applyPayload({ workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }, true)
+  const calls = { state: 0, board: 0 }
+  t.mock.method(api, 'state', async () => {
+    calls.state++
+    await new Promise(resolve => setTimeout(resolve, 30))
+    return { workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }
+  })
+  t.mock.method(api, 'board', async () => {
+    calls.board++
+    await new Promise(resolve => setTimeout(resolve, 30))
+    return { tasks: [] }
+  })
+  for (let i = 0; i < 50; i++) handleEvent({ type: 'board.changed', seq: i + 1, text: 'task updated' })
+  await new Promise(resolve => setTimeout(resolve, 240))
+  assert.equal(calls.state, 1)
+  assert.equal(calls.board, 1)
+  // A trigger during the in-flight read schedules exactly one deferred read.
+  let releaseState
+  let releaseBoard
+  const baseState = api.state
+  const baseBoard = api.board
+  t.mock.method(api, 'state', async () => {
+    calls.state++
+    if (calls.state === 2) await new Promise(resolve => { releaseState = resolve })
+    return { workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }
+  })
+  t.mock.method(api, 'board', async () => {
+    calls.board++
+    if (calls.board === 2) await new Promise(resolve => { releaseBoard = resolve })
+    return { tasks: [] }
+  })
+  handleEvent({ type: 'queue.changed', seq: 51 })
+  await new Promise(resolve => setTimeout(resolve, 170))
+  handleEvent({ type: 'queue.changed', seq: 52 })
+  handleEvent({ type: 'queue.changed', seq: 53 })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(calls.state, 2)
+  assert.equal(calls.board, 2)
+  releaseState()
+  releaseBoard()
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(calls.state, 3)
+  assert.equal(calls.board, 3)
+  void baseState
+  void baseBoard
+  closeWorkspace()
+})
+
+test('a background read failure marks the resource stale and retry clears it', async t => {
+  store.workspace = workspace
+  store.view = 'board'
+  applyPayload({ workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }, true)
+  t.mock.method(api, 'board', async () => { throw Error('offline') })
+  await refreshBoard()
+  assert.equal(store.stale.board, true)
+  t.mock.method(api, 'board', async () => ({ tasks: [] }))
+  await refreshBoard()
+  assert.equal(store.stale.board, false)
+  closeWorkspace()
+})
+
+test('an event sequence gap resyncs the workspace resources', async t => {
+  store.workspace = workspace
+  store.view = 'chat'
+  applyPayload(transcriptState(), true)
+  let stateCalls = 0
+  let transcriptCalls = 0
+  t.mock.method(api, 'state', async () => {
+    stateCalls++
+    return transcriptState()
+  })
+  t.mock.method(api, 'transcript', async () => {
+    transcriptCalls++
+    return { session_id: 'ses_1', mode: 'build', offset: 0, total: 0, has_older: false, messages: [] }
+  })
+  handleEvent({ type: 'noop', seq: 1 })
+  handleEvent({ type: 'noop', seq: 4 })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(stateCalls, 1)
+  assert.equal(transcriptCalls, 1)
+  assert.ok(store.resyncRevision >= 1)
   closeWorkspace()
 })

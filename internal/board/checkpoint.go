@@ -18,13 +18,15 @@ import (
 // taskCheckpoint keeps the worktree and conversation of an unfinished task.
 // Pausing a run cancels the agent but must not reset its progress.
 type taskCheckpoint struct {
-	TaskID    string           `json:"task_id"`
-	RepoDir   string           `json:"repo_dir"`
-	Branch    string           `json:"branch"`
-	Dir       string           `json:"dir"`
-	Base      string           `json:"base"`
-	Messages  []domain.Message `json:"messages"`
-	UpdatedAt time.Time        `json:"updated_at"`
+	TaskID        string           `json:"task_id"`
+	RepoDir       string           `json:"repo_dir"`
+	Branch        string           `json:"branch"`
+	Dir           string           `json:"dir"`
+	Base          string           `json:"base"`
+	Messages      []domain.Message `json:"messages"`
+	VerifyDigest  string           `json:"verify_digest,omitempty"`
+	VerifySummary string           `json:"verify_summary,omitempty"`
+	UpdatedAt     time.Time        `json:"updated_at"`
 }
 
 func checkpointPath(boardDir, taskID string) string {

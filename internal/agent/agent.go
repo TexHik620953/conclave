@@ -64,7 +64,8 @@ func (e *ScopeBlockedError) Error() string {
 }
 
 type Runtime struct {
-	cfg Config
+	cfg            Config
+	editMismatches map[string]int
 }
 
 func New(cfg Config) *Runtime {
@@ -95,6 +96,11 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 	emptyRetries := 0
 	noProgressSteps := 0
 	scopeErrors := 0
+	contextRebuilds := 0
+	lastEstimate := 0
+	seenEvidence := map[string]bool{}
+	r.editMismatches = map[string]int{}
+	lastTree := worktreeDigest(ctx, r.cfg.Cwd)
 
 	r.publish("agent.started", "", map[string]any{"agent_id": r.cfg.AgentID, "model": r.cfg.Model.Ref, "task_id": r.cfg.TaskID})
 	defer func() {
@@ -119,33 +125,64 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		requestID := domain.NewID("req")
 		stepStarted := time.Now()
 		var firstTokenAt time.Time
+		retryReason := r.cfg.RetryReason
 		r.publish("assistant.started", "", map[string]any{"agent_id": r.cfg.AgentID, "step": step, "request_id": requestID})
-		err := r.cfg.Client.Stream(ctx, r.cfg.Model, llm.Request{
-			Messages:    msgs,
-			Tools:       reqTools,
-			Effort:      r.cfg.Effort,
-			Temperature: r.cfg.Temperature,
-		}, func(e llm.Event) error {
-			if firstTokenAt.IsZero() && (e.Type == llm.EventText || e.Type == llm.EventReason || e.Type == llm.EventTool) {
-				firstTokenAt = time.Now()
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			content.Reset()
+			reasoning.Reset()
+			calls = nil
+			stepUsage = domain.Usage{}
+			firstTokenAt = time.Time{}
+			prepared, stats, prepErr := prepareRequestMessages(msgs, reqTools, r.cfg.Model, lastPrompt, lastEstimate, attempt > 0)
+			if prepErr != nil {
+				err = prepErr
+				break
 			}
-			switch e.Type {
-			case llm.EventText:
-				content.WriteString(e.Text)
-				r.publish("assistant.delta", e.Text, map[string]any{"agent_id": r.cfg.AgentID, "step": step})
-			case llm.EventReason:
-				reasoning.WriteString(e.Text)
-				r.publish("assistant.reasoning", e.Text, map[string]any{"agent_id": r.cfg.AgentID, "step": step})
-			case llm.EventTool:
-				calls = append(calls, e.ToolCall)
-			case llm.EventUsage:
-				stepUsage.Add(e.Usage)
-				if e.Usage.PromptTokens > 0 {
-					lastPrompt = e.Usage.PromptTokens
+			lastEstimate = stats.EstimatedTokens
+			if stats.Compacted {
+				r.publish("context.compacted", "", map[string]any{
+					"agent_id": r.cfg.AgentID, "step": step, "omitted_groups": stats.OmittedGroups,
+					"estimated_tokens": stats.EstimatedTokens, "low_tokens": stats.LowTokens,
+				})
+			}
+			err = r.cfg.Client.Stream(ctx, r.cfg.Model, llm.Request{
+				Messages:    prepared,
+				Tools:       reqTools,
+				Effort:      r.cfg.Effort,
+				Temperature: r.cfg.Temperature,
+			}, func(e llm.Event) error {
+				if firstTokenAt.IsZero() && (e.Type == llm.EventText || e.Type == llm.EventReason || e.Type == llm.EventTool) {
+					firstTokenAt = time.Now()
 				}
+				switch e.Type {
+				case llm.EventText:
+					content.WriteString(e.Text)
+					r.publish("assistant.delta", e.Text, map[string]any{"agent_id": r.cfg.AgentID, "step": step})
+				case llm.EventReason:
+					reasoning.WriteString(e.Text)
+					r.publish("assistant.reasoning", e.Text, map[string]any{"agent_id": r.cfg.AgentID, "step": step})
+				case llm.EventTool:
+					calls = append(calls, e.ToolCall)
+				case llm.EventUsage:
+					stepUsage.Add(e.Usage)
+					if e.Usage.PromptTokens > 0 {
+						lastPrompt = e.Usage.PromptTokens
+					}
+				}
+				return nil
+			})
+			if err != nil && attempt == 0 && contextRebuilds == 0 && isContextRebuildable(err) && ctx.Err() == nil {
+				contextRebuilds++
+				retryReason = "context_rebuild"
+				r.publish("context.rebuild", err.Error(), map[string]any{"agent_id": r.cfg.AgentID, "step": step})
+				continue
 			}
-			return nil
-		})
+			if err != nil && attempt > 0 && isContextRebuildable(err) {
+				err = fmt.Errorf("context rebuild failed after one corrected request: %w", err)
+			}
+			break
+		}
 		total.Add(stepUsage)
 		outcome := "ok"
 		if err != nil {
@@ -169,7 +206,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			Step: step, RequestID: requestID, Effort: r.cfg.Effort,
 			Profile: r.cfg.ProfileName, ProfileVersion: r.cfg.ProfileVersion,
 			StartedAt: stepStarted, DurationMS: time.Since(stepStarted).Milliseconds(), FirstTokenMS: firstMS,
-			Outcome: outcome, RetryReason: r.cfg.RetryReason, ParentStep: parentStep,
+			Outcome: outcome, RetryReason: retryReason, ParentStep: parentStep,
 			TransportRetries: stepUsage.TransportRetries,
 			InputTokens:      stepUsage.PromptTokens, OutputTokens: stepUsage.CompletionTokens,
 			CachedTokens: stepUsage.CachedTokens, ReasoningTokens: stepUsage.ReasoningTokens,
@@ -233,7 +270,11 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 				duplicates++
 			}
 			if res.err == nil && !res.duplicate {
-				madeProgress = true
+				digest := res.call.Name + "\x00" + res.text
+				if !seenEvidence[digest] {
+					seenEvidence[digest] = true
+					madeProgress = true
+				}
 			}
 			var scopeErr *tools.ScopeError
 			if errors.As(res.err, &scopeErr) {
@@ -269,6 +310,10 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		}
 		if r.cfg.StopAfterTools != nil && r.cfg.StopAfterTools(added) {
 			return Result{Messages: added, Usage: total, Records: records, Spans: spans, LastPromptTokens: lastPrompt}, nil
+		}
+		if tree := worktreeDigest(ctx, r.cfg.Cwd); tree != "" && tree != lastTree {
+			madeProgress = true
+			lastTree = tree
 		}
 		if scopeErrors >= 3 {
 			err := &ScopeBlockedError{Count: scopeErrors, Last: lastScopeError}
@@ -349,6 +394,14 @@ func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, see
 		call := calls[i]
 		r.publish("tool.started", "", map[string]any{"agent_id": r.cfg.AgentID, "call": call, "batch_id": batchID})
 		text, err, span := r.runTool(ctx, call, step, requestID)
+		var mismatch *tools.EditMismatchError
+		if errors.As(err, &mismatch) {
+			key := mismatch.Path + "\x00" + mismatch.Version
+			r.editMismatches[key]++
+			if r.editMismatches[key] >= 2 {
+				err = fmt.Errorf("%w; edit_file failed %d times for file version %s without new content; do not retry the same old_string: call read_file for the hinted range or use write_file to replace the file", err, r.editMismatches[key], mismatch.Version)
+			}
+		}
 		out[i] = toolOutcome{call: call, text: text, err: err, batchID: batchID, span: span}
 	}
 	runParallel := func(indexes []int) {

@@ -17,6 +17,7 @@ import (
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/harness"
 	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
@@ -64,6 +65,8 @@ func run() error {
 		return boardCmd(cwd, args)
 	case "metrics":
 		return metricsCmd(cwd, args)
+	case "bench":
+		return benchCmd(args)
 	case "serve":
 		return serveCmd(args)
 	case "tui":
@@ -371,6 +374,55 @@ func metricsCmd(cwd string, args []string) error {
 	return nil
 }
 
+func benchCmd(args []string) error {
+	if len(args) == 0 || args[0] != "report" {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
+	}
+	input, output := "", ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--input", "-i":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s needs a path", args[i])
+			}
+			i++
+			input = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s needs a path", args[i])
+			}
+			i++
+			output = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave bench report --input observations.json [--out report.md]")
+			return nil
+		default:
+			return fmt.Errorf("unknown bench option %q", args[i])
+		}
+	}
+	if input == "" {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
+	}
+	data, err := os.ReadFile(input)
+	if err != nil {
+		return err
+	}
+	observations, err := harness.LoadObservations(data)
+	if err != nil {
+		return err
+	}
+	markdown := harness.Markdown(harness.Analyze(observations))
+	if output != "" {
+		if err := os.WriteFile(output, []byte(markdown), 0o600); err != nil {
+			return err
+		}
+		fmt.Println("wrote", output)
+		return nil
+	}
+	fmt.Print(markdown)
+	return nil
+}
+
 func sessionsCmd() error {
 	st, err := store.Open("")
 	if err != nil {
@@ -493,6 +545,7 @@ Usage:
   conclave board audit [--repair]  report or repair Board state without approving results
   conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
   conclave metrics export [--db path] [--out file]  export anonymized timing/token metrics
+  conclave bench report --input file [--out file]   summarize A/B experiment observations
   conclave version
 
 Environment:

@@ -2,6 +2,8 @@ package board
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -53,19 +55,56 @@ type Status struct {
 }
 
 type Runner struct {
-	deps         Deps
-	mu           sync.Mutex
-	run          bool
-	active       map[string]int
-	providers    map[string]int
-	cancel       context.CancelFunc
-	waiting      string
-	lastError    string
-	waitingSince time.Time
+	deps          Deps
+	mu            sync.Mutex
+	run           bool
+	active        map[string]int
+	providers     map[string]int
+	cancel        context.CancelFunc
+	waiting       string
+	lastError     string
+	waitingSince  time.Time
+	dispatchHolds int
+	wake          chan struct{}
 }
 
 func New(d Deps) *Runner {
-	return &Runner{deps: d, active: map[string]int{}, providers: map[string]int{}}
+	return &Runner{deps: d, active: map[string]int{}, providers: map[string]int{}, wake: make(chan struct{}, 1)}
+}
+
+// Wake asks the scheduler to attempt dispatch immediately instead of waiting
+// for its slow reconciliation tick. It is safe to call at any time.
+func (r *Runner) Wake() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// HoldDispatch temporarily prevents new claims while a review decision and its
+// integration merge are applied. Running workers keep running. The returned
+// function releases the hold exactly once and wakes the scheduler.
+func (r *Runner) HoldDispatch() func() {
+	r.mu.Lock()
+	r.dispatchHolds++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			if r.dispatchHolds > 0 {
+				r.dispatchHolds--
+			}
+			r.mu.Unlock()
+			r.Wake()
+		})
+	}
+}
+
+func (r *Runner) dispatchHeld() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dispatchHolds > 0
 }
 
 func (r *Runner) Start(ctx context.Context) error {
@@ -82,6 +121,10 @@ func (r *Runner) Start(ctx context.Context) error {
 	r.cancel = cancel
 	r.waiting, r.lastError = "", ""
 	r.waitingSince = time.Time{}
+	select {
+	case <-r.wake:
+	default:
+	}
 	r.mu.Unlock()
 	r.deps.Tracker.SetQueueRunning(context.Background(), true)
 	r.publish("queue.changed", "queue started")
@@ -189,6 +232,12 @@ func (r *Runner) loop(ctx context.Context) {
 		r.mu.Unlock()
 		r.setWaiting("")
 	}()
+	var events <-chan domain.Event
+	if r.deps.Bus != nil {
+		ch, unsubscribe := r.deps.Bus.Subscribe()
+		defer unsubscribe()
+		events = ch
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -196,15 +245,44 @@ func (r *Runner) loop(ctx context.Context) {
 		if r.tryDispatch(ctx) {
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.wake:
+				break wait
+			case ev, ok := <-events:
+				if !ok {
+					events = nil
+					continue
+				}
+				if queueWakeEvent(ev.Type) {
+					break wait
+				}
+			case <-time.After(10 * time.Second):
+				break wait
+			}
 		}
 	}
 }
 
+func queueWakeEvent(typ string) bool {
+	switch typ {
+	case "board.changed", "queue.changed", "task.finished", "plan.approved",
+		"run.phase_changed", "question.answered", "merge.completed",
+		"merge.conflict", "branch.reviewed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *Runner) tryDispatch(ctx context.Context) bool {
+	if r.dispatchHeld() {
+		r.setWaiting("review decisions and integration merge in progress")
+		return false
+	}
 	scope := r.deps.ClaimScope
 	if scope == "" {
 		scope = tracker.ProjectScope
@@ -311,6 +389,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	defer func() {
 		r.removeActive(w.ID, provider)
 		r.publish("queue.changed", "task finished: "+task.ID)
+		r.Wake()
 	}()
 	active, err := r.deps.Tracker.TransitionAt(ctx, task.ID, task.Revision, tracker.StatusInProgress, w.ID, "")
 	if err != nil || active.Status != tracker.StatusInProgress || active.Attempts != task.Attempts || active.ClaimOwner != w.ID {
@@ -355,12 +434,14 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	}
 	var base, branch, dir string
 	var history []domain.Message
+	var previousVerifyDigest, previousVerifySummary string
 	checkpoint, resumed := loadTaskCheckpoint(ctx, r.deps.Cwd, boardDir, task.ID)
 	if !resumed && taskCheckpointExists(boardDir, task.ID) {
 		r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "ignored checkpoint because its worktree or repository path is outside this workspace")
 	}
 	if resumed {
 		dir, branch, base = checkpoint.Dir, checkpoint.Branch, checkpoint.Base
+		previousVerifyDigest, previousVerifySummary = checkpoint.VerifyDigest, checkpoint.VerifySummary
 		history = repairCheckpointMessages(checkpoint.Messages)
 		if len(history) == 0 {
 			history = []domain.Message{initial}
@@ -436,7 +517,11 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	}
 	outcome.Branch = branch
 	r.publish("board.changed", "task started: "+task.ID)
-	cp := &taskCheckpoint{TaskID: task.ID, RepoDir: repoDir, Branch: branch, Dir: dir, Base: base, Messages: append([]domain.Message(nil), history...)}
+	cp := &taskCheckpoint{
+		TaskID: task.ID, RepoDir: repoDir, Branch: branch, Dir: dir, Base: base,
+		Messages:     append([]domain.Message(nil), history...),
+		VerifyDigest: previousVerifyDigest, VerifySummary: previousVerifySummary,
+	}
 	r.saveCheckpoint(boardDir, cp, runID, attempt.ID, agentID)
 	rt := agent.New(agent.Config{
 		AgentID: agentID, SessionID: task.OriginSessionID, RunID: runID, AttemptID: attempt.ID, Pool: "board", TaskID: task.ID,
@@ -540,8 +625,19 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		outcome.VerifyStatus, outcome.VerifyOutput = vres.Status, vtext
 		if !vres.OK() {
 			r.deps.Tracker.Log(context.Background(), task.ID, attempt.ID, "warn", "error", vtext)
-			r.appendCheckpointFeedback(boardDir, cp, "Deterministic verification failed. Fix these failures in the next attempt:\n"+vtext)
 			firstLine := strings.SplitN(vtext, "\n", 2)[0]
+			digest := verificationDigest(taskCtx, gitx.Repo{Dir: dir}, base)
+			if cp != nil && cp.VerifyDigest != "" && cp.VerifyDigest == digest && cp.VerifySummary == firstLine {
+				outcome.To = tracker.StatusBlocked
+				outcome.Summary = "verification failed again without new changes: " + firstLine + "; inspect the diagnostics and change the approach before retrying"
+				outcome.RetryReason = "verification_unchanged"
+				r.finalize(outcome)
+				return
+			}
+			if cp != nil {
+				cp.VerifyDigest, cp.VerifySummary = digest, firstLine
+				r.appendCheckpointFeedback(boardDir, cp, "Deterministic verification failed. Only the current diagnostics and changed code matter; do not repeat an unchanged retry.\n"+vtext+"\nChanged files: "+strings.Join(verificationFiles(taskCtx, gitx.Repo{Dir: dir}, base), ", "))
+			}
 			fail(fmt.Errorf("verification failed: %s", firstLine))
 			return
 		}
@@ -701,10 +797,14 @@ func (r *Runner) fail(ctx context.Context, o tracker.Outcome, err error) {
 	switch {
 	case ctx.Err() != nil:
 		o.Cancelled, o.Summary, o.RetryReason = true, "cancelled", "cancelled"
+	case errors.Is(err, agent.ErrContextBudget):
+		o.To, o.Summary, o.RetryReason = tracker.StatusBlocked, "context budget cannot fit mandatory task input: "+err.Error(), "context_budget"
 	case errors.As(err, &scopeBlocked) && o.AttemptNo < 2:
 		o.Summary, o.RetryReason = "write_scope violation; retrying once from checkpoint with scope guidance", "write_scope"
 	case errors.As(err, &scopeBlocked) || errors.As(err, &scopeErr):
 		o.To, o.Summary, o.RetryReason = tracker.StatusBlocked, "blocked by write_scope/read-only restriction: "+err.Error(), "write_scope"
+	case llm.IsTransient(err):
+		o.To, o.Summary, o.RetryReason = tracker.StatusBlocked, "provider temporarily unavailable after per-request retries: "+err.Error(), "transient"
 	case o.AttemptNo <= maxTaskRetries:
 		o.Summary = fmt.Sprintf("attempt %d/%d failed: %s; retrying from checkpoint", o.AttemptNo, maxTaskRetries+1, err.Error())
 		o.RetryReason = retryReason(err)
@@ -712,6 +812,32 @@ func (r *Runner) fail(ctx context.Context, o tracker.Outcome, err error) {
 		o.To, o.Summary, o.RetryReason = tracker.StatusBacklog, fmt.Sprintf("failed after %d attempts: %s", o.AttemptNo, err.Error()), retryReason(err)
 	}
 	r.finalize(o)
+}
+
+func verificationDigest(ctx context.Context, repo gitx.Repo, base string) string {
+	h := sha256.New()
+	if diff, err := repo.Diff(ctx, base); err == nil {
+		h.Write([]byte(diff))
+	}
+	if status, err := repo.StatusPorcelain(ctx); err == nil {
+		h.Write([]byte{0})
+		h.Write([]byte(status))
+	}
+	if untracked, err := repo.Untracked(ctx); err == nil {
+		h.Write([]byte{0})
+		h.Write([]byte(strings.Join(untracked, "\n")))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func verificationFiles(ctx context.Context, repo gitx.Repo, base string) []string {
+	files, _ := repo.ChangedFrom(ctx, base)
+	untracked, _ := repo.Untracked(ctx)
+	files = append(files, untracked...)
+	if len(files) == 0 {
+		return []string{"(none)"}
+	}
+	return files
 }
 
 func retryReason(err error) string {

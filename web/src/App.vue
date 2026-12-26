@@ -11,7 +11,7 @@ import ModelStatus from './components/ModelStatus.vue'
 import { api, connectGlobalEvents } from './api'
 import {
   bindProject, closeWorkspace, newSession, openSession, openWorkspace, switchModel,
-  openLogs, refreshBoard, store, switchEffort, toast,
+  openLogs, refreshBoard, retryStaleResources, store, switchEffort, toast,
 } from './store'
 
 const ChatView = defineAsyncComponent(() => import('./components/ChatView.vue'))
@@ -108,6 +108,7 @@ watch(menuOpen, open => {
 
 const session = computed(() => store.state?.session)
 const projectBinding = computed(() => store.workspace?.project_binding || null)
+const staleResources = computed(() => Object.entries(store.stale || {}).filter(([, value]) => value).map(([key]) => key))
 function linkWorkspaceProject(projectId) { bindProject(projectId, false) }
 function createWorkspaceProject() { bindProject('', true) }
 const isConclave = computed(() => session.value?.mode === 'conclave')
@@ -487,6 +488,11 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
           <p>{{ projectBinding.message }}</p>
         </div>
         <button class="btn primary" @click="store.projectBindingOpen = true">Review projects</button>
+      </div>
+      <div v-if="staleResources.length" class="stale-banner" role="status">
+        <TriangleAlert/>
+        <span>Some data may be out of date: {{ staleResources.join(', ') }}.</span>
+        <button class="btn small" @click="retryStaleResources">Refresh</button>
       </div>
 
       <div class="content">

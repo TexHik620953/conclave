@@ -176,6 +176,39 @@ profiles:
 	runBrowser(t, env, "chat", root)
 }
 
+func TestW2Browser(t *testing.T) {
+	root, env := browserRoot(t)
+	project := filepath.Join(root, "W2 Project")
+	if _, err := config.EnsureSeed(project); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	now := time.Now()
+	messages := make([]domain.Message, 0, 120)
+	for i := 0; i < 120; i++ {
+		role := domain.RoleUser
+		if i%2 == 1 {
+			role = domain.RoleAssistant
+		}
+		messages = append(messages, domain.Message{ID: fmt.Sprintf("m%03d", i), Role: role, Content: fmt.Sprintf("Message %d", i), CreatedAt: now})
+	}
+	session := &domain.Session{
+		ID: "ses_w2", Title: "Paged transcript", Cwd: project, Mode: domain.ModeBuild,
+		Model: "fake/model", Effort: "medium", Messages: messages, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.SaveSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "w2", project)
+}
+
 func TestSettingsBrowser(t *testing.T) {
 	root, env := browserRoot(t)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

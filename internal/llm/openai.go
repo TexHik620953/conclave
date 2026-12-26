@@ -145,10 +145,8 @@ func (o *OpenAI) Stream(ctx context.Context, model Model, req Request, sink func
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 800 * time.Millisecond):
+			if err := retrySleep(ctx, retryDelay(attempt, retryAfterOf(lastErr))); err != nil {
+				return err
 			}
 		}
 		emitted := false
@@ -187,8 +185,9 @@ func (o *OpenAI) Stream(ctx context.Context, model Model, req Request, sink func
 }
 
 type httpError struct {
-	Status int
-	Body   string
+	Status     int
+	Body       string
+	RetryAfter time.Duration
 }
 
 func (e httpError) Error() string {
@@ -360,7 +359,7 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, trans
 		if resp.StatusCode == 401 || resp.StatusCode == 403 {
 			return fmt.Errorf("provider authentication failed (HTTP %d): %s — check the API key and that it is exported before starting conclave", resp.StatusCode, body)
 		}
-		return httpError{Status: resp.StatusCode, Body: body}
+		return httpError{Status: resp.StatusCode, Body: body, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 
 	type callState struct {

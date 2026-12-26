@@ -23,7 +23,13 @@ Ollama (`qwen3.5:9b`) is always present in `providers` but is not selected as
 the default profile. Existing explicit provider/profile settings are not
 replaced when opening a workspace. Models and worker retry models must advertise
 `capabilities.tools: true`; otherwise Reconcile reports the worker unavailable
-before a task is claimed.
+before a task is claimed. Runtime compacts history before every model request at
+75%/50% of available input, repairs incomplete tool groups, and blocks unchanged
+verification retries. Writing workers with shell access get `go_check` for
+gofmt/diagnostics/compact diff; read-only roles can use `read_symbol`.
+Completed branches can be reviewed early while unrelated workers continue;
+decisions are merged sequentially and dependent task bases are refreshed before
+they are dispatched. The queue wakes on Board events with a slow fallback poll.
 
 Timing and token metrics are available as anonymized JSON with
 `conclave metrics export [--db path] [--out file]` (or Web

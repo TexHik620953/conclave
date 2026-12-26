@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
@@ -38,6 +39,42 @@ func TestStreamTermination(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+func TestRetryAfterHeaderAndJitterDelay(t *testing.T) {
+	if got := parseRetryAfter("2", time.Now()); got != 2*time.Second {
+		t.Fatalf("seconds retry-after = %s", got)
+	}
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if got := parseRetryAfter(now.Add(3*time.Second).Format(http.TimeFormat), now); got != 3*time.Second {
+		t.Fatalf("date retry-after = %s", got)
+	}
+	oldSleep, oldJitter := retrySleep, retryJitter
+	defer func() { retrySleep, retryJitter = oldSleep, oldJitter }()
+	var slept []time.Duration
+	retrySleep = func(ctx context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	retryJitter = func() time.Duration { return 77 * time.Millisecond }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "slow down", http.StatusTooManyRequests)
+			return
+		}
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	defer srv.Close()
+	got, err := Collect(context.Background(), NewOpenAI(config.Provider{BaseURL: srv.URL}), Model{ID: "m"}, Request{})
+	if err != nil || got.Content != "ok" || len(slept) != 1 || slept[0] != time.Second {
+		t.Fatalf("result=%#v err=%v slept=%v", got, err, slept)
+	}
+	if d := retryDelay(1, 0); d < 577*time.Millisecond || d > 600*time.Millisecond {
+		t.Fatalf("jittered delay = %s", d)
 	}
 }
 

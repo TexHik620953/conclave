@@ -38,7 +38,7 @@ func TestRuntimeRecordsRequestAndSafeToolMetrics(t *testing.T) {
 	rt := New(Config{
 		AgentID: "test", SessionID: "ses_metrics", RunID: "run_metrics", AttemptID: "att_metrics", Pool: "pool-1",
 		ProfileName: "default", ProfileVersion: "pv-1", RetryReason: "attempt_failed",
-		Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000}, Effort: "medium",
+		Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000}, Effort: "medium",
 		Client: &fakeClient{}, System: "test", Cwd: dir, Mode: domain.ModeBuild, Tools: tools.Builtins(),
 	})
 	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "write"}})
@@ -73,7 +73,7 @@ func TestRuntimeRecordsRequestAndSafeToolMetrics(t *testing.T) {
 func TestRuntimeExecutesToolLoop(t *testing.T) {
 	dir := t.TempDir()
 	rt := New(Config{
-		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000},
 		Client: &fakeClient{}, System: "test", Cwd: dir, Mode: domain.ModeBuild,
 		Tools: tools.Builtins(),
 	})
@@ -177,6 +177,49 @@ func TestShellReadOnlyClassification(t *testing.T) {
 	}
 }
 
+type editFailTwiceClient struct{ calls int }
+
+func (f *editFailTwiceClient) Stream(ctx context.Context, m llm.Model, req llm.Request, sink func(llm.Event) error) error {
+	f.calls++
+	if f.calls <= 2 {
+		args := fmt.Sprintf(`{"path":"a.txt","old_string":"actual content\nmissing %d","new_string":"x"}`, f.calls)
+		_ = sink(llm.Event{Type: llm.EventTool, ToolCall: domain.ToolCall{ID: fmt.Sprintf("e%d", f.calls), Name: "edit_file", Arguments: args}})
+	} else {
+		_ = sink(llm.Event{Type: llm.EventText, Text: "done"})
+	}
+	return sink(llm.Event{Type: llm.EventDone})
+}
+
+func TestRuntimeEditMismatchSuggestsAlternativeAfterSecondFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("actual content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt := New(Config{
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000},
+		Client: &editFailTwiceClient{}, System: "test", Cwd: dir, Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 5,
+	})
+	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "edit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolMsgs []domain.Message
+	for _, m := range res.Messages {
+		if m.Role == domain.RoleTool {
+			toolMsgs = append(toolMsgs, m)
+		}
+	}
+	if len(toolMsgs) != 2 {
+		t.Fatalf("tool messages = %#v", toolMsgs)
+	}
+	if !strings.Contains(toolMsgs[0].Content, "version ") || !strings.Contains(toolMsgs[0].Content, "read_file offset=") {
+		t.Fatalf("first diagnostic = %q", toolMsgs[0].Content)
+	}
+	if !strings.Contains(toolMsgs[1].Content, "do not retry the same old_string") || !strings.Contains(toolMsgs[1].Content, "write_file") {
+		t.Fatalf("second diagnostic guidance = %q", toolMsgs[1].Content)
+	}
+}
+
 func TestAskUserWaitsWithoutToolTimeout(t *testing.T) {
 	if got := toolTimeout("ask_user"); got != 0 {
 		t.Fatalf("ask_user timeout = %s, want 0 (waits for a human or run cancellation)", got)
@@ -190,7 +233,7 @@ func TestEmptyResponseIsRetried(t *testing.T) {
 	dir := t.TempDir()
 	client := &emptyThenTextClient{}
 	rt := New(Config{
-		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000},
 		Client: client, System: "test", Cwd: dir, Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 5,
 	})
 	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "hello"}})
@@ -225,7 +268,7 @@ func (f *repeatingListClient) Stream(ctx context.Context, m llm.Model, req llm.R
 func TestRuntimeStopsRepeatedIdenticalCalls(t *testing.T) {
 	client := &repeatingListClient{}
 	rt := New(Config{
-		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000},
 		Client: client, System: "test", Cwd: t.TempDir(), Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 10,
 	})
 	_, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "go"}})
@@ -251,7 +294,7 @@ func (f *scopeLoopClient) Stream(ctx context.Context, m llm.Model, req llm.Reque
 func TestRuntimeStopsRepeatedScopeViolations(t *testing.T) {
 	client := &scopeLoopClient{}
 	rt := New(Config{
-		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 16000},
 		Client: client, System: "test", Cwd: t.TempDir(), Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 20,
 		Permissions: tools.Env{WriteScope: []string{"allowed.txt"}},
 	})

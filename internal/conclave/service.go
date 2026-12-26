@@ -33,41 +33,43 @@ import (
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 
 type Deps struct {
-	Config      *config.Config
-	Profile     config.Profile
-	ProfileName string
-	Store       *store.Store
-	Bus         *event.Bus
-	SessionID   string
-	Cwd         string
-	Client      ClientFactory
-	MCP         *mcp.Manager
-	Jobs        *jobs.Manager
-	Tasks       *tracker.Service
-	Usage       *usage.Service
-	Questions   *questions.Service
-	StartQueue  func(context.Context) error
-	PauseQueue  func()
-	QueueStatus func() QueueState
+	Config       *config.Config
+	Profile      config.Profile
+	ProfileName  string
+	Store        *store.Store
+	Bus          *event.Bus
+	SessionID    string
+	Cwd          string
+	Client       ClientFactory
+	MCP          *mcp.Manager
+	Jobs         *jobs.Manager
+	Tasks        *tracker.Service
+	Usage        *usage.Service
+	Questions    *questions.Service
+	StartQueue   func(context.Context) error
+	PauseQueue   func()
+	QueueStatus  func() QueueState
+	HoldDispatch func() func()
 }
 
 type Service struct {
-	cfg         *config.Config
-	profile     config.Profile
-	profileName string
-	store       *store.Store
-	bus         *event.Bus
-	sessionID   string
-	cwd         string
-	client      ClientFactory
-	mcp         *mcp.Manager
-	jobs        *jobs.Manager
-	tasks       *tracker.Service
-	usage       *usage.Service
-	questions   *questions.Service
-	startQueue  func(context.Context) error
-	pauseQueue  func()
-	queueStatus func() QueueState
+	cfg          *config.Config
+	profile      config.Profile
+	profileName  string
+	store        *store.Store
+	bus          *event.Bus
+	sessionID    string
+	cwd          string
+	client       ClientFactory
+	mcp          *mcp.Manager
+	jobs         *jobs.Manager
+	tasks        *tracker.Service
+	usage        *usage.Service
+	questions    *questions.Service
+	startQueue   func(context.Context) error
+	pauseQueue   func()
+	queueStatus  func() QueueState
+	holdDispatch func() func()
 
 	mu            sync.Mutex
 	run           *domain.Run
@@ -81,6 +83,8 @@ type Service struct {
 	newPool       bool
 	planSubmitted bool
 	stopTurn      bool
+	earlyReview   bool
+	earlyHold     func()
 	lastSummary   string
 	pausedSince   time.Time
 	pausedReason  string
@@ -111,7 +115,7 @@ func New(deps Deps) *Service {
 	}
 	s := &Service{
 		cfg: deps.Config, profile: deps.Profile, profileName: profileName, store: deps.Store, bus: deps.Bus,
-		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue, queueStatus: deps.QueueStatus,
+		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue, queueStatus: deps.QueueStatus, holdDispatch: deps.HoldDispatch,
 		run: &domain.Run{
 			ID: domain.NewID("run"), SessionID: deps.SessionID,
 			Phase: domain.RunPlanning, Iteration: 0,
@@ -551,6 +555,33 @@ func cleanupTaskCheckpoint(cwd, taskID string) {
 	}
 }
 
+func (s *Service) beginEarlyReview() {
+	s.mu.Lock()
+	s.earlyReview = true
+	s.earlyHold = nil
+	s.mu.Unlock()
+}
+
+func (s *Service) endEarlyReview() {
+	s.mu.Lock()
+	release := s.earlyHold
+	s.earlyHold = nil
+	s.earlyReview = false
+	s.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+// acquireDecisionHoldLocked gates new queue claims once an early branch review
+// approves a task and before its merge is applied. Running workers continue.
+func (s *Service) acquireDecisionHoldLocked() {
+	if !s.earlyReview || s.earlyHold != nil || s.holdDispatch == nil {
+		return
+	}
+	s.earlyHold = s.holdDispatch()
+}
+
 func (s *Service) ensureQueue(ctx context.Context) error {
 	if s.startQueue == nil {
 		return nil
@@ -918,6 +949,10 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 		s.mu.Unlock()
 		return fmt.Errorf("run is not initialized")
 	}
+	if s.earlyReview {
+		s.mu.Unlock()
+		return fmt.Errorf("an early branch review is in progress; submit a follow-up plan only after the current batch is terminal")
+	}
 	if run.Phase == domain.RunApproval && s.pendingPlan != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("a plan is already awaiting approval; do not submit another plan")
@@ -942,6 +977,7 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 	if err := preparePlanReplacements(run, &plan); err != nil {
 		return err
 	}
+	annotatePlanPreview(&plan, s.profile)
 	runID := run.ID
 	if s.tasks != nil {
 		var ctxText strings.Builder
@@ -1431,6 +1467,7 @@ func findCycle(tasks []domain.Task) string {
 func (s *Service) watchBatch(ctx context.Context, seq uint64) {
 	var waitingUserStart time.Time
 	var waitingUserRun string
+	earlyReviewed := map[string]struct{}{}
 	defer func() {
 		if !waitingUserStart.IsZero() {
 			s.recordInterval(waitingUserRun, "waiting_user", "questions", "", waitingUserStart, time.Now())
@@ -1512,13 +1549,53 @@ func (s *Service) watchBatch(ctx context.Context, seq uint64) {
 			}
 		}
 		terminal := len(tasks) > 0
+		reviewReady := false
 		for _, t := range tasks {
 			switch t.Status {
 			case tracker.StatusReady, tracker.StatusClaimed, tracker.StatusInProgress:
 				terminal = false
+			case tracker.StatusReview:
+				if _, tried := earlyReviewed[t.ID+"\x00"+t.Commit]; !tried {
+					reviewReady = true
+				}
 			}
 		}
 		if !terminal {
+			if reviewReady {
+				s.beginEarlyReview()
+				reviewErr := s.reviewWithMasterMode(ctx, true)
+				if reviewErr == nil {
+					if _, _, mergeErr := s.mergeApprovedTasks(ctx); mergeErr != nil {
+						reviewErr = fmt.Errorf("merge approved branch: %w", mergeErr)
+					} else if baseErr := s.setPendingTaskBases(ctx); baseErr != nil {
+						reviewErr = fmt.Errorf("update dependent task bases: %w", baseErr)
+					}
+				}
+				s.endEarlyReview()
+				if reviewErr != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if s.pauseQueue != nil {
+						s.pauseQueue()
+					}
+					s.fail("early branch review: " + reviewErr.Error())
+					return
+				}
+				for _, t := range tasks {
+					if t.Status == tracker.StatusReview {
+						earlyReviewed[t.ID+"\x00"+t.Commit] = struct{}{}
+					}
+				}
+				tasks, err = s.tasks.ByBatch(ctx, runID)
+				if err != nil {
+					s.fail("read batch: " + err.Error())
+					return
+				}
+				s.includeBatchTasks(tasks)
+				s.syncRunFromBoard(tasks)
+				continue
+			}
 			if !sleepCtx(ctx, time.Second) {
 				return
 			}
@@ -2445,14 +2522,27 @@ func (s *Service) applyOutcome(ctx context.Context, repo gitx.Repo, out struct {
 	s.publish("task.finished", "", map[string]any{"task": out.task, "error": errorString(out.err)})
 }
 
-func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
+func (s *Service) reviewWithMaster(ctx context.Context) error {
+	return s.reviewWithMasterMode(ctx, false)
+}
+
+// reviewWithMasterMode decides review tasks. In early mode it reviews completed
+// independent branches while unrelated workers keep running: phase stays
+// running, follow-up planning is disabled, and the queue holds only the brief
+// decision/merge window so dependents cannot start from a stale base.
+func (s *Service) reviewWithMasterMode(ctx context.Context, early bool) (err error) {
 	s.mu.Lock()
-	s.run.Phase = domain.RunReviewing
 	runID := s.run.ID
 	masterRef := s.MasterModel()
+	if !early {
+		s.run.Phase = domain.RunReviewing
+	}
 	s.mu.Unlock()
 	reviewedAt := time.Now()
 	reviewReason := ""
+	if early {
+		reviewReason = "early_branch"
+	}
 	defer func() {
 		if s.usage == nil {
 			return
@@ -2468,8 +2558,10 @@ func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
 			Outcome: outcome, Reason: reviewReason,
 		})
 	}()
-	s.save()
-	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunReviewing, "run_id": runID})
+	if !early {
+		s.save()
+		s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunReviewing, "run_id": runID})
+	}
 
 	client, model, err := s.client(masterRef)
 	if err != nil {
@@ -2478,8 +2570,10 @@ func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
 	// Review is intentionally tool-light: the master must make decisions from
 	// the result versions and suggestions instead of inspecting every worktree.
 	reg := tools.NewRegistry()
-	reg.Add(submitPlanTool{svc: s})
-	reg.Add(finishRunTool{svc: s})
+	if !early {
+		reg.Add(submitPlanTool{svc: s})
+		reg.Add(finishRunTool{svc: s})
+	}
 	if s.tasks != nil {
 		reg.Add(listTasksTool{tr: s.tasks})
 		reg.Add(commentTaskTool{tr: s.tasks})
@@ -2497,12 +2591,16 @@ func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
 		"- Call review_results ONCE with a decision for EVERY and ONLY task whose status is review. Use exact board_id values " +
 		"(for example TEAMRE-12) and never include a 'board=' prefix.\n" +
 		"- Approve tasks that meet every acceptance criterion and whose report shows tests/build verification. Reject tasks with concrete feedback when scope, API reuse, tests, or acceptance evidence is missing or wrong.\n" +
-		"- Never approve or reject blocked, pending, running, done or failed tasks.\n" +
-		"- After review_results: if any blocked or pending tasks remain, do NOT call finish_run or submit_plan; end your turn " +
-		"with a short note and the run will continue when dependencies finish.\n" +
-		"- If all tasks are done and the goal and acceptance criteria are met, call finish_run with a concise final summary.\n" +
-		"- If new isolated work is genuinely required, call submit_plan ONCE with the next task pool.\n" +
-		"- Do not call create_task to fix current run tasks.\n" +
+		"- Never approve or reject blocked, pending, running, done or failed tasks.\n"
+	if early {
+		reviewInstructions += "- This is an EARLY BRANCH REVIEW while other workers are still running. Decide the listed completed review tasks now; do NOT wait for unrelated tasks to finish, do NOT call finish_run, and do NOT submit a follow-up plan. Products of approved branches will be merged sequentially into the integration branch and dependent tasks will start from the updated base.\n"
+	} else {
+		reviewInstructions += "- After review_results: if any blocked or pending tasks remain, do NOT call finish_run or submit_plan; end your turn " +
+			"with a short note and the run will continue when dependencies finish.\n" +
+			"- If all tasks are done and the goal and acceptance criteria are met, call finish_run with a concise final summary.\n" +
+			"- If new isolated work is genuinely required, call submit_plan ONCE with the next task pool.\n"
+	}
+	reviewInstructions += "- Do not call create_task to fix current run tasks.\n" +
 		"- Keep tool-call arguments compact: do not include extra fields, task specs, or long prose in review_results/submit_plan."
 
 	runReview := func(reviewEffort, extra, retryReason string) (agent.Result, error) {
@@ -2568,6 +2666,9 @@ func (s *Service) reviewWithMaster(ctx context.Context) (err error) {
 	}
 	err = errors.Join(err, s.persistMessages())
 	s.save()
+	if early && err == nil {
+		s.publish("branch.reviewed", "early branch review completed", map[string]any{"run_id": runID})
+	}
 	return err
 }
 
@@ -2764,6 +2865,9 @@ func (s *Service) approveBoardTask(ctx context.Context, boardID, actor, feedback
 		return err
 	}
 	boardID = bt.ID
+	s.mu.Lock()
+	s.acquireDecisionHoldLocked()
+	s.mu.Unlock()
 	if _, err := s.tasks.TransitionAt(ctx, boardID, bt.Revision, tracker.StatusDone, actor, feedback); err != nil {
 		return err
 	}
@@ -2797,7 +2901,9 @@ func (s *Service) rejectBoardTask(ctx context.Context, boardID, actor, feedback 
 			s.run.Tasks[i].Status = domain.TaskPending
 		}
 	}
-	s.newPool = true
+	if !s.earlyReview {
+		s.newPool = true
+	}
 	s.mu.Unlock()
 	s.save()
 	return nil

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/llm"
 )
@@ -22,6 +23,7 @@ type Server struct {
 	workspaces map[string]*workspace
 	registry   *workspaceRegistry
 	global     *event.Bus
+	generation string
 	logMu      sync.Mutex
 	logs       []string
 	openaiMu   sync.Mutex
@@ -39,10 +41,62 @@ type workspace struct {
 
 	agentMu sync.Mutex
 	agents  map[string]*AgentInfo
+
+	revMu     sync.Mutex
+	revisions map[string]int64
 }
 
 func NewServer() *Server {
-	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), logs: []string{}}
+	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), logs: []string{}}
+}
+
+func (ws *workspace) noteEvent(ev domain.Event) {
+	ws.revMu.Lock()
+	defer ws.revMu.Unlock()
+	if ws.revisions == nil {
+		ws.revisions = map[string]int64{}
+	}
+	inc := func(name string) { ws.revisions[name]++ }
+	inc("state")
+	typ := ev.Type
+	switch {
+	case typ == "question.created" || typ == "question.updated" || typ == "question.answered" ||
+		typ == "question.deleted" || typ == "question.escalated":
+		inc("questions")
+	case typ == "usage.updated" || typ == "workspace.finished" || typ == "task.finished" ||
+		typ == "queue.changed" || typ == "board.changed" || typ == "run.phase_changed":
+		inc("usage")
+	}
+	switch {
+	case typ == "board.changed" || typ == "task.finished" || typ == "queue.changed" ||
+		typ == "plan.approved" || typ == "plan.ready" || typ == "merge.completed" ||
+		typ == "merge.conflict" || typ == "run.phase_changed" || typ == "branch.reviewed":
+		inc("board")
+	}
+	switch {
+	case typ == "agent.started" || typ == "agent.finished" || typ == "agent.error" ||
+		typ == "agent.cancelled" || typ == "assistant.started" || typ == "assistant.completed" ||
+		typ == "tool.started" || typ == "tool.completed" || typ == "tool.failed" ||
+		typ == "usage.updated" || typ == "queue.changed" || typ == "task.finished":
+		inc("agents")
+	}
+	switch {
+	case typ == "assistant.started" || typ == "assistant.delta" || typ == "assistant.reasoning" ||
+		typ == "assistant.completed" || typ == "tool.started" || typ == "tool.completed" ||
+		typ == "tool.failed" || typ == "workspace.finished" || typ == "session.error" ||
+		typ == "agent.finished" || typ == "agent.error":
+		inc("transcript")
+	}
+}
+
+func (ws *workspace) portfolio() map[string]int64 {
+	ws.revMu.Lock()
+	defer ws.revMu.Unlock()
+	out := map[string]int64{"state": 1, "board": 1, "questions": 1, "usage": 1, "agents": 1, "transcript": 1}
+	for key, value := range ws.revisions {
+		out[key] = value + 1
+	}
+	return out
 }
 
 func (s *Server) Handler() http.Handler {
@@ -54,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workspace", s.deleteWorkspace)
 	mux.HandleFunc("/api/workspaces", s.workspacesList)
 	mux.HandleFunc("/api/state", s.state)
+	mux.HandleFunc("/api/transcript", s.transcript)
 	mux.HandleFunc("/api/message", s.message)
 	mux.HandleFunc("/api/chat/revert", s.revert)
 	mux.HandleFunc("/api/chat/fork", s.fork)
