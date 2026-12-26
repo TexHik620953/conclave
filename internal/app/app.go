@@ -183,13 +183,37 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 	}
 	a.ensureConclave()
 	_ = tr.RefreshAllDependencyBlockers(context.Background())
-	recovered, _ := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
+	recovered, err := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
+	if err != nil {
+		st.Close()
+		return nil, fmt.Errorf("recover interrupted tasks: %w", err)
+	}
 	if recovered > 0 {
 		bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
 	}
 	if recovered > 0 || tr.QueueRunning(ctx) {
-		_ = a.queue.Start(context.Background())
+		_ = a.StartQueue(context.Background())
 	}
+	if a.concl != nil {
+		state := a.concl.Reconcile(ctx)
+		if state.Code == "restart" {
+			if err := a.concl.Resume(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+				bus.Publish(domain.Event{Time: time.Now(), Type: "run.error", Text: "cannot resume after restart: " + err.Error()})
+			}
+		}
+	}
+	questionsCh, unsubQuestions := bus.Subscribe()
+	go func() {
+		defer unsubQuestions()
+		for ev := range questionsCh {
+			if ev.Type != "question.answered" && ev.Type != "question.deleted" {
+				continue
+			}
+			if svc := a.Conclave(); svc != nil {
+				_ = svc.Wake(context.Background())
+			}
+		}
+	}()
 	return a, nil
 }
 
@@ -214,6 +238,11 @@ func (a *App) Cwd() string                   { return a.cwd }
 func (a *App) Tracker() *tracker.Service     { return a.track }
 func (a *App) Usage() *usage.Service         { return a.usage }
 func (a *App) Questions() *questions.Service { return a.questions }
+
+// Run returns a saved Team run regardless of the currently active conversation.
+func (a *App) Run(ctx context.Context, id string) (*domain.Run, error) {
+	return a.store.LoadRun(ctx, id)
+}
 
 func (a *App) ProfileConfig() config.Profile {
 	a.mu.Lock()
@@ -561,7 +590,7 @@ func (a *App) ensureConclave() {
 	a.conclKey = key
 	a.concl = conclave.New(conclave.Deps{
 		Config: a.cfg, Profile: a.profile, Store: a.store, Bus: a.bus,
-		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() },
+		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() }, QueueStatus: a.queueState,
 	})
 }
 
@@ -1287,7 +1316,26 @@ func (a *App) Queue() *board.Runner {
 }
 
 func (a *App) StartQueue(ctx context.Context) error {
-	return a.Queue().Start(ctx)
+	err := a.Queue().Start(ctx)
+	if errors.Is(err, domain.ErrAlreadyRunning) {
+		return nil
+	}
+	return err
+}
+
+func (a *App) queueState() conclave.QueueState {
+	a.mu.Lock()
+	q := a.queue
+	a.mu.Unlock()
+	if q == nil {
+		return conclave.QueueState{}
+	}
+	st := q.Status()
+	return conclave.QueueState{
+		Running: st.Running, Active: st.Active,
+		Workers: maps.Clone(st.Workers), Providers: maps.Clone(st.Providers),
+		Waiting: st.Waiting, LastError: st.LastError, Since: st.Since,
+	}
 }
 
 func (a *App) PauseQueue() {

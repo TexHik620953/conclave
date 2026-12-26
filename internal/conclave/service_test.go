@@ -195,13 +195,21 @@ func TestValidatePlanRequiresOrderingAndQA(t *testing.T) {
 
 func TestCompleteBatchReleasesRunningState(t *testing.T) {
 	svc := New(Deps{SessionID: "ses_test"})
+	svc.run.Tasks = []domain.Task{{ID: "T-1", Status: domain.TaskDone}}
 	svc.mu.Lock()
 	svc.running = true
 	svc.run.Phase = domain.RunReviewing
 	svc.mu.Unlock()
-	svc.completeBatch("done")
+	if err := svc.completeBatch("done"); err != nil {
+		t.Fatal(err)
+	}
 	snap := svc.Snapshot()
 	if snap.Running || snap.Busy || snap.Run.Phase != domain.RunCompleted {
 		t.Fatalf("completed run still active: running=%v busy=%v phase=%s", snap.Running, snap.Busy, snap.Run.Phase)
+	}
+	review := New(Deps{SessionID: "ses_test"})
+	review.run.Tasks = []domain.Task{{ID: "T-1", Status: domain.TaskReview}}
+	if err := review.completeBatch("done"); err == nil || review.Snapshot().Run.Phase == domain.RunCompleted {
+		t.Fatal("completeBatch must not approve Review tasks implicitly")
 	}
 }

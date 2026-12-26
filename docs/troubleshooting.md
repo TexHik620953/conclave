@@ -228,6 +228,20 @@ Only **Ready** tasks are claimable. Check:
 - dependencies are Done;
 - the queue is running.
 
+## Queue is waiting or a Team run paused with a model error
+
+`GET /api/board` includes queue `waiting`, `last_error`, `providers` and
+`since`. A missing or invalid model is reported before a task attempt is
+claimed, so the attempt count does not grow. Fix the model/profile in Settings
+and press **Resume run** (or **Start queue**); the old error remains in the
+conversation history but no longer blocks the next turn. A second **Start
+queue** or **Resume run** while the same watcher is active is treated as an
+already-running no-op rather than an error.
+
+After a server restart an active Team run is reconciled automatically once:
+recovered ready tasks continue without another POST. An intentionally paused
+run stays paused until you press **Resume run**.
+
 ## Cannot delete a task
 
 Tasks in `claimed` or `in_progress` cannot be deleted. Stop the queue or wait for
@@ -255,6 +269,38 @@ If the server process was terminated:
 1. restart it;
 2. reload the browser;
 3. if a run was active, use **Resume run** or retry the interrupted task.
+
+## Board state needs inspection
+
+Board transitions and attempt finalization are transactional. If a previous
+process stopped during a Git commit, recovery checks the worktree branch, parent
+SHA and `Conclave-Attempt` trailer before publishing `review`; an unrelated or
+moved HEAD is moved to `blocked` with the worktree path instead of being
+retried. Inspect and repair that worktree manually before moving the task.
+
+To report inconsistent legacy records without changing the database:
+
+```bash
+conclave board audit
+```
+
+After a backup, apply the confirmed migration and recovery (stale pending
+results are closed, never approved):
+
+```bash
+conclave board audit --repair
+```
+
+Unowned Review tasks from older workers are never adopted implicitly. Attach
+only unowned Review tasks to a specific run explicitly:
+
+```bash
+conclave board adopt <run_id>
+```
+
+Cancellation through `/api/board/transition` accepts an optional `reason`.
+A cancelled task without a reason or a completed replacement keeps `finish_run`
+blocked so a required task cannot disappear silently.
 
 ## Server was terminated externally
 

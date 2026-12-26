@@ -298,9 +298,9 @@ type reviewDecision struct {
 	Feedback string `json:"feedback"`
 }
 
-// normalizeReviewDecisions tolerates malformed multi-object output such as a
-// feedback-only continuation object and duplicate decisions for the same task.
-func normalizeReviewDecisions(decisions []reviewDecision) []reviewDecision {
+// normalizeReviewDecisions merges feedback-only continuation fragments and
+// repeated identical decisions, but rejects conflicting verdicts atomically.
+func normalizeReviewDecisions(decisions []reviewDecision) ([]reviewDecision, error) {
 	var out []reviewDecision
 	index := map[string]int{}
 	for _, d := range decisions {
@@ -320,7 +320,10 @@ func normalizeReviewDecisions(decisions []reviewDecision) []reviewDecision {
 			continue
 		}
 		if i, ok := index[d.TaskID]; ok {
-			if strings.EqualFold(out[i].Verdict, d.Verdict) && strings.TrimSpace(d.Feedback) != "" {
+			if !strings.EqualFold(out[i].Verdict, d.Verdict) {
+				return nil, fmt.Errorf("conflicting verdicts for task %s: %q and %q", d.TaskID, out[i].Verdict, d.Verdict)
+			}
+			if strings.TrimSpace(d.Feedback) != "" {
 				if strings.TrimSpace(out[i].Feedback) == "" {
 					out[i].Feedback = d.Feedback
 				} else {
@@ -332,7 +335,7 @@ func normalizeReviewDecisions(decisions []reviewDecision) []reviewDecision {
 		index[d.TaskID] = len(out)
 		out = append(out, d)
 	}
-	return out
+	return out, nil
 }
 
 func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
@@ -342,13 +345,33 @@ func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.Raw
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", err
 	}
-	in.Decisions = normalizeReviewDecisions(in.Decisions)
+	decisions, err := normalizeReviewDecisions(in.Decisions)
+	if err != nil {
+		return "", err
+	}
+	in.Decisions = decisions
 	if len(in.Decisions) == 0 {
 		return "", fmt.Errorf("decisions are empty")
 	}
+	actor := actor(env)
+	// Validate every target before applying anything so one bad item cannot
+	// leave a partially reviewed batch.
+	var invalid []string
+	for _, d := range in.Decisions {
+		verdict := strings.ToLower(strings.TrimSpace(d.Verdict))
+		if verdict != "approve" && verdict != "approved" && verdict != "reject" && verdict != "rejected" {
+			invalid = append(invalid, d.TaskID+": unknown verdict "+d.Verdict)
+			continue
+		}
+		if _, err := t.svc.reviewableBoardTask(ctx, d.TaskID); err != nil {
+			invalid = append(invalid, d.TaskID+": "+err.Error())
+		}
+	}
+	if len(invalid) > 0 {
+		return "", fmt.Errorf("no review decisions applied: %s", strings.Join(invalid, "; "))
+	}
 	var approved, rejected int
 	var failures []string
-	actor := actor(env)
 	for _, d := range in.Decisions {
 		switch strings.ToLower(strings.TrimSpace(d.Verdict)) {
 		case "approve", "approved":
@@ -363,14 +386,11 @@ func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.Raw
 			} else {
 				rejected++
 			}
-		default:
-			failures = append(failures, d.TaskID+": unknown verdict "+d.Verdict)
 		}
 	}
 	msg := fmt.Sprintf("Approved %d, rejected %d.", approved, rejected)
 	if len(failures) > 0 {
-		msg += " Errors: " + strings.Join(failures, "; ")
-		return msg, nil
+		return "", fmt.Errorf("%s Errors: %s", msg, strings.Join(failures, "; "))
 	}
 	msg += " Next: call finish_run only if all tasks are done/approved; otherwise if pending or blocked tasks remain, end your turn without more tools; call submit_plan only for new isolated work."
 	return msg, nil

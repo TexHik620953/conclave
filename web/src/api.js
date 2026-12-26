@@ -8,7 +8,9 @@ async function request(path, options = {}) {
   try { data = text ? JSON.parse(text) : null } catch { data = text }
   if (!res.ok) {
     const msg = data && data.error ? data.error : (text || res.statusText)
-    throw new Error(msg)
+    const error = new Error(msg)
+    error.status = res.status
+    throw error
   }
   if (data && Array.isArray(data.warnings) && data.warnings.length) {
     window.dispatchEvent(new CustomEvent('conclave-config-warning', { detail: data.warnings }))
@@ -82,7 +84,7 @@ export const api = {
   createTask: (id, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task }) }),
   updateTask: (id, taskId, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, task }) }),
   deleteTask: (id, taskId) => request('/api/board/task?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId), { method: 'DELETE' }),
-  transition: (id, taskId, status) => request('/api/board/transition', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, status }) }),
+  transition: (id, taskId, status, revision) => request('/api/board/transition', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, status, revision }) }),
   comment: (id, taskId, body) => request('/api/board/comment', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, body }) }),
   taskDetail: (id, taskId) => request('/api/board/task/detail?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId)),
   taskLogs: (id, taskId, attemptId) => request('/api/board/task/logs?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId) + '&attempt=' + encodeURIComponent(attemptId)),

@@ -433,20 +433,38 @@ func TestReviewRetriesOnceAfterOutputLimit(t *testing.T) {
 func TestCanFinishIgnoresCancelledSupersededTasks(t *testing.T) {
 	svc := &Service{run: &domain.Run{ID: "run_cancel", Tasks: []domain.Task{
 		{ID: "T-1", Status: domain.TaskDone},
-		{ID: "T-2", Status: domain.TaskCanceled},
+		{ID: "T-2", Status: domain.TaskCanceled, CancelReason: "superseded"},
+		{ID: "T-3", Status: domain.TaskDone, ReplacesTaskID: "T-2"},
 	}}}
 	if err := svc.canFinish(); err != nil {
 		t.Fatalf("cancelled superseded task should not block finish: %v", err)
 	}
+	svc.run.Tasks = append(svc.run.Tasks, domain.Task{ID: "T-4", Status: domain.TaskCanceled})
+	if err := svc.canFinish(); err == nil || !strings.Contains(err.Error(), "without a replacement or explicit reason") {
+		t.Fatalf("unexplained cancellation must block finish: %v", err)
+	}
+}
+
+func TestCanFinishRequiresCompletedResearch(t *testing.T) {
+	svc := &Service{run: &domain.Run{ID: "run_research", Goal: "research topic", Tasks: []domain.Task{
+		{ID: "R-1", Kind: "research", Status: domain.TaskCanceled, CancelReason: "superseded"},
+		{ID: "R-2", Kind: "work", Status: domain.TaskDone, ReplacesTaskID: "R-1"},
+	}}}
+	if err := svc.canFinish(); err == nil {
+		t.Fatal("research goal finished without a completed research task")
+	}
 }
 
 func TestNormalizeReviewDecisionsRepairsMalformedOutput(t *testing.T) {
-	got := normalizeReviewDecisions([]reviewDecision{
+	got, err := normalizeReviewDecisions([]reviewDecision{
 		{TaskID: "TEAMRE-3", Verdict: "reject"},
 		{Feedback: "missing tests"},
 		{TaskID: "TEAMRE-3", Verdict: "reject", Feedback: "also wrong format"},
 		{TaskID: "TEAMRE-4", Verdict: "approve"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 2 {
 		t.Fatalf("decisions = %#v", got)
 	}
@@ -455,5 +473,11 @@ func TestNormalizeReviewDecisionsRepairsMalformedOutput(t *testing.T) {
 	}
 	if got[1].TaskID != "TEAMRE-4" {
 		t.Fatalf("second decision = %#v", got[1])
+	}
+	if _, err := normalizeReviewDecisions([]reviewDecision{
+		{TaskID: "TEAMRE-3", Verdict: "approve"},
+		{TaskID: "TEAMRE-3", Verdict: "reject"},
+	}); err == nil {
+		t.Fatal("conflicting verdicts must reject the whole batch")
 	}
 }

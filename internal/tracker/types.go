@@ -24,48 +24,52 @@ const (
 )
 
 type Task struct {
-	ID               string     `json:"id"`
-	ProjectID        string     `json:"project_id"`
-	Number           int        `json:"number"`
-	Title            string     `json:"title"`
-	Description      string     `json:"description"`
-	Context          string     `json:"context"`
-	Requirements     []string   `json:"requirements,omitempty"`
-	Constraints      []string   `json:"constraints,omitempty"`
-	Verification     []string   `json:"verification,omitempty"`
-	OutOfScope       []string   `json:"out_of_scope,omitempty"`
-	Complexity       int        `json:"complexity"`
-	ComplexityReason string     `json:"complexity_reason,omitempty"`
-	Priority         int        `json:"priority"`
-	Status           TaskStatus `json:"status"`
-	Component        string     `json:"component,omitempty"`
-	Labels           []string   `json:"labels,omitempty"`
-	Epic             string     `json:"epic,omitempty"`
-	Kind             string     `json:"kind,omitempty"`
-	ParentID         string     `json:"parent_id,omitempty"`
-	DependsOn        []string   `json:"depends_on,omitempty"`
-	WriteScope       []string   `json:"write_scope,omitempty"`
-	Acceptance       []string   `json:"acceptance,omitempty"`
-	CreatedBy        string     `json:"created_by"`
-	OriginSessionID  string     `json:"origin_session_id,omitempty"`
-	Assignee         string     `json:"assignee,omitempty"`
-	RunID            string     `json:"run_id,omitempty"`
-	BatchID          string     `json:"batch_id,omitempty"`
-	WorkerID         string     `json:"worker_id,omitempty"`
-	Attempts         int        `json:"attempts"`
-	Branch           string     `json:"branch,omitempty"`
-	BaseCommit       string     `json:"base_commit,omitempty"`
-	Commit           string     `json:"commit,omitempty"`
-	VerifyStatus     string     `json:"verify_status,omitempty"`
-	VerifyOutput     string     `json:"verify_output,omitempty"`
-	ClaimOwner       string     `json:"claim_owner,omitempty"`
-	ClaimUntil       *time.Time `json:"claim_until,omitempty"`
-	FailureReason    string     `json:"failure_reason,omitempty"`
-	FailureAt        *time.Time `json:"failure_at,omitempty"`
-	Blockers         []Blocker  `json:"blockers,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	ReadyAt          *time.Time `json:"ready_at,omitempty"`
+	ID                 string       `json:"id"`
+	ProjectID          string       `json:"project_id"`
+	Number             int          `json:"number"`
+	Title              string       `json:"title"`
+	Description        string       `json:"description"`
+	Context            string       `json:"context"`
+	Requirements       []string     `json:"requirements,omitempty"`
+	Constraints        []string     `json:"constraints,omitempty"`
+	Verification       []string     `json:"verification,omitempty"`
+	OutOfScope         []string     `json:"out_of_scope,omitempty"`
+	Complexity         int          `json:"complexity"`
+	ComplexityReason   string       `json:"complexity_reason,omitempty"`
+	Priority           int          `json:"priority"`
+	Status             TaskStatus   `json:"status"`
+	Component          string       `json:"component,omitempty"`
+	Labels             []string     `json:"labels,omitempty"`
+	Epic               string       `json:"epic,omitempty"`
+	Kind               string       `json:"kind,omitempty"`
+	ParentID           string       `json:"parent_id,omitempty"`
+	DependsOn          []string     `json:"depends_on,omitempty"`
+	WriteScope         []string     `json:"write_scope,omitempty"`
+	Acceptance         []string     `json:"acceptance,omitempty"`
+	CreatedBy          string       `json:"created_by"`
+	OriginSessionID    string       `json:"origin_session_id,omitempty"`
+	Assignee           string       `json:"assignee,omitempty"`
+	RunID              string       `json:"run_id,omitempty"`
+	BatchID            string       `json:"batch_id,omitempty"`
+	WorkerID           string       `json:"worker_id,omitempty"`
+	Attempts           int          `json:"attempts"`
+	Revision           int64        `json:"revision"`
+	Branch             string       `json:"branch,omitempty"`
+	BaseCommit         string       `json:"base_commit,omitempty"`
+	Commit             string       `json:"commit,omitempty"`
+	VerifyStatus       string       `json:"verify_status,omitempty"`
+	VerifyOutput       string       `json:"verify_output,omitempty"`
+	ClaimOwner         string       `json:"claim_owner,omitempty"`
+	ClaimUntil         *time.Time   `json:"claim_until,omitempty"`
+	FailureReason      string       `json:"failure_reason,omitempty"`
+	FailureAt          *time.Time   `json:"failure_at,omitempty"`
+	Blockers           []Blocker    `json:"blockers,omitempty"`
+	CreatedAt          time.Time    `json:"created_at"`
+	UpdatedAt          time.Time    `json:"updated_at"`
+	ReadyAt            *time.Time   `json:"ready_at,omitempty"`
+	ReplacesTaskID     string       `json:"replaces_task_id,omitempty"`
+	CancelReason       string       `json:"cancel_reason,omitempty"`
+	AllowedTransitions []TaskStatus `json:"allowed_transitions,omitempty"`
 }
 
 type Result struct {
@@ -155,7 +159,15 @@ type CreateInput struct {
 	BatchID          string
 	WorkerID         string
 	BaseCommit       string
+	ReplacesTaskID   string
 }
+
+type ClaimScope string
+
+const ProjectScope ClaimScope = "project"
+
+// RunScope restricts the queue to tasks owned by one Team run.
+func RunScope(runID string) ClaimScope { return ClaimScope("run:" + runID) }
 
 type WorkerSlot struct {
 	ID           string

@@ -38,6 +38,17 @@ func (r Repo) Head(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
+// MatchesAttempt identifies the commit made between recording an intent
+// and saving the resulting SHA. Never infer ownership from a branch alone.
+func (r Repo) MatchesAttempt(ctx context.Context, head, parent, attempt string) (bool, error) {
+	out, err := r.git(ctx, "show", "-s", "--format=%P%n%B", head)
+	if err != nil {
+		return false, err
+	}
+	parents, message, _ := strings.Cut(out, "\n")
+	return parents == parent && strings.HasSuffix(strings.TrimSpace(message), "\n\nConclave-Attempt: "+attempt), nil
+}
+
 func (r Repo) Dirty(ctx context.Context) (bool, error) {
 	out, err := r.git(ctx, "status", "--porcelain")
 	if err != nil {

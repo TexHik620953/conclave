@@ -353,6 +353,11 @@ const turns = computed(() => {
 function isLastTurn(t) { return t === turns.value.length - 1 }
 
 const conclave = computed(() => team.value ? store.conclave : null)
+const reconcile = computed(() => team.value ? store.reconcile : null)
+function canAction(action) {
+  const allowed = reconcile.value?.allowed_actions
+  return !Array.isArray(allowed) || !allowed.length || allowed.includes(action)
+}
 const run = computed(() => conclave.value?.run)
 // After planning, the run owns recovery. Its last message may legitimately
 // be a tool result (finish_run, submit_plan, review_results).
@@ -544,7 +549,7 @@ const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave
             <b>Team coordinator</b>
             <small v-if="run.goal">{{ run.goal }}</small>
           </div>
-          <span class="conclave-phase">{{ conclave.run?.phase || 'planning' }}</span>
+          <span class="conclave-phase" role="status" aria-live="polite">{{ conclave.run?.phase || 'planning' }}</span>
         </div>
         <div v-if="plan" class="plan-box">
           <p>{{ plan.goal }}</p>
@@ -553,21 +558,22 @@ const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave
           </div>
           <p>Inspect reads files without a shell. Verify can run listed checks. Write can edit scoped files and use enabled tools. Approve only trusted projects: checks and shell commands run with your system access.</p>
         </div>
-        <div v-if="run.phase === 'completed'" class="run-outcome" role="status">
+        <div v-if="run.phase === 'completed'" class="run-outcome" role="status" aria-live="polite">
           <span v-if="run.tasks?.length">{{ taskSummary }}</span>
           <span>Integration checks: {{ run.integration_verify_status || 'not recorded' }}</span>
           <span v-if="run.integration_branch">Integration branch: <code>{{ run.integration_branch }}</code></span>
         </div>
-        <div v-else-if="run.error && ['paused', 'failed'].includes(run.phase)" class="run-outcome" role="status">{{ run.error }}</div>
+        <div v-else-if="run.error && ['paused', 'failed'].includes(run.phase)" class="run-outcome" role="status" aria-live="polite">{{ run.error }}</div>
         <div v-else-if="run.phase === 'planning' && !conclave.running" class="conclave-hint">
           The coordinator can draft tasks on the Board. Workers start after you approve the plan.
         </div>
+        <div v-if="reconcile?.reason && reconcile.reason !== run.error && !['review', 'finish', 'completed', 'cancelled'].includes(reconcile.code)" class="reconcile-note" role="status" aria-live="polite">{{ reconcile.reason }}</div>
         <div v-if="plan || conclave.running || ['paused', 'failed'].includes(run.phase)" class="banner-actions">
-          <button v-if="plan" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
-          <button v-if="conclave.running" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
-          <button v-if="conclave.run?.phase === 'paused'" class="btn" @click="conclaveAction('resume')">Resume run</button>
-          <button v-if="conclave.run?.phase === 'failed'" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry review</button>
-          <button v-if="conclave.running || conclave.run?.phase === 'paused'" class="btn ghost" @click="conclaveAction('cancel')">Cancel run</button>
+          <button v-if="plan && canAction('approve')" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
+          <button v-if="conclave.running && canAction('pause')" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
+          <button v-if="conclave.run?.phase === 'paused' && canAction('resume')" class="btn" @click="conclaveAction('resume')">Resume run</button>
+          <button v-if="conclave.run?.phase === 'failed' && canAction('retry_review')" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry review</button>
+          <button v-if="(conclave.running || conclave.run?.phase === 'paused') && canAction('cancel')" class="btn ghost" @click="conclaveAction('cancel')">Cancel run</button>
         </div>
       </div>
 

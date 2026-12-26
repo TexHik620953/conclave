@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -13,6 +14,9 @@ func NewID(prefix string) string {
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s_%s%s", prefix, time.Now().UTC().Format("20060102150405"), hex.EncodeToString(b[:]))
 }
+
+// ErrAlreadyRunning is a benign idempotent start result for queue/watchers.
+var ErrAlreadyRunning = errors.New("already running")
 
 type Mode string
 
@@ -192,44 +196,47 @@ const (
 type TaskStatus string
 
 const (
-	TaskPending  TaskStatus = "pending"
-	TaskBlocked  TaskStatus = "blocked"
-	TaskQueued   TaskStatus = "queued"
-	TaskRunning  TaskStatus = "running"
-	TaskReview   TaskStatus = "review"
-	TaskDone     TaskStatus = "done"
-	TaskFailed   TaskStatus = "failed"
-	TaskCanceled TaskStatus = "cancelled"
+	TaskPending       TaskStatus = "pending"
+	TaskBlocked       TaskStatus = "blocked"
+	TaskQueued        TaskStatus = "queued"
+	TaskRunning       TaskStatus = "running"
+	TaskReview        TaskStatus = "review"
+	TaskDone          TaskStatus = "done"
+	TaskFailed        TaskStatus = "failed"
+	TaskCanceled      TaskStatus = "cancelled"
+	TaskNeedsPlanning TaskStatus = "needs_planning"
 )
 
 type Task struct {
-	ID           string     `json:"id"`
-	BoardID      string     `json:"board_id,omitempty"`
-	Title        string     `json:"title"`
-	Spec         string     `json:"spec"`
-	Complexity   int        `json:"complexity,omitempty"`
-	Priority     int        `json:"priority,omitempty"`
-	Acceptance   []string   `json:"acceptance,omitempty"`
-	DependsOn    []string   `json:"depends_on,omitempty"`
-	WriteScope   []string   `json:"write_scope,omitempty"`
-	WorkerID     string     `json:"worker"`
-	Kind         string     `json:"kind,omitempty"`
-	Model        string     `json:"model,omitempty"`
-	Status       TaskStatus `json:"status"`
-	Attempts     int        `json:"attempts"`
-	Branch       string     `json:"branch,omitempty"`
-	BaseCommit   string     `json:"base_commit,omitempty"`
-	Worktree     string     `json:"worktree,omitempty"`
-	Commit       string     `json:"commit,omitempty"`
-	VerifyStatus string     `json:"verify_status,omitempty"`
-	VerifyOutput string     `json:"verify_output,omitempty"`
-	Summary      string     `json:"summary,omitempty"`
-	Diff         string     `json:"diff,omitempty"`
-	Error        string     `json:"error,omitempty"`
-	Usage        Usage      `json:"usage"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	LastAgentID  string     `json:"last_agent_id,omitempty"`
+	ID             string     `json:"id"`
+	BoardID        string     `json:"board_id,omitempty"`
+	Title          string     `json:"title"`
+	Spec           string     `json:"spec"`
+	Complexity     int        `json:"complexity,omitempty"`
+	Priority       int        `json:"priority,omitempty"`
+	Acceptance     []string   `json:"acceptance,omitempty"`
+	DependsOn      []string   `json:"depends_on,omitempty"`
+	WriteScope     []string   `json:"write_scope,omitempty"`
+	WorkerID       string     `json:"worker"`
+	Kind           string     `json:"kind,omitempty"`
+	Model          string     `json:"model,omitempty"`
+	Status         TaskStatus `json:"status"`
+	Attempts       int        `json:"attempts"`
+	Branch         string     `json:"branch,omitempty"`
+	BaseCommit     string     `json:"base_commit,omitempty"`
+	Worktree       string     `json:"worktree,omitempty"`
+	Commit         string     `json:"commit,omitempty"`
+	VerifyStatus   string     `json:"verify_status,omitempty"`
+	VerifyOutput   string     `json:"verify_output,omitempty"`
+	Summary        string     `json:"summary,omitempty"`
+	Diff           string     `json:"diff,omitempty"`
+	Error          string     `json:"error,omitempty"`
+	Usage          Usage      `json:"usage"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	LastAgentID    string     `json:"last_agent_id,omitempty"`
+	ReplacesTaskID string     `json:"replaces_task_id,omitempty"`
+	CancelReason   string     `json:"cancel_reason,omitempty"`
 }
 
 type Plan struct {
@@ -239,11 +246,29 @@ type Plan struct {
 	Tasks       []Task   `json:"tasks"`
 }
 
+// RunSummary is the session-independent Team status contract for the Web API.
+type RunSummary struct {
+	ID             string            `json:"id"`
+	SessionID      string            `json:"session_id"`
+	Phase          RunPhase          `json:"phase"`
+	OriginalGoal   string            `json:"original_goal,omitempty"`
+	PoolGoal       string            `json:"pool_goal,omitempty"`
+	Counts         map[string]int    `json:"counts,omitempty"`
+	Verification   map[string]string `json:"verification,omitempty"`
+	Application    map[string]string `json:"application,omitempty"`
+	AllowedActions []string          `json:"allowed_actions"`
+}
+
 type Run struct {
 	ID                      string      `json:"id"`
 	SessionID               string      `json:"session_id"`
 	Phase                   RunPhase    `json:"phase"`
 	Goal                    string      `json:"goal,omitempty"`
+	OriginalGoal            string      `json:"original_goal,omitempty"`
+	OriginalAcceptance      []string    `json:"original_acceptance,omitempty"`
+	OriginalConstraints     []string    `json:"original_constraints,omitempty"`
+	PoolGoal                string      `json:"pool_goal,omitempty"`
+	Plans                   []Plan      `json:"plans,omitempty"`
 	Plan                    *Plan       `json:"plan,omitempty"`
 	Tasks                   []Task      `json:"tasks,omitempty"`
 	Iteration               int         `json:"iteration"`

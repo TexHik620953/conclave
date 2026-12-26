@@ -92,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/usage", s.usageView)
 	mux.HandleFunc("/api/agents", s.agentsList)
 	mux.HandleFunc("/api/board", s.board)
+	mux.HandleFunc("/api/board/run", s.boardRun)
 	mux.HandleFunc("/api/board/task", s.boardTask)
 	mux.HandleFunc("/api/board/transition", s.boardTransition)
 	mux.HandleFunc("/api/board/comment", s.boardComment)

@@ -84,3 +84,17 @@ test('workspace names round trip in Unicode and bare links open chat', () => {
   assert.equal(parse(url).workspace, 'мой-проект')
   assert.equal(parse('/workspaces/studio').view, 'chat')
 })
+
+test('board filter and run selection survive a link and back navigation', () => {
+  const base = { workspace, view: 'board', state }
+  assert.equal(routePath(base), '/workspaces/studio/board')
+  assert.equal(parse(routePath({ ...base, boardFilter: 'active' })).filter, '')
+  const done = routePath({ ...base, boardFilter: 'done', boardRun: 'run_1' })
+  assert.equal(done, '/workspaces/studio/board?filter=done&run=run_1')
+  const route = parse(done)
+  assert.equal(route.filter, 'done')
+  assert.equal(route.run, 'run_1')
+  assert.equal(parse('/workspaces/studio/board?filter=bogus&run=manual').filter, '')
+  assert.equal(parse('/workspaces/studio/board?filter=bogus&run=manual').run, 'manual')
+  assert.equal(routePath({ ...base, view: 'usage', boardFilter: 'done', boardRun: 'run_1' }), '/workspaces/studio/usage')
+})

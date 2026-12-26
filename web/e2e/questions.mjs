@@ -76,6 +76,15 @@ try {
     const overflow = await page.locator('.questions-shell').evaluate(el => el.scrollWidth - el.clientWidth)
     assert.ok(overflow <= 1, `questions overflow ${overflow}px at ${width}px`)
   }
+  // A question can return to its board task card.
+  await page.setViewportSize({ width: 1280, height: 820 })
+  if (!(await answeredMe.locator('.question-body').isVisible())) await answeredMe.locator('.question-head').click()
+  await answeredMe.getByRole('button', { name: 'Open board task' }).click()
+  const detail = page.locator('.task-detail-backdrop')
+  await detail.waitFor()
+  assert.match(await detail.innerText(), /Implement feature/)
+  await page.keyboard.press('Escape')
+  await detail.waitFor({ state: 'hidden' })
   assert.deepEqual(errors, [])
 } catch (e) {
   console.error(page.url(), await page.locator('body').innerText(), errors)

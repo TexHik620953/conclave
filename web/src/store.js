@@ -13,10 +13,13 @@ export const store = reactive({
   counters: { board: 0, questions: 0, agents: 0 },
   board: { tasks: [], project: null, queue: { running: false, active: 0 } },
   conclave: null,
+  reconcile: null,
   view: 'chat',
   configTab: 'profiles',
   openTaskId: '',
   openQuestionId: '',
+  boardFilter: '',
+  boardRun: '',
   chat: [],
   ledger: { by_model: {}, by_agent: {} },
   busy: false,
@@ -115,6 +118,7 @@ export function applyPayload(payload, resetChat = true) {
   store.profiles = payload.profiles || []
   store.counters = payload.counters || store.counters
   store.conclave = payload.conclave || null
+  store.reconcile = payload.reconcile || null
   store.pendingQuestion = payload.pending_question || null
   store.ledger = payload.state?.session?.ledger || store.ledger
   if (resetChat || (store.busy && !payload.state?.busy)) syncChat()
@@ -159,8 +163,12 @@ export function closeWorkspace() {
   store.lastError = ''
   store.compacting = false
   store.pendingQuestion = null
+  store.conclave = null
+  store.reconcile = null
   store.openTaskId = ''
   store.openQuestionId = ''
+  store.boardFilter = ''
+  store.boardRun = ''
   store.busy = false
   store.phase = ''
   store.connected = false
@@ -574,5 +582,14 @@ export async function openLogs() {
   try { store.logs = (await api.logs()).logs || []; store.logsOpen = true } catch (e) { toast(e.message, 'error') }
 }
 export async function conclaveAction(action) {
-  try { applyPayload(await api.conclave(store.workspace.id, action, store.conclave?.run?.id), false); toast('Team: ' + action) } catch (e) { toast(e.message, 'error') }
+  try {
+    const payload = await api.conclave(store.workspace.id, action, store.conclave?.run?.id)
+    applyPayload(payload, false)
+    const label = { approve: 'Plan approved', pause: 'Run paused', resume: 'Run resumed', cancel: 'Run cancelled', retry_review: 'Review restarted' }[action] || 'Team action applied'
+    toast(label)
+    return true
+  } catch (e) {
+    toast(e.message, 'error')
+    return false
+  }
 }

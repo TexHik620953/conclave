@@ -32,37 +32,39 @@ import (
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 
 type Deps struct {
-	Config     *config.Config
-	Profile    config.Profile
-	Store      *store.Store
-	Bus        *event.Bus
-	SessionID  string
-	Cwd        string
-	Client     ClientFactory
-	MCP        *mcp.Manager
-	Jobs       *jobs.Manager
-	Tasks      *tracker.Service
-	Usage      *usage.Service
-	Questions  *questions.Service
-	StartQueue func(context.Context) error
-	PauseQueue func()
+	Config      *config.Config
+	Profile     config.Profile
+	Store       *store.Store
+	Bus         *event.Bus
+	SessionID   string
+	Cwd         string
+	Client      ClientFactory
+	MCP         *mcp.Manager
+	Jobs        *jobs.Manager
+	Tasks       *tracker.Service
+	Usage       *usage.Service
+	Questions   *questions.Service
+	StartQueue  func(context.Context) error
+	PauseQueue  func()
+	QueueStatus func() QueueState
 }
 
 type Service struct {
-	cfg        *config.Config
-	profile    config.Profile
-	store      *store.Store
-	bus        *event.Bus
-	sessionID  string
-	cwd        string
-	client     ClientFactory
-	mcp        *mcp.Manager
-	jobs       *jobs.Manager
-	tasks      *tracker.Service
-	usage      *usage.Service
-	questions  *questions.Service
-	startQueue func(context.Context) error
-	pauseQueue func()
+	cfg         *config.Config
+	profile     config.Profile
+	store       *store.Store
+	bus         *event.Bus
+	sessionID   string
+	cwd         string
+	client      ClientFactory
+	mcp         *mcp.Manager
+	jobs        *jobs.Manager
+	tasks       *tracker.Service
+	usage       *usage.Service
+	questions   *questions.Service
+	startQueue  func(context.Context) error
+	pauseQueue  func()
+	queueStatus func() QueueState
 
 	mu            sync.Mutex
 	run           *domain.Run
@@ -70,6 +72,8 @@ type Service struct {
 	messages      []domain.Message
 	busy          bool
 	running       bool
+	watching      bool
+	watchSeq      uint64
 	finishFlag    bool
 	newPool       bool
 	planSubmitted bool
@@ -98,7 +102,7 @@ func New(deps Deps) *Service {
 	}
 	s := &Service{
 		cfg: deps.Config, profile: deps.Profile, store: deps.Store, bus: deps.Bus,
-		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue,
+		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue, queueStatus: deps.QueueStatus,
 		run: &domain.Run{
 			ID: domain.NewID("run"), SessionID: deps.SessionID,
 			Phase: domain.RunPlanning, Iteration: 0,
@@ -492,6 +496,66 @@ func cleanupTaskCheckpoint(cwd, taskID string) {
 	}
 }
 
+func (s *Service) ensureQueue(ctx context.Context) error {
+	if s.startQueue == nil {
+		return nil
+	}
+	if err := s.startQueue(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) launchWatcher(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.watching {
+		return fmt.Errorf("team watcher is %w", domain.ErrAlreadyRunning)
+	}
+	s.watchSeq++
+	seq := s.watchSeq
+	runCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.watching = true
+	s.running = true
+	go s.watchBatch(runCtx, seq)
+	return nil
+}
+
+func (s *Service) pauseRun(reason string) {
+	if s.pauseQueue != nil {
+		s.pauseQueue()
+	}
+	s.mu.Lock()
+	if s.run != nil {
+		s.run.Phase = domain.RunPaused
+		s.run.Error = reason
+	}
+	s.running = false
+	s.mu.Unlock()
+	s.save()
+	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunPaused, "error": reason})
+}
+
+// Wake re-evaluates a run after an external event such as a question answer.
+// It is safe to call when nothing changed; already running queues/watchers are
+// treated as a benign idempotent result.
+func (s *Service) Wake(ctx context.Context) error {
+	state := s.Reconcile(ctx)
+	if state.Action != "start" {
+		return nil
+	}
+	if err := s.ensureQueue(ctx); err != nil {
+		return err
+	}
+	if state.Phase == domain.RunRunning {
+		if err := s.launchWatcher(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) Approve(ctx context.Context) error {
 	s.mu.Lock()
 	if s.busy {
@@ -513,13 +577,12 @@ func (s *Service) Approve(ctx context.Context) error {
 	s.run.Tasks = append([]domain.Task(nil), plan.Tasks...)
 	normalizeTasks(s.run.Tasks)
 	s.run.Phase = domain.RunRunning
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.running = true
+	s.run.Error = ""
+	runID := s.run.ID
 	s.mu.Unlock()
 	s.save()
 	s.publish("plan.approved", "", plan)
-	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": s.run.ID})
+	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": runID})
 	if s.tasks != nil && s.startQueue != nil {
 		if err := s.prepareWorkspace(ctx, gitx.Repo{Dir: s.cwd}); err != nil {
 			s.fail("prepare workspace: " + err.Error())
@@ -535,14 +598,25 @@ func (s *Service) Approve(ctx context.Context) error {
 			s.fail("set task base: " + err.Error())
 			return err
 		}
-		if err := s.tasks.AssignBatch(ctx, ids, s.run.ID); err != nil {
+		if err := s.tasks.AssignBatch(ctx, ids, runID); err != nil {
 			s.fail("assign batch: " + err.Error())
 			return err
 		}
-		_ = s.startQueue(ctx)
-		go s.watchBatch(runCtx)
+		if err := s.ensureQueue(ctx); err != nil {
+			s.fail("cannot start queue: " + err.Error())
+			return fmt.Errorf("start queue: %w", err)
+		}
+		if err := s.launchWatcher(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+			s.fail("cannot start team watcher: " + err.Error())
+			return err
+		}
 		return nil
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.cancel = cancel
+	s.running = true
+	s.mu.Unlock()
 	go s.execute(runCtx)
 	return nil
 }
@@ -577,15 +651,18 @@ func (s *Service) Resume(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("run is not paused")
 	}
+	if s.watching || s.running {
+		s.mu.Unlock()
+		return fmt.Errorf("run is %w", domain.ErrAlreadyRunning)
+	}
+	runID := s.run.ID
 	for i := range s.run.Tasks {
 		if s.run.Tasks[i].Status == domain.TaskRunning || s.run.Tasks[i].Status == domain.TaskQueued {
 			s.run.Tasks[i].Status = domain.TaskPending
 		}
 	}
 	s.run.Phase = domain.RunRunning
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.running = true
+	s.run.Error = ""
 	s.mu.Unlock()
 	s.save()
 	if s.tasks != nil && s.startQueue != nil {
@@ -600,21 +677,47 @@ func (s *Service) Resume(ctx context.Context) error {
 			}
 		}
 		if len(ids) > 0 {
-			_ = s.tasks.AssignBatch(context.Background(), ids, s.run.ID)
+			if err := s.tasks.AssignBatch(context.Background(), ids, runID); err != nil {
+				s.rollbackResume(err)
+				return err
+			}
 		}
-		_ = s.startQueue(context.Background())
-		go s.watchBatch(runCtx)
+		if err := s.ensureQueue(context.Background()); err != nil {
+			s.rollbackResume(err)
+			return fmt.Errorf("start queue: %w", err)
+		}
+		if err := s.launchWatcher(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+			s.rollbackResume(err)
+			return err
+		}
 		return nil
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.cancel = cancel
+	s.running = true
+	s.mu.Unlock()
 	go s.execute(runCtx)
 	return nil
 }
 
-// RetryReview restarts the master review after a failed run. It also adopts
-// review tasks that were created outside the current batch by older workers.
+func (s *Service) rollbackResume(err error) {
+	s.mu.Lock()
+	if s.run != nil {
+		s.run.Phase = domain.RunPaused
+		s.run.Error = "cannot start queue: " + err.Error()
+	}
+	s.running = false
+	s.cancel = nil
+	s.mu.Unlock()
+	s.save()
+}
+
+// RetryReview restarts the master review after a failed run and ensures the
+// queue is running for any ready work.
 func (s *Service) RetryReview(ctx context.Context) error {
 	s.mu.Lock()
-	if s.busy || s.running {
+	if s.busy || s.running || s.watching {
 		s.mu.Unlock()
 		return fmt.Errorf("conclave is busy")
 	}
@@ -626,33 +729,39 @@ func (s *Service) RetryReview(ctx context.Context) error {
 		s.mu.Unlock()
 		return fmt.Errorf("run is not failed or paused (phase: %s)", s.run.Phase)
 	}
-	s.mu.Unlock()
-	s.adoptReviewTasks(ctx)
-	s.mu.Lock()
 	s.run.Phase = domain.RunRunning
 	s.run.Error = ""
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.running = true
+	runID := s.run.ID
 	s.mu.Unlock()
 	s.save()
-	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": s.runID()})
-	go s.watchBatch(runCtx)
+	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": runID})
+	if err := s.ensureQueue(ctx); err != nil {
+		s.rollbackResume(err)
+		return fmt.Errorf("start queue: %w", err)
+	}
+	if err := s.launchWatcher(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+		s.rollbackResume(err)
+		return err
+	}
 	return nil
 }
 
-func (s *Service) adoptReviewTasks(ctx context.Context) {
+// AdoptOrphanReviewTasks is an explicit recovery action for unowned Review
+// tasks. Normal RetryReview and claims never attach tasks from another run or
+// the manual Board.
+func (s *Service) AdoptOrphanReviewTasks(ctx context.Context) (int, error) {
 	if s.tasks == nil {
-		return
+		return 0, fmt.Errorf("task tracker unavailable")
 	}
 	review, err := s.tasks.List(ctx, tracker.Filter{Status: []tracker.TaskStatus{tracker.StatusReview}, Limit: 1000})
 	if err != nil {
-		return
+		return 0, err
 	}
+	adopted := 0
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.run == nil {
-		return
+		return 0, nil
 	}
 	known := map[string]bool{}
 	for _, t := range s.run.Tasks {
@@ -661,18 +770,20 @@ func (s *Service) adoptReviewTasks(ctx context.Context) {
 		}
 	}
 	for _, bt := range review {
-		if known[bt.ID] {
+		if known[bt.ID] || bt.RunID != "" || bt.BatchID != "" {
 			continue
 		}
-		if err := s.tasks.SetBatchID(ctx, bt.ID, s.run.ID, s.run.ID); err != nil {
+		if err := s.tasks.AdoptRunMembership(ctx, bt.ID, s.run.ID); err != nil {
 			continue
 		}
 		s.run.Tasks = append(s.run.Tasks, domain.Task{
 			ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
 			Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind, WorkerID: bt.WorkerID,
-			Status: domain.TaskReview,
+			Status: domain.TaskReview, ReplacesTaskID: bt.ReplacesTaskID,
 		})
+		adopted++
 	}
+	return adopted, nil
 }
 
 func (s *Service) Cancel() error {
@@ -724,7 +835,12 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 		return fmt.Errorf("plan has no tasks")
 	}
 	s.mu.Lock()
-	if s.run != nil && s.run.Phase == domain.RunApproval && s.pendingPlan != nil {
+	run := cloneRun(s.run)
+	if run == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("run is not initialized")
+	}
+	if run.Phase == domain.RunApproval && s.pendingPlan != nil {
 		s.mu.Unlock()
 		return fmt.Errorf("a plan is already awaiting approval; do not submit another plan")
 	}
@@ -732,22 +848,50 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 		s.mu.Unlock()
 		return fmt.Errorf("a follow-up plan has already been submitted; wait for it to run")
 	}
+	followUp := run.Phase == domain.RunRunning || run.Phase == domain.RunReviewing
+	if !followUp && run.Phase != domain.RunPlanning && run.Phase != domain.RunApproval {
+		s.mu.Unlock()
+		return fmt.Errorf("cannot submit a plan in phase %s", run.Phase)
+	}
+	if followUp && run.MaxIterations > 0 && run.Iteration+1 >= run.MaxIterations {
+		s.mu.Unlock()
+		return fmt.Errorf("maximum iterations reached (%d); finish the current work", run.MaxIterations)
+	}
 	s.mu.Unlock()
 	if err := s.validatePlan(&plan); err != nil {
 		return err
 	}
+	if err := preparePlanReplacements(run, &plan); err != nil {
+		return err
+	}
+	runID := run.ID
 	if s.tasks != nil {
 		var ctxText strings.Builder
-		fmt.Fprintf(&ctxText, "Conclave run %s", s.runID())
-		if strings.TrimSpace(plan.Goal) != "" {
-			fmt.Fprintf(&ctxText, "\n\nTeam goal:\n%s", strings.TrimSpace(plan.Goal))
+		fmt.Fprintf(&ctxText, "Conclave run %s", runID)
+		teamGoal := run.OriginalGoal
+		if teamGoal == "" {
+			teamGoal = plan.Goal
+		}
+		if strings.TrimSpace(teamGoal) != "" {
+			fmt.Fprintf(&ctxText, "\n\nTeam goal:\n%s", strings.TrimSpace(teamGoal))
+		}
+		if strings.TrimSpace(plan.Goal) != "" && plan.Goal != teamGoal {
+			fmt.Fprintf(&ctxText, "\n\nPool goal:\n%s", strings.TrimSpace(plan.Goal))
+		}
+		if len(run.OriginalAcceptance) > 0 {
+			ctxText.WriteString("\n\nOriginal acceptance criteria:\n- ")
+			ctxText.WriteString(strings.Join(run.OriginalAcceptance, "\n- "))
 		}
 		if len(plan.Acceptance) > 0 {
-			ctxText.WriteString("\n\nTeam acceptance criteria:\n- ")
+			ctxText.WriteString("\n\nPool acceptance criteria:\n- ")
 			ctxText.WriteString(strings.Join(plan.Acceptance, "\n- "))
 		}
+		if len(run.OriginalConstraints) > 0 {
+			ctxText.WriteString("\n\nOriginal constraints:\n- ")
+			ctxText.WriteString(strings.Join(run.OriginalConstraints, "\n- "))
+		}
 		if len(plan.Constraints) > 0 {
-			ctxText.WriteString("\n\nTeam constraints:\n- ")
+			ctxText.WriteString("\n\nPool constraints:\n- ")
 			ctxText.WriteString(strings.Join(plan.Constraints, "\n- "))
 		}
 		if original := strings.TrimSpace(s.originalUserRequest()); original != "" {
@@ -776,6 +920,7 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 				WriteScope: t.WriteScope, Acceptance: t.Acceptance,
 				Kind: t.Kind, WorkerID: t.WorkerID,
 				CreatedBy: "master", OriginSessionID: s.sessionID,
+				RunID: runID, BatchID: runID, ReplacesTaskID: t.ReplacesTaskID,
 			}, "master")
 			if err != nil {
 				return err
@@ -803,13 +948,27 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 	if s.run == nil {
 		return fmt.Errorf("run is not initialized")
 	}
+	if s.planSubmitted {
+		return fmt.Errorf("a follow-up plan has already been submitted; wait for it to run")
+	}
 	switch s.run.Phase {
 	case domain.RunPlanning, domain.RunApproval:
-		s.pendingPlan = &plan
-		s.run.Plan = &plan
+		if s.run.OriginalGoal == "" {
+			s.run.OriginalGoal = plan.Goal
+			s.run.OriginalAcceptance = append([]string(nil), plan.Acceptance...)
+			s.run.OriginalConstraints = append([]string(nil), plan.Constraints...)
+		}
+		stored := clonePlan(plan)
+		s.pendingPlan = &stored
+		s.run.Plan = &stored
+		s.run.Plans = append(s.run.Plans, clonePlan(stored))
+		s.run.PoolGoal = plan.Goal
+		s.run.Goal = s.run.OriginalGoal
 		s.run.Phase = domain.RunApproval
-		s.run.Goal = plan.Goal
 	case domain.RunRunning, domain.RunReviewing:
+		if s.run.MaxIterations > 0 && s.run.Iteration+1 >= s.run.MaxIterations {
+			return fmt.Errorf("maximum iterations reached (%d); finish the current work", s.run.MaxIterations)
+		}
 		// Next pool: keep completed tasks, append new ones with pool-unique IDs.
 		prefix := fmt.Sprintf("p%d-", s.run.Iteration+1)
 		remap := map[string]string{}
@@ -828,8 +987,16 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 		}
 		normalizeTasks(plan.Tasks)
 		s.run.Tasks = append(s.run.Tasks, plan.Tasks...)
-		s.run.Plan = &plan
-		s.run.Goal = plan.Goal
+		stored := clonePlan(plan)
+		s.run.Plan = &stored
+		s.run.Plans = append(s.run.Plans, clonePlan(stored))
+		if s.run.OriginalGoal == "" {
+			s.run.OriginalGoal = s.run.Goal
+		}
+		if s.run.Goal == "" {
+			s.run.Goal = s.run.OriginalGoal
+		}
+		s.run.PoolGoal = plan.Goal
 		s.run.Iteration++
 		s.newPool = true
 		s.planSubmitted = true
@@ -842,6 +1009,88 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 	return nil
 }
 
+func clonePlan(plan domain.Plan) domain.Plan {
+	b, _ := json.Marshal(plan)
+	var out domain.Plan
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func preparePlanReplacements(run *domain.Run, plan *domain.Plan) error {
+	if run == nil || plan == nil {
+		return nil
+	}
+	oldByKey := map[string]domain.Task{}
+	for _, t := range run.Tasks {
+		for _, key := range []string{t.BoardID, t.ID} {
+			if key != "" {
+				oldByKey[key] = t
+			}
+		}
+	}
+	newIDs := map[string]bool{}
+	for _, t := range plan.Tasks {
+		newIDs[t.ID] = true
+	}
+	replaced := map[string]string{}
+	for i := range plan.Tasks {
+		t := &plan.Tasks[i]
+		raw := strings.TrimSpace(t.ReplacesTaskID)
+		if raw == "" {
+			continue
+		}
+		if newIDs[raw] || raw == t.ID {
+			return fmt.Errorf("task %q cannot replace a task from the same plan; replacements must target a failed task from an earlier pool", t.ID)
+		}
+		old, ok := oldByKey[raw]
+		if !ok {
+			return fmt.Errorf("task %q replaces unknown task %q", t.ID, raw)
+		}
+		if old.Status != domain.TaskFailed {
+			return fmt.Errorf("task %q can replace only a failed task; %s is %s", t.ID, firstNonEmpty(old.BoardID, old.ID), old.Status)
+		}
+		target := firstNonEmpty(old.BoardID, old.ID)
+		if prev, ok := replaced[target]; ok {
+			return fmt.Errorf("tasks %q and %q both replace %s", prev, t.ID, target)
+		}
+		replaced[target] = t.ID
+		t.ReplacesTaskID = target
+	}
+	return nil
+}
+
+func taskKey(t domain.Task) string {
+	if t.BoardID != "" {
+		return t.BoardID
+	}
+	return t.ID
+}
+
+func replacementSatisfied(tasks []domain.Task, key string) bool {
+	seen := map[string]bool{}
+	queue := []string{key}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if seen[current] {
+			continue
+		}
+		seen[current] = true
+		for _, t := range tasks {
+			if t.ReplacesTaskID != current {
+				continue
+			}
+			switch t.Status {
+			case domain.TaskDone:
+				return true
+			case domain.TaskCanceled:
+				queue = append(queue, taskKey(t))
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) canFinish() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -849,33 +1098,48 @@ func (s *Service) canFinish() error {
 		return fmt.Errorf("cannot finish: create Board tasks and complete them first")
 	}
 	researchGoal := false
-	goal := strings.ToLower(s.run.Goal)
-	for _, word := range []string{"research", "analy", "audit", "РёСЃСЃР»РµРґ", "РёР·СѓС‡", "Р°РЅР°Р»РёР·", "Р°СѓРґРёС‚"} {
+	goal := strings.ToLower(firstNonEmpty(s.run.OriginalGoal, s.run.Goal))
+	for _, word := range []string{"research", "analy", "audit", "исслед", "изуч", "анализ", "аудит"} {
 		if strings.Contains(goal, word) {
 			researchGoal = true
 			break
 		}
 	}
-	hasResearch := false
+	researchDone, hasResearch := false, false
 	for _, t := range s.run.Tasks {
 		if t.Kind == "research" {
 			hasResearch = true
+			if t.Status == domain.TaskDone {
+				researchDone = true
+			}
 		}
-		if t.Status == domain.TaskFailed {
-			return fmt.Errorf("cannot finish: task %s is %s", t.ID, t.Status)
-		}
-		if t.Status == domain.TaskReview {
+		switch t.Status {
+		case domain.TaskDone:
+			continue
+		case domain.TaskCanceled:
+			if strings.TrimSpace(t.CancelReason) == "" && !replacementSatisfied(s.run.Tasks, taskKey(t)) {
+				return fmt.Errorf("cannot finish: task %s was cancelled without a replacement or explicit reason", t.ID)
+			}
+			continue
+		case domain.TaskFailed:
+			return fmt.Errorf("cannot finish: task %s failed; replace it with a follow-up plan or cancel the requirement with a reason", t.ID)
+		case domain.TaskReview:
 			return fmt.Errorf("cannot finish: task %s is still awaiting review; decide it first", t.ID)
-		}
-		if t.Status == domain.TaskBlocked {
+		case domain.TaskBlocked:
 			return fmt.Errorf("cannot finish: task %s is blocked; resolve its blockers first", t.ID)
-		}
-		if t.Status == domain.TaskPending || t.Status == domain.TaskRunning || t.Status == domain.TaskQueued {
+		case domain.TaskNeedsPlanning:
+			return fmt.Errorf("cannot finish: task %s needs planning; split it into child tasks or return it to Ready", t.ID)
+		case domain.TaskPending, domain.TaskRunning, domain.TaskQueued:
 			return fmt.Errorf("cannot finish: task %s is still %s; wait for it to finish", t.ID, t.Status)
+		default:
+			if strings.TrimSpace(t.Error) != "" {
+				return fmt.Errorf("cannot finish: task %s has unknown state %q: %s", t.ID, t.Status, t.Error)
+			}
+			return fmt.Errorf("cannot finish: task %s has unknown state %q", t.ID, t.Status)
 		}
 	}
-	if researchGoal && !hasResearch {
-		return fmt.Errorf("research goal requires at least one research task assigned to the researcher profile; add research tasks before finish_run")
+	if researchGoal && (!hasResearch || !researchDone) {
+		return fmt.Errorf("research goal requires a completed research task assigned to the researcher profile; add or complete research tasks before finish_run")
 	}
 	return nil
 }
@@ -1086,7 +1350,16 @@ func findCycle(tasks []domain.Task) string {
 	return ""
 }
 
-func (s *Service) watchBatch(ctx context.Context) {
+func (s *Service) watchBatch(ctx context.Context, seq uint64) {
+	defer func() {
+		s.mu.Lock()
+		if s.watchSeq == seq {
+			s.watching = false
+			s.running = false
+			s.cancel = nil
+		}
+		s.mu.Unlock()
+	}()
 	if s.tasks == nil {
 		s.fail("task tracker unavailable")
 		return
@@ -1106,6 +1379,47 @@ func (s *Service) watchBatch(ctx context.Context) {
 			return
 		}
 		s.includeBatchTasks(tasks)
+		s.syncRunFromBoard(tasks)
+		state := s.Reconcile(ctx)
+		switch state.Code {
+		case "questions":
+			if !sleepCtx(ctx, time.Second) {
+				return
+			}
+			continue
+		case "needs_planning":
+			if len(state.NeedsPlanning) > 0 {
+				s.pauseForPlanning(state.NeedsPlanning[0])
+			} else {
+				s.pauseRun(state.Reason)
+			}
+			return
+		case "missing_model", "no_worker":
+			s.pauseRun(state.Reason)
+			return
+		case "approval", "paused":
+			return
+		}
+		if state.Action == "start" {
+			if err := s.ensureQueue(ctx); err != nil {
+				s.fail("cannot start queue: " + err.Error())
+				return
+			}
+			if !sleepCtx(ctx, 300*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		if state.Action == "stop" {
+			switch state.Phase {
+			case domain.RunFailed, domain.RunCancelled, domain.RunCompleted:
+				return
+			}
+			if state.Code == "failed_tasks" || state.Code == "blocked" || state.Code == "no_run" {
+				s.fail(state.Reason)
+				return
+			}
+		}
 		terminal := len(tasks) > 0
 		for _, t := range tasks {
 			switch t.Status {
@@ -1119,7 +1433,6 @@ func (s *Service) watchBatch(ctx context.Context) {
 			}
 			continue
 		}
-		s.syncRunFromBoard(tasks)
 
 		// Pause the queue during review so newly unblocked dependents and
 		// follow-up tasks cannot start before approved branches are integrated.
@@ -1161,7 +1474,10 @@ func (s *Service) watchBatch(ctx context.Context) {
 				s.fail("integration verification failed: " + err.Error())
 				return
 			}
-			s.completeBatch(summary)
+			if err := s.completeBatch(summary); err != nil {
+				s.fail("cannot complete run: " + err.Error())
+				return
+			}
 			return
 		}
 
@@ -1183,9 +1499,7 @@ func (s *Service) watchBatch(ctx context.Context) {
 				return
 			}
 			s.cancelSupersededFailedTasks(context.Background())
-			s.approveReviewTasks(context.Background())
 			s.mu.Lock()
-			s.run.Iteration++
 			s.run.Phase = domain.RunRunning
 			ids := make([]string, 0, len(s.run.Tasks))
 			for _, t := range s.run.Tasks {
@@ -1199,8 +1513,9 @@ func (s *Service) watchBatch(ctx context.Context) {
 				return
 			}
 			_ = s.tasks.AssignBatch(context.Background(), ids, runID)
-			if s.startQueue != nil {
-				_ = s.startQueue(context.Background())
+			if err := s.ensureQueue(context.Background()); err != nil {
+				s.fail("cannot start queue: " + err.Error())
+				return
 			}
 			continue
 		}
@@ -1230,8 +1545,9 @@ func (s *Service) watchBatch(ctx context.Context) {
 			s.mu.Unlock()
 			s.save()
 			s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": runID})
-			if s.startQueue != nil {
-				_ = s.startQueue(context.Background())
+			if err := s.ensureQueue(context.Background()); err != nil {
+				s.fail("cannot start queue: " + err.Error())
+				return
 			}
 			continue
 		}
@@ -1252,13 +1568,30 @@ func (s *Service) watchBatch(ctx context.Context) {
 				s.fail("integration verification failed: " + err.Error())
 				return
 			}
-			s.completeBatch(lastAssistant(s.Messages()))
+			if err := s.completeBatch(lastAssistant(s.Messages())); err != nil {
+				s.fail("cannot complete run: " + err.Error())
+				return
+			}
 			return
 		} else {
 			s.fail("master review ended without finish_run or follow-up plan: " + err.Error())
 			return
 		}
 	}
+}
+
+func (s *Service) pauseForPlanning(boardID string) {
+	if s.pauseQueue != nil {
+		s.pauseQueue()
+	}
+	s.mu.Lock()
+	message := fmt.Sprintf("task %s needs planning: split it into child tasks or return it to Ready, then Resume the run", boardID)
+	s.run.Phase = domain.RunPaused
+	s.run.Error = message
+	s.running = false
+	s.mu.Unlock()
+	s.save()
+	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunPaused, "error": message, "awaiting": "needs_planning", "task_id": boardID})
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -1289,7 +1622,7 @@ func (s *Service) includeBatchTasks(tasks []tracker.Task) {
 		s.run.Tasks = append(s.run.Tasks, domain.Task{
 			ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
 			Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind,
-			WorkerID: bt.WorkerID, Status: domain.TaskPending,
+			WorkerID: bt.WorkerID, Status: domain.TaskPending, ReplacesTaskID: bt.ReplacesTaskID,
 		})
 	}
 }
@@ -1314,6 +1647,8 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 		s.run.Tasks[i].Commit = bt.Commit
 		s.run.Tasks[i].VerifyStatus = bt.VerifyStatus
 		s.run.Tasks[i].VerifyOutput = bt.VerifyOutput
+		s.run.Tasks[i].ReplacesTaskID = bt.ReplacesTaskID
+		s.run.Tasks[i].CancelReason = bt.CancelReason
 		switch bt.Status {
 		case tracker.StatusDone:
 			s.run.Tasks[i].Status = domain.TaskDone
@@ -1322,6 +1657,8 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 			s.run.Tasks[i].Status = domain.TaskReview
 		case tracker.StatusBlocked:
 			s.run.Tasks[i].Status = domain.TaskBlocked
+		case tracker.StatusNeedsPlanning:
+			s.run.Tasks[i].Status = domain.TaskNeedsPlanning
 		case tracker.StatusReady:
 			s.run.Tasks[i].Status = domain.TaskPending
 		case tracker.StatusClaimed, tracker.StatusInProgress:
@@ -1335,6 +1672,9 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 			}
 		case tracker.StatusCancelled:
 			s.run.Tasks[i].Status = domain.TaskCanceled
+		default:
+			s.run.Tasks[i].Status = domain.TaskStatus("unknown")
+			s.run.Tasks[i].Error = "unknown board status: " + string(bt.Status)
 		}
 	}
 }
@@ -1450,21 +1790,33 @@ func (s *Service) cancelSupersededFailedTasks(ctx context.Context) {
 	if s.tasks == nil {
 		return
 	}
+	replacements := map[string]domain.Task{}
+	for _, t := range tasks {
+		if t.ReplacesTaskID != "" && t.Status != domain.TaskFailed && t.Status != domain.TaskCanceled {
+			replacements[t.ReplacesTaskID] = t
+		}
+	}
 	for _, t := range tasks {
 		if t.BoardID == "" || t.Status != domain.TaskFailed {
 			continue
 		}
+		replacement, ok := replacements[t.BoardID]
+		if !ok {
+			continue
+		}
+		reason := "superseded by " + taskKey(replacement)
 		bt, err := s.tasks.Get(ctx, t.BoardID)
 		if err != nil {
 			continue
 		}
 		switch bt.Status {
 		case tracker.StatusBacklog, tracker.StatusBlocked, tracker.StatusReady:
-			if _, err := s.tasks.Transition(ctx, t.BoardID, tracker.StatusCancelled, "conclave"); err == nil {
+			if _, err := s.tasks.TransitionAt(ctx, t.BoardID, bt.Revision, tracker.StatusCancelled, "conclave", reason); err == nil {
 				s.mu.Lock()
 				for i := range s.run.Tasks {
 					if s.run.Tasks[i].BoardID == t.BoardID {
 						s.run.Tasks[i].Status = domain.TaskCanceled
+						s.run.Tasks[i].CancelReason = reason
 					}
 				}
 				s.mu.Unlock()
@@ -1473,52 +1825,18 @@ func (s *Service) cancelSupersededFailedTasks(ctx context.Context) {
 	}
 }
 
-func (s *Service) approveReviewTasks(ctx context.Context) {
-	s.mu.Lock()
-	tasks := append([]domain.Task(nil), s.run.Tasks...)
-	s.mu.Unlock()
-	if s.tasks == nil {
-		return
+func (s *Service) completeBatch(summary string) error {
+	if err := s.canFinish(); err != nil {
+		return err
 	}
-	for i := range tasks {
-		t := &tasks[i]
-		if t.BoardID == "" || t.Status != domain.TaskReview {
-			continue
-		}
-		if _, err := s.tasks.Transition(ctx, t.BoardID, tracker.StatusDone, "master-review"); err == nil {
-			cleanupTaskCheckpoint(s.cwd, t.BoardID)
-			s.mu.Lock()
-			for j := range s.run.Tasks {
-				if s.run.Tasks[j].BoardID == t.BoardID {
-					s.run.Tasks[j].Status = domain.TaskDone
-				}
-			}
-			s.mu.Unlock()
-		}
-	}
-}
-
-func (s *Service) completeBatch(summary string) {
 	s.mu.Lock()
 	s.run.Phase = domain.RunCompleted
 	s.running = false
 	s.cancel = nil
-	tasks := append([]domain.Task(nil), s.run.Tasks...)
 	s.mu.Unlock()
-	if s.tasks != nil {
-		for _, t := range tasks {
-			if t.BoardID == "" {
-				continue
-			}
-			bt, err := s.tasks.Get(context.Background(), t.BoardID)
-			if err == nil && bt.Status == tracker.StatusReview {
-				_, _ = s.tasks.Transition(context.Background(), t.BoardID, tracker.StatusDone, "conclave")
-				cleanupTaskCheckpoint(s.cwd, t.BoardID)
-			}
-		}
-	}
 	s.save()
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunCompleted, "summary": summary})
+	return nil
 }
 
 func (s *Service) execute(ctx context.Context) {
@@ -1573,6 +1891,7 @@ func (s *Service) execute(ctx context.Context) {
 		summary := s.lastSummary
 		s.finishFlag = false
 		s.newPool = false
+		s.planSubmitted = false
 		s.mu.Unlock()
 		if finish {
 			if err := s.verifyIntegration(ctx); err != nil {
@@ -1582,16 +1901,10 @@ func (s *Service) execute(ctx context.Context) {
 				s.fail("integration verification failed: " + err.Error())
 				return
 			}
-			s.mu.Lock()
-			s.run.Phase = domain.RunCompleted
-			for _, t := range s.run.Tasks {
-				if s.tasks != nil && t.BoardID != "" && t.Status == domain.TaskDone {
-					_, _ = s.tasks.Transition(context.Background(), t.BoardID, tracker.StatusDone, "conclave")
-				}
+			if err := s.completeBatch(summary); err != nil {
+				s.fail("cannot complete run: " + err.Error())
+				return
 			}
-			s.mu.Unlock()
-			s.save()
-			s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunCompleted, "summary": summary})
 			return
 		}
 		if !newPool {
@@ -1602,20 +1915,13 @@ func (s *Service) execute(ctx context.Context) {
 				s.fail("integration verification failed: " + err.Error())
 				return
 			}
-			s.mu.Lock()
-			s.run.Phase = domain.RunCompleted
-			for _, t := range s.run.Tasks {
-				if s.tasks != nil && t.BoardID != "" && t.Status == domain.TaskDone {
-					_, _ = s.tasks.Transition(context.Background(), t.BoardID, tracker.StatusDone, "conclave")
-				}
+			if err := s.completeBatch(lastAssistant(s.Messages())); err != nil {
+				s.fail("cannot complete run: " + err.Error())
+				return
 			}
-			s.mu.Unlock()
-			s.save()
-			s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunCompleted})
 			return
 		}
 		s.mu.Lock()
-		s.run.Iteration++
 		s.run.Phase = domain.RunRunning
 		s.mu.Unlock()
 		s.save()
@@ -1975,7 +2281,6 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 	runID := s.run.ID
 	masterRef := s.MasterModel()
 	s.mu.Unlock()
-	report := s.buildReviewReport(ctx)
 	s.save()
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunReviewing, "run_id": runID})
 
@@ -2014,6 +2319,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		"- Keep tool-call arguments compact: do not include extra fields, task specs, or long prose in review_results/submit_plan."
 
 	runReview := func(reviewEffort, extra string) (agent.Result, error) {
+		report := s.buildReviewReport(ctx)
 		s.mu.Lock()
 		before := len(s.messages)
 		s.mu.Unlock()
@@ -2037,6 +2343,13 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 			ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
 			Content: report + reviewInstructions + extra,
 		}})
+		s.mu.Lock()
+		s.run.Usage.Add(res.Usage)
+		for _, rec := range res.Records {
+			s.run.Ledger.Add(rec)
+			s.recordUsage(rec, rec.AgentID)
+		}
+		s.mu.Unlock()
 		if runErr != nil {
 			// Roll back partial streamed output from a failed review turn so a
 			// retry starts from clean history.
@@ -2054,22 +2367,15 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		s.mu.Unlock()
 		return res, nil
 	}
-	res, err := runReview(effort, "")
+	_, err = runReview(effort, "")
 	if err != nil && ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "output limit") {
 		retryEffort := effort
 		if retryEffort == "high" || retryEffort == "ultra" {
 			retryEffort = "medium"
 		}
 		extra := "\n\nIMPORTANT: the previous review response hit the output limit. Be concise: do not output long reasoning, do not restate task specs or diffs, and keep review_results/submit_plan arguments short. Make decisions now."
-		res, err = runReview(retryEffort, extra)
+		_, err = runReview(retryEffort, extra)
 	}
-	s.mu.Lock()
-	s.run.Usage.Add(res.Usage)
-	for _, rec := range res.Records {
-		s.run.Ledger.Add(rec)
-		s.recordUsage(rec, rec.AgentID)
-	}
-	s.mu.Unlock()
 	err = errors.Join(err, s.persistMessages())
 	s.save()
 	return err
@@ -2080,9 +2386,17 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 	run := cloneRun(s.run)
 	s.mu.Unlock()
 	var b strings.Builder
-	fmt.Fprintf(&b, "Goal: %s\n", run.Goal)
-	if run.Plan != nil && len(run.Plan.Acceptance) > 0 {
+	fmt.Fprintf(&b, "Original goal: %s\n", firstNonEmpty(run.OriginalGoal, run.Goal))
+	if strings.TrimSpace(run.PoolGoal) != "" && run.PoolGoal != firstNonEmpty(run.OriginalGoal, run.Goal) {
+		fmt.Fprintf(&b, "Current pool goal: %s\n", run.PoolGoal)
+	}
+	if len(run.OriginalAcceptance) > 0 {
+		fmt.Fprintf(&b, "Original acceptance criteria: %s\n", strings.Join(run.OriginalAcceptance, "; "))
+	} else if run.Plan != nil && len(run.Plan.Acceptance) > 0 {
 		fmt.Fprintf(&b, "Plan acceptance: %s\n", strings.Join(run.Plan.Acceptance, "; "))
+	}
+	if run.Plan != nil && len(run.Plan.Acceptance) > 0 && len(run.OriginalAcceptance) > 0 {
+		fmt.Fprintf(&b, "Current pool acceptance: %s\n", strings.Join(run.Plan.Acceptance, "; "))
 	}
 	b.WriteString("\nReviewable tasks (status=review). Use these exact board_id values in review_results:\n")
 	reviewable := 0
@@ -2210,34 +2524,57 @@ func (s *Service) resolveBoardTaskID(ctx context.Context, raw string) string {
 	return id
 }
 
-func (s *Service) reviewableBoardTask(ctx context.Context, rawID string) (string, error) {
+func (s *Service) taskInCurrentRun(bt *tracker.Task) bool {
+	if bt == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.run == nil {
+		return false
+	}
+	if (bt.RunID != "" && bt.RunID != s.run.ID) || (bt.BatchID != "" && bt.BatchID != s.run.ID) {
+		return false
+	}
+	if bt.RunID == s.run.ID || bt.BatchID == s.run.ID {
+		return true
+	}
+	for _, t := range s.run.Tasks {
+		if t.BoardID == bt.ID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) reviewableBoardTask(ctx context.Context, rawID string) (*tracker.Task, error) {
 	if s.tasks == nil {
-		return "", fmt.Errorf("task tracker unavailable")
+		return nil, fmt.Errorf("task tracker unavailable")
 	}
 	boardID := s.resolveBoardTaskID(ctx, rawID)
 	bt, err := s.tasks.Get(ctx, boardID)
 	if err != nil {
-		return "", fmt.Errorf("task %s not found", boardID)
+		return nil, fmt.Errorf("task %s not found", boardID)
+	}
+	if !s.taskInCurrentRun(bt) {
+		return nil, fmt.Errorf("task %s does not belong to this run", boardID)
 	}
 	if bt.Status != tracker.StatusReview {
-		return boardID, fmt.Errorf("task %s is %s, not review; only review tasks may be decided", boardID, bt.Status)
+		return nil, fmt.Errorf("task %s is %s, not review; only review tasks may be decided", boardID, bt.Status)
 	}
-	return boardID, nil
+	return bt, nil
 }
 
 func (s *Service) approveBoardTask(ctx context.Context, boardID, actor, feedback string) error {
 	if s.tasks == nil {
 		return fmt.Errorf("task tracker unavailable")
 	}
-	boardID, err := s.reviewableBoardTask(ctx, boardID)
+	bt, err := s.reviewableBoardTask(ctx, boardID)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(feedback) != "" {
-		_, _ = s.tasks.AddComment(ctx, boardID, actor, feedback)
-		s.tasks.SetPendingResultFeedback(ctx, boardID, feedback)
-	}
-	if _, err := s.tasks.Transition(ctx, boardID, tracker.StatusDone, actor); err != nil {
+	boardID = bt.ID
+	if _, err := s.tasks.TransitionAt(ctx, boardID, bt.Revision, tracker.StatusDone, actor, feedback); err != nil {
 		return err
 	}
 	cleanupTaskCheckpoint(s.cwd, boardID)
@@ -2256,23 +2593,12 @@ func (s *Service) rejectBoardTask(ctx context.Context, boardID, actor, feedback 
 	if s.tasks == nil {
 		return fmt.Errorf("task tracker unavailable")
 	}
-	boardID, err := s.reviewableBoardTask(ctx, boardID)
+	bt, err := s.reviewableBoardTask(ctx, boardID)
 	if err != nil {
 		return err
 	}
-	if fb := strings.TrimSpace(feedback); fb != "" {
-		_, _ = s.tasks.AddComment(ctx, boardID, actor, fb)
-		s.tasks.SetPendingResultFeedback(ctx, boardID, fb)
-		if bt, err := s.tasks.Get(ctx, boardID); err == nil {
-			contextText := strings.TrimSpace(bt.Context)
-			if contextText != "" {
-				contextText += "\n\n"
-			}
-			contextText += "Review feedback from " + actor + ":\n" + fb
-			_ = s.tasks.SetContext(ctx, boardID, contextText)
-		}
-	}
-	if _, err := s.tasks.Transition(ctx, boardID, tracker.StatusReady, actor); err != nil {
+	boardID = bt.ID
+	if _, err := s.tasks.TransitionAt(ctx, boardID, bt.Revision, tracker.StatusReady, actor, feedback); err != nil {
 		return err
 	}
 	s.mu.Lock()

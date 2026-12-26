@@ -1,6 +1,8 @@
 const views = ['chat', 'board', 'agents', 'usage', 'questions', 'config']
 const tabs = ['profiles', 'providers', 'mcp', 'search', 'server']
+const boardFilters = ['active', 'attention', 'done', 'cancelled']
 const tabName = value => tabs.includes(value) ? value : 'profiles'
+const boardFilter = value => boardFilters.includes(value) ? value : ''
 
 function decodeSegment(value) {
   try { return decodeURIComponent(value) } catch { return value }
@@ -35,10 +37,12 @@ export function readRoute(url) {
     mode: team ? 'conclave' : legacy ? params.get('mode') || '' : section === 'chat' && root === 'workspaces' ? 'build' : '',
     task: view === 'board' ? item : '',
     question: view === 'questions' ? item : '',
+    filter: view === 'board' ? boardFilter(params.get('filter')) : '',
+    run: view === 'board' ? (params.get('run') || '') : '',
   }
 }
 
-export function routePath({ workspace, view, configTab, state, openTaskId, openQuestionId }, global) {
+export function routePath({ workspace, view, configTab, state, openTaskId, openQuestionId, boardFilter: filter, boardRun: run }, global) {
   if (global) return `/settings/${tabName(configTab)}`
   if (!workspace) return '/'
   const base = `/workspaces/${encodeURIComponent(workspace.slug)}`
@@ -46,5 +50,12 @@ export function routePath({ workspace, view, configTab, state, openTaskId, openQ
   if (!views.includes(view)) return base
   const section = view === 'chat' && state?.session?.mode === 'conclave' ? 'team' : view
   const item = view === 'chat' ? encodeSession(state?.session?.id || '') : view === 'board' ? openTaskId : view === 'questions' ? openQuestionId : ''
-  return `${base}/${section}${item ? '/' + encodeURIComponent(item) : ''}`
+  const params = new URLSearchParams()
+  if (view === 'board') {
+    const chosen = boardFilter(filter)
+    if (chosen && chosen !== 'active') params.set('filter', chosen)
+    if (run) params.set('run', run)
+  }
+  const query = params.toString() ? '?' + params.toString() : ''
+  return `${base}/${section}${item ? '/' + encodeURIComponent(item) : ''}${query}`
 }

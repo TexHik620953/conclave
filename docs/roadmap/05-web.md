@@ -4,6 +4,8 @@
 
 ## W1 · P1 · Один источник истины для статусов
 
+**26.12.2026 · частично.** Backend отдаёт `allowed_transitions` в задачах Board и `active_blockers`/`blocker_history` в деталях; drag/drop, карточное меню и действия детали используют `allowed_transitions` вместо локальной таблицы. Для задач сохраняются `origin_session_id`, `run_id`/`batch_id` и отображение Run/Origin. Добавлен `/api/board/run?run_id=` со сводкой `domain.SummarizeRun` независимо от открытой беседы. Ошибка 409 при переходе обновляет Board и карточку и показывает объяснение; `conclaveAction` показывает результат после принятого ответа, а не безусловный toast. В Web state уже передаётся `reconcile`. **Осталось:** одноразовый `operation_id` для всех команд, серверная версия сессии и явная привязка ответа команды к ресурсу. Проверки: `TestBoardHistoryBrowser` (allowed transitions из API, 409), `TestBoardHandlers`, `TestSummarizeRunIsIndependentOfCurrentSession`; остальные сценарии W1 сохраняются открытыми.
+
 `internal/web/handlers.go:statePayload` включает Team snapshot только в режиме `conclave`. `web/src/store.js:applyPayload` заменяет его на null в других режимах. Состояние запуска связано с открытой беседой сильнее, чем с задачей, которая на него ссылается. `BoardView.vue` содержит локальную таблицу `transitions`, сервер — `tracker.canTransition`. Подмножество переходов в UI допустимо, но логика разрешений должна оставаться проверяемой сервером.
 
 **Предлагаемый контракт** (новые поля, не описание текущего ответа):

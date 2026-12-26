@@ -48,6 +48,7 @@ func New(db *sql.DB, cwd string) (*Service, error) {
 	}
 	s.project = p
 	s.backfillResults()
+	s.resolveLegacyPending()
 	return s, nil
 }
 
@@ -104,6 +105,8 @@ CREATE TABLE IF NOT EXISTS tracker_tasks (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   ready_at TEXT,
+  replaces_task_id TEXT NOT NULL DEFAULT '',
+  cancel_reason TEXT NOT NULL DEFAULT '',
   UNIQUE(project_id, number)
 );
 CREATE INDEX IF NOT EXISTS tracker_tasks_project_status ON tracker_tasks(project_id,status,priority DESC,created_at);
@@ -125,6 +128,10 @@ CREATE TABLE IF NOT EXISTS task_attempts (
   status TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, branch TEXT NOT NULL DEFAULT '', commit_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS task_attempts_task ON task_attempts(task_id,attempt_no);
+CREATE TABLE IF NOT EXISTS attempt_finalizations (
+ attempt_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, payload TEXT NOT NULL, result_id TEXT NOT NULL DEFAULT '', completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS finalizations_by_task ON attempt_finalizations(task_id,completed);
 CREATE TABLE IF NOT EXISTS tracker_meta (
   key TEXT PRIMARY KEY, value TEXT NOT NULL
 );
@@ -151,6 +158,26 @@ CREATE INDEX IF NOT EXISTS task_results_task ON task_results(task_id,created_at 
 	_, _ = s.db.Exec(`ALTER TABLE tracker_tasks ADD COLUMN failure_at TEXT`)
 	_, _ = s.db.Exec(`ALTER TABLE tracker_tasks ADD COLUMN base_commit TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE task_results ADD COLUMN feedback TEXT NOT NULL DEFAULT ''`)
+	for _, col := range []string{
+		`ALTER TABLE tracker_tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`,
+		`ALTER TABLE tracker_tasks ADD COLUMN replaces_task_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tracker_tasks ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := s.db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+	}
+	// All status writers (including dependency refresh) invalidate old snapshots.
+	if _, err := s.db.Exec(`
+CREATE TRIGGER IF NOT EXISTS task_status_revision AFTER UPDATE OF status ON tracker_tasks
+WHEN OLD.status<>NEW.status BEGIN
+ UPDATE tracker_tasks SET revision=revision+1 WHERE id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS task_result_revision AFTER INSERT ON task_results BEGIN
+ UPDATE tracker_tasks SET revision=revision+1 WHERE id=NEW.task_id;
+END;`); err != nil {
+		return err
+	}
 	// Older versions used a dedicated failed status. Keep the failure marker
 	// visible, but failed tasks belong to Backlog.
 	_, _ = s.db.Exec(`UPDATE tracker_tasks SET status='backlog',
@@ -238,11 +265,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 		readyAt = now.Format(time.RFC3339Nano)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO tracker_tasks(
-		id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,base_commit,created_at,updated_at,ready_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,base_commit,created_at,updated_at,ready_at,replaces_task_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, s.project.ID, num, in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, string(in.Status), in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
-		in.CreatedBy, in.OriginSessionID, in.Assignee, in.RunID, in.BatchID, in.WorkerID, in.BaseCommit, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), readyAt)
+		in.CreatedBy, in.OriginSessionID, in.Assignee, in.RunID, in.BatchID, in.WorkerID, in.BaseCommit, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), readyAt, strings.TrimSpace(in.ReplacesTaskID))
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +297,23 @@ func (s *Service) Get(ctx context.Context, id string) (*Task, error) {
 		return nil, err
 	}
 	t.Blockers, _ = s.Blockers(ctx, id)
+	t.AllowedTransitions = AllowedTransitions(t.Status)
 	return t, nil
+}
+
+// AllowedTransitions lists statuses a user/UI may move a task to. Queue-owned
+// claim/in-progress transitions are intentionally excluded; the API still
+// validates every transition conditionally on the current revision.
+func AllowedTransitions(status TaskStatus) []TaskStatus {
+	order := []TaskStatus{StatusBacklog, StatusReady, StatusClaimed, StatusInProgress, StatusNeedsPlanning, StatusReview, StatusBlocked, StatusDone, StatusCancelled}
+	out := make([]TaskStatus, 0, 4)
+	for _, to := range order {
+		if to == StatusClaimed || to == status || !canTransition(status, to) {
+			continue
+		}
+		out = append(out, to)
+	}
+	return out
 }
 
 func (s *Service) CountOpen(ctx context.Context) (int, error) {
@@ -353,6 +396,9 @@ func (s *Service) List(ctx context.Context, f Filter) ([]Task, error) {
 		return nil, err
 	}
 	s.attachBlockers(ctx, out)
+	for i := range out {
+		out[i].AllowedTransitions = AllowedTransitions(out[i].Status)
+	}
 	return out, nil
 }
 
@@ -415,9 +461,37 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 }
 
 func (s *Service) Transition(ctx context.Context, id string, to TaskStatus, actor string) (*Task, error) {
+	return s.TransitionAt(ctx, id, 0, to, actor, "")
+}
+
+var ErrConflict = errors.New("task or result changed; refresh before retrying")
+
+func requireOne(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// TransitionAt binds a decision to the version shown to the reviewer.
+// Zero is reserved for callers that request the current version.
+func (s *Service) TransitionAt(ctx context.Context, id string, revision int64, to TaskStatus, actor, feedback string) (*Task, error) {
 	t, err := s.Get(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if revision != 0 && revision != t.Revision {
+		return nil, ErrConflict
+	}
+	if t.Status == to {
+		return t, nil
 	}
 	if !canTransition(t.Status, to) {
 		return nil, fmt.Errorf("cannot move %s from %s to %s", id, t.Status, to)
@@ -431,25 +505,42 @@ func (s *Service) Transition(ctx context.Context, id string, to TaskStatus, acto
 	if to == StatusReady || to == StatusBacklog {
 		assignee = ""
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,updated_at=?,ready_at=COALESCE(?,ready_at),
-		failure_reason=CASE WHEN ?='ready' THEN '' ELSE failure_reason END,
-		failure_at=CASE WHEN ?='ready' THEN NULL ELSE failure_at END
-		WHERE id=? AND project_id=?`,
-		string(to), assignee, now.Format(time.RFC3339Nano), readyAt, string(to), string(to), id, s.project.ID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	if to != StatusClaimed && to != StatusInProgress {
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, id)
+	defer tx.Rollback()
+	release := to != StatusClaimed && to != StatusInProgress
+	err = requireOne(tx.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,updated_at=?,ready_at=COALESCE(?,ready_at),
+		claim_owner=CASE WHEN ? THEN '' ELSE claim_owner END,claim_until=CASE WHEN ? THEN NULL ELSE claim_until END,
+		failure_reason=CASE WHEN ?='ready' THEN '' ELSE failure_reason END,
+		failure_at=CASE WHEN ?='ready' THEN NULL ELSE failure_at END,
+		cancel_reason=CASE WHEN ?='cancelled' AND ?<>'' THEN ? ELSE cancel_reason END
+		WHERE id=? AND project_id=? AND status=? AND revision=?`,
+		string(to), assignee, now.Format(time.RFC3339Nano), readyAt, release, release, string(to), string(to), string(to), strings.TrimSpace(feedback), strings.TrimSpace(feedback), id, s.project.ID, t.Status, t.Revision))
+	if err != nil {
+		return nil, err
 	}
-	_ = s.addEvent(ctx, id, "transition", actor, string(t.Status)+" -> "+string(to))
-	if t.Status == StatusReview {
-		switch to {
-		case StatusDone:
-			s.decidePendingResults(ctx, id, "approved", actor, "")
-		case StatusReady, StatusBacklog:
-			s.decidePendingResults(ctx, id, "rejected", actor, "")
+	if release {
+		if t.Status == StatusInProgress && to != StatusReview {
+			if _, err = tx.ExecContext(ctx, `UPDATE task_attempts SET status='cancelled',finished_at=? WHERE task_id=? AND status='running'`, now.Format(time.RFC3339Nano), id); err != nil {
+				return nil, err
+			}
 		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, id); err != nil {
+			return nil, err
+		}
+	}
+	if t.Status == StatusReview || to == StatusCancelled {
+		if err = decideTx(ctx, tx, id, to, actor, strings.TrimSpace(feedback)); err != nil {
+			return nil, err
+		}
+	}
+	if err = insertEventTx(ctx, tx, id, "transition", actor, string(t.Status)+" -> "+string(to)); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
 	}
 	if to == StatusReady {
 		_ = s.RefreshDependencyBlockers(ctx, id)
@@ -460,7 +551,7 @@ func (s *Service) Transition(ctx context.Context, id string, to TaskStatus, acto
 
 func (s *Service) StartTask(ctx context.Context, id, owner string) error {
 	now := time.Now()
-	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,attempts=attempts+1,updated_at=? WHERE id=? AND project_id=?`,
+	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,attempts=attempts+CASE WHEN status='claimed' THEN 0 ELSE 1 END,updated_at=? WHERE id=? AND project_id=?`,
 		string(StatusInProgress), owner, now.Format(time.RFC3339Nano), id, s.project.ID)
 	if err != nil {
 		return err
@@ -507,6 +598,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
+		`DELETE FROM attempt_finalizations WHERE task_id=?`,
 		`DELETE FROM task_logs WHERE task_id=?`,
 		`DELETE FROM task_attempts WHERE task_id=?`,
 		`DELETE FROM tracker_comments WHERE task_id=?`,
@@ -592,10 +684,27 @@ func (s *Service) Events(ctx context.Context, id string) ([]Event, error) {
 }
 
 func (s *Service) ClaimNext(ctx context.Context, owner string, slots []WorkerSlot, lease time.Duration) (*Task, error) {
+	return s.ClaimNextIn(ctx, ProjectScope, owner, slots, lease)
+}
+
+func scopeRunID(scope ClaimScope) string {
+	return strings.TrimPrefix(string(scope), "run:")
+}
+
+func (s *Service) ClaimNextIn(ctx context.Context, scope ClaimScope, owner string, slots []WorkerSlot, lease time.Duration) (*Task, error) {
+	return s.ClaimNextWithCheck(ctx, scope, owner, slots, lease, nil)
+}
+
+// ClaimNextWithCheck lets the queue reject a candidate before any attempt
+// counter or claim changes are persisted (for example, a missing model or a
+// saturated provider).
+func (s *Service) ClaimNextWithCheck(ctx context.Context, scope ClaimScope, owner string, slots []WorkerSlot, lease time.Duration, check func(Task) error) (*Task, error) {
 	if lease <= 0 {
 		lease = 10 * time.Minute
 	}
-	_ = s.ExpireClaims(ctx)
+	if err := s.ExpireClaims(ctx); err != nil {
+		return nil, err
+	}
 	tasks, err := s.List(ctx, Filter{Status: []TaskStatus{StatusReady}})
 	if err != nil {
 		return nil, err
@@ -604,66 +713,89 @@ func (s *Service) ClaimNext(ctx context.Context, owner string, slots []WorkerSlo
 	if err != nil {
 		return nil, err
 	}
+	runScope := ""
+	if strings.HasPrefix(string(scope), "run:") {
+		runScope = scopeRunID(scope)
+	}
 	for _, t := range tasks {
+		if runScope != "" && t.RunID != runScope && t.BatchID != runScope {
+			continue
+		}
 		if !eligible(t, slots) || !depsDone(t.DependsOn, doneDeps) {
 			continue
 		}
+		if check != nil {
+			if err := check(t); err != nil {
+				continue
+			}
+		}
 		now := time.Now()
 		until := now.Add(lease)
-		res, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,claim_owner=?,claim_until=?,attempts=attempts+1,updated_at=?
-			WHERE id=? AND project_id=? AND status=?`,
-			string(StatusClaimed), owner, owner, until.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
-			t.ID, s.project.ID, string(StatusReady))
+		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
+		scopeSQL, scopeArgs := "", []any{}
+		if runScope != "" {
+			scopeSQL = " AND (run_id=? OR batch_id=?)"
+			scopeArgs = append(scopeArgs, runScope, runScope)
+		}
+		args := append([]any{string(StatusClaimed), owner, owner, until.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+			t.ID, s.project.ID, string(StatusReady), t.Revision}, scopeArgs...)
+		res, err := tx.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee=?,claim_owner=?,claim_until=?,attempts=attempts+1,updated_at=?
+			WHERE id=? AND project_id=? AND status=? AND revision=?`+scopeSQL, args...)
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
 		if n, _ := res.RowsAffected(); n == 0 {
+			tx.Rollback()
 			continue
 		}
-		_, _ = s.db.ExecContext(ctx, `INSERT INTO tracker_claims(task_id,owner,expires_at,heartbeat_at) VALUES(?,?,?,?)
+		_, err = tx.ExecContext(ctx, `INSERT INTO tracker_claims(task_id,owner,expires_at,heartbeat_at) VALUES(?,?,?,?)
 			ON CONFLICT(task_id) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at,heartbeat_at=excluded.heartbeat_at`,
 			t.ID, owner, until.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
-		_ = s.addEvent(ctx, t.ID, "claimed", owner, "")
-		return s.Get(ctx, t.ID)
+		if err == nil {
+			err = insertEventTx(ctx, tx, t.ID, "claimed", owner, "")
+		}
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		claimed, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tracker_tasks WHERE id=?`, t.ID))
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		if err = tx.Commit(); err != nil {
+			return nil, err
+		}
+		return claimed, nil
 	}
 	return nil, nil
 }
 
-func (s *Service) Heartbeat(ctx context.Context, id, owner string, lease time.Duration) error {
-	until := time.Now().Add(lease).Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx, `UPDATE tracker_claims SET expires_at=?,heartbeat_at=? WHERE task_id=? AND owner=?`,
-		until, time.Now().Format(time.RFC3339Nano), id, owner)
+func (s *Service) Heartbeat(ctx context.Context, id, owner string, revision int64, lease time.Duration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("claim not held by %s", owner)
+	defer tx.Rollback()
+	until := time.Now().Add(lease).Format(time.RFC3339Nano)
+	now := time.Now().Format(time.RFC3339Nano)
+	if err = requireOne(tx.ExecContext(ctx, `UPDATE tracker_claims SET expires_at=?,heartbeat_at=? WHERE task_id=? AND owner=? AND julianday(expires_at)>julianday(?)`,
+		until, now, id, owner, now)); err != nil {
+		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET claim_until=? WHERE id=?`, until, id)
-	return err
+	if err = requireOne(tx.ExecContext(ctx, `UPDATE tracker_tasks SET claim_until=? WHERE id=? AND project_id=? AND revision=? AND claim_owner=?`, until, id, s.project.ID, revision, owner)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Service) ExpireClaims(ctx context.Context) error {
-	now := time.Now().Format(time.RFC3339Nano)
-	rows, err := s.db.QueryContext(ctx, `SELECT task_id,owner FROM tracker_claims WHERE expires_at < ?`, now)
-	if err != nil {
-		return err
-	}
-	var expired []struct{ id, owner string }
-	for rows.Next() {
-		var id, owner string
-		if err := rows.Scan(&id, &owner); err == nil {
-			expired = append(expired, struct{ id, owner string }{id, owner})
-		}
-	}
-	rows.Close()
-	for _, e := range expired {
-		_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee='',claim_owner='',claim_until=NULL,updated_at=? WHERE id=? AND status IN (?,?)`,
-			string(StatusReady), now, e.id, string(StatusClaimed), string(StatusInProgress))
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, e.id)
-		_ = s.addEvent(ctx, e.id, "lease_expired", "queue", "")
-	}
-	return nil
+	_, err := s.interrupt(ctx, true, "lease expired")
+	return err
 }
 
 func (s *Service) doneTaskSet(ctx context.Context) (map[string]bool, error) {
@@ -683,29 +815,72 @@ func (s *Service) doneTaskSet(ctx context.Context) (map[string]bool, error) {
 }
 
 func (s *Service) RecoverInterrupted(ctx context.Context, reason string) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tracker_tasks WHERE project_id=? AND status IN (?,?)`, s.project.ID, string(StatusClaimed), string(StatusInProgress))
+	return s.interrupt(ctx, false, reason)
+}
+
+func (s *Service) interrupt(ctx context.Context, expiredOnly bool, reason string) (int, error) {
+	now := time.Now().Format(time.RFC3339Nano)
+	if expiredOnly {
+		var found int
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tracker_claims c JOIN tracker_tasks t ON t.id=c.task_id WHERE t.project_id=? AND julianday(c.expires_at)<=julianday(?))`, s.project.ID, now).Scan(&found)
+		if err != nil || found == 0 {
+			return 0, err
+		}
+	}
+	if err := s.recoverCommits(ctx, expiredOnly); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `UPDATE tracker_tasks SET status='ready',assignee='',claim_owner='',claim_until=NULL,updated_at=?,ready_at=?
+		WHERE project_id=? AND status IN ('claimed','in_progress')
+		AND (NOT ? OR EXISTS(SELECT 1 FROM tracker_claims c WHERE c.task_id=tracker_tasks.id AND julianday(c.expires_at)<=julianday(?)))
+		RETURNING id`, now, now, s.project.ID, expiredOnly, now)
 	if err != nil {
 		return 0, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
 		}
+		ids = append(ids, id)
 	}
 	rows.Close()
-	now := time.Now().Format(time.RFC3339Nano)
+	if err = rows.Err(); err != nil {
+		return 0, err
+	}
+	typ := "recovered"
+	if expiredOnly {
+		typ = "lease_expired"
+	}
+	logs := map[string]string{}
 	for _, id := range ids {
 		var attemptID string
-		_ = s.db.QueryRowContext(ctx, `SELECT id FROM task_attempts WHERE task_id=? AND status='running' ORDER BY attempt_no DESC LIMIT 1`, id).Scan(&attemptID)
-		_, _ = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,assignee='',claim_owner='',claim_until=NULL,updated_at=? WHERE id=?`, string(StatusReady), now, id)
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, id)
-		_, _ = s.db.ExecContext(ctx, `UPDATE task_attempts SET status='interrupted',finished_at=? WHERE task_id=? AND status='running'`, now, id)
-		if attemptID != "" {
+		err = tx.QueryRowContext(ctx, `UPDATE task_attempts SET status='interrupted',finished_at=? WHERE task_id=? AND status='running' RETURNING id`, now, id).Scan(&attemptID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		logs[id] = attemptID
+		if _, err = tx.ExecContext(ctx, `DELETE FROM tracker_claims WHERE task_id=?`, id); err != nil {
+			return 0, err
+		}
+		if err = insertEventTx(ctx, tx, id, typ, "queue", reason); err != nil {
+			return 0, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if attemptID := logs[id]; attemptID != "" {
 			s.Log(ctx, id, attemptID, "warn", "system", "Attempt interrupted: "+reason)
 		}
-		_ = s.addEvent(ctx, id, "recovered", "queue", reason)
 		_ = s.RefreshDependencyBlockers(ctx, id)
 	}
 	return len(ids), nil
@@ -748,8 +923,8 @@ func (s *Service) SetDependencies(ctx context.Context, id string, deps []string,
 func (s *Service) AssignBatch(ctx context.Context, ids []string, batchID string) error {
 	now := time.Now().Format(time.RFC3339Nano)
 	for _, id := range ids {
-		_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,status=?,updated_at=?,ready_at=COALESCE(ready_at,?) WHERE id=? AND project_id=?`,
-			batchID, string(StatusReady), now, now, id, s.project.ID)
+		_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=CASE WHEN run_id='' THEN ? ELSE run_id END,status=?,updated_at=?,ready_at=COALESCE(ready_at,?) WHERE id=? AND project_id=? AND (run_id='' OR run_id=?)`,
+			batchID, batchID, string(StatusReady), now, now, id, s.project.ID, batchID)
 		if err != nil {
 			return err
 		}
@@ -793,22 +968,17 @@ func (s *Service) FailToBacklog(ctx context.Context, id, actor, reason string) e
 }
 
 func (s *Service) SetTaskStatus(ctx context.Context, id string, status TaskStatus, actor string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET status=?,updated_at=? WHERE id=? AND project_id=?`,
-		string(status), time.Now().Format(time.RFC3339Nano), id, s.project.ID)
-	if err != nil {
-		return err
-	}
-	_ = s.addEvent(ctx, id, "transition", actor, string(status))
-	if status == StatusReady || status == StatusBlocked {
-		return s.RefreshDependencyBlockers(ctx, id)
-	}
-	return nil
+	_, err := s.Transition(ctx, id, status, actor)
+	return err
 }
 
 func (s *Service) StartAttempt(ctx context.Context, taskID string, attemptNo int, agentID, worker, model string) (*Attempt, error) {
 	a := &Attempt{ID: domain.NewID("att"), TaskID: taskID, AttemptNo: attemptNo, AgentID: agentID, Worker: worker, Model: model, Status: "running", StartedAt: time.Now()}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO task_attempts(id,task_id,attempt_no,agent_id,worker,model,status,started_at) VALUES(?,?,?,?,?,?,?,?)`,
-		a.ID, a.TaskID, a.AttemptNo, a.AgentID, a.Worker, a.Model, a.Status, a.StartedAt.Format(time.RFC3339Nano))
+	err := requireOne(s.db.ExecContext(ctx, `INSERT INTO task_attempts(id,task_id,attempt_no,agent_id,worker,model,status,started_at)
+		SELECT ?,?,?,?,?,?,?,? FROM tracker_tasks WHERE id=? AND project_id=?
+		AND NOT EXISTS (SELECT 1 FROM task_attempts WHERE task_id=? AND status='running')
+		AND ((claim_owner='' AND status IN ('ready','in_progress')) OR (claim_owner=? AND attempts=? AND status='in_progress'))`,
+		a.ID, a.TaskID, a.AttemptNo, a.AgentID, a.Worker, a.Model, a.Status, a.StartedAt.Format(time.RFC3339Nano), taskID, s.project.ID, taskID, worker, attemptNo))
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +986,7 @@ func (s *Service) StartAttempt(ctx context.Context, taskID string, attemptNo int
 }
 
 func (s *Service) FinishAttempt(ctx context.Context, attemptID, status, branch, commit string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE task_attempts SET status=?,finished_at=?,branch=?,commit_hash=? WHERE id=?`,
+	_, _ = s.db.ExecContext(ctx, `UPDATE task_attempts SET status=?,finished_at=?,branch=?,commit_hash=? WHERE id=? AND status='running'`,
 		status, time.Now().Format(time.RFC3339Nano), branch, commit, attemptID)
 }
 
@@ -890,13 +1060,13 @@ func canTransition(from, to TaskStatus) bool {
 	case StatusBacklog:
 		return to == StatusReady || to == StatusCancelled
 	case StatusReady:
-		return to == StatusClaimed || to == StatusBacklog || to == StatusBlocked || to == StatusCancelled
+		return to == StatusClaimed || to == StatusBacklog || to == StatusBlocked || to == StatusCancelled || to == StatusNeedsPlanning
 	case StatusClaimed:
 		return to == StatusInProgress || to == StatusReady || to == StatusBlocked || to == StatusCancelled
 	case StatusInProgress:
-		return to == StatusReview || to == StatusBlocked || to == StatusCancelled || to == StatusReady || to == StatusBacklog
+		return to == StatusReview || to == StatusBlocked || to == StatusCancelled || to == StatusReady || to == StatusBacklog || to == StatusNeedsPlanning
 	case StatusReview:
-		return to == StatusDone || to == StatusReady || to == StatusBlocked
+		return to == StatusDone || to == StatusReady || to == StatusBlocked || to == StatusCancelled
 	case StatusNeedsPlanning:
 		return to == StatusReady || to == StatusBacklog || to == StatusDone || to == StatusBlocked || to == StatusCancelled
 	case StatusBlocked:
@@ -1127,7 +1297,9 @@ func (s *Service) SaveResult(ctx context.Context, taskID, attemptID string, atte
 		return nil, err
 	}
 	defer tx.Rollback()
-	_, _ = tx.ExecContext(ctx, `UPDATE task_results SET verdict='rejected',decided_at=?,decided_by='superseded' WHERE task_id=? AND verdict='pending'`, now.Format(time.RFC3339Nano), taskID)
+	if _, err = tx.ExecContext(ctx, `UPDATE task_results SET verdict='superseded',decided_at=?,decided_by='superseded' WHERE task_id=? AND verdict='pending'`, now.Format(time.RFC3339Nano), taskID); err != nil {
+		return nil, err
+	}
 	res := &Result{ID: domain.NewID("res"), TaskID: taskID, AttemptID: attemptID, AttemptNo: attemptNo, Content: content, Verdict: "pending", CreatedAt: now}
 	_, err = tx.ExecContext(ctx, `INSERT INTO task_results(id,task_id,attempt_id,attempt_no,content,verdict,created_at) VALUES(?,?,?,?,?,?,?)`,
 		res.ID, res.TaskID, res.AttemptID, res.AttemptNo, res.Content, res.Verdict, now.Format(time.RFC3339Nano))
@@ -1142,7 +1314,7 @@ func (s *Service) SaveResult(ctx context.Context, taskID, attemptID string, atte
 
 func (s *Service) Results(ctx context.Context, taskID string) ([]Result, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,task_id,attempt_id,attempt_no,content,verdict,feedback,created_at,decided_at,decided_by
-		FROM task_results WHERE task_id=? ORDER BY created_at DESC`, taskID)
+		FROM task_results WHERE task_id=? ORDER BY created_at DESC, rowid DESC`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1165,11 +1337,43 @@ func (s *Service) Results(ctx context.Context, taskID string) ([]Result, error) 
 	return out, rows.Err()
 }
 
-func (s *Service) decidePendingResults(ctx context.Context, taskID, verdict, actor, feedback string) {
+func decideTx(ctx context.Context, tx *sql.Tx, taskID string, to TaskStatus, actor, feedback string) error {
 	now := time.Now().Format(time.RFC3339Nano)
-	_, _ = s.db.ExecContext(ctx, `UPDATE task_results SET verdict=?,decided_at=?,decided_by=?,
-		feedback=CASE WHEN ?<>'' THEN ? ELSE feedback END WHERE task_id=? AND verdict='pending'`,
-		verdict, now, actor, feedback, feedback, taskID)
+	verdict := "rejected"
+	switch to {
+	case StatusDone:
+		verdict = "approved"
+	case StatusCancelled:
+		verdict = "cancelled"
+	}
+	var id string
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),coalesce(max(id),'') FROM task_results WHERE task_id=? AND verdict='pending'`, taskID).Scan(&n, &id); err != nil {
+		return err
+	}
+	if n > 1 {
+		return ErrConflict
+	}
+	if n == 1 {
+		if err := requireOne(tx.ExecContext(ctx, `UPDATE task_results SET verdict=?,decided_at=?,decided_by=?,
+			feedback=CASE WHEN ?<>'' THEN ? ELSE feedback END WHERE id=? AND verdict='pending'`, verdict, now, actor, feedback, feedback, id)); err != nil {
+			return err
+		}
+		if err := insertEventTx(ctx, tx, taskID, "result."+verdict, actor, id); err != nil {
+			return err
+		}
+	}
+	if feedback != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tracker_comments(id,task_id,author,body,created_at) VALUES(?,?,?,?,?)`, domain.NewID("cmt"), taskID, actor, feedback, now); err != nil {
+			return err
+		}
+		if to == StatusReady {
+			note := "Review feedback from " + actor + ":\n" + feedback
+			_, err := tx.ExecContext(ctx, `UPDATE tracker_tasks SET context=CASE WHEN trim(context)='' THEN ? ELSE context || char(10) || char(10) || ? END WHERE id=?`, note, note, taskID)
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) SetPendingResultFeedback(ctx context.Context, taskID, feedback string) {
@@ -1209,7 +1413,7 @@ func (s *Service) backfillResults() {
 	}
 }
 
-const taskColumns = `id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,attempts,branch,base_commit,commit_hash,verify_status,verify_output,claim_owner,claim_until,failure_reason,failure_at,created_at,updated_at,ready_at`
+const taskColumns = `id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,attempts,branch,base_commit,commit_hash,verify_status,verify_output,claim_owner,claim_until,failure_reason,failure_at,created_at,updated_at,ready_at,revision,replaces_task_id,cancel_reason`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -1222,7 +1426,7 @@ func scanTask(row scanner) (*Task, error) {
 	var claimUntil, readyAt, failureAt sql.NullString
 	err := row.Scan(&t.ID, &t.ProjectID, &t.Number, &t.Title, &t.Description, &t.Context, &requirements, &constraints, &verification, &outOfScope, &t.Complexity, &t.ComplexityReason, &t.Priority,
 		&t.Status, &t.Component, &labels, &t.Epic, &t.Kind, &t.ParentID, &deps, &scope, &acceptance, &t.CreatedBy, &t.OriginSessionID, &t.Assignee,
-		&t.RunID, &t.BatchID, &t.WorkerID, &t.Attempts, &t.Branch, &t.BaseCommit, &t.Commit, &t.VerifyStatus, &t.VerifyOutput, &t.ClaimOwner, &claimUntil, &t.FailureReason, &failureAt, &created, &updated, &readyAt)
+		&t.RunID, &t.BatchID, &t.WorkerID, &t.Attempts, &t.Branch, &t.BaseCommit, &t.Commit, &t.VerifyStatus, &t.VerifyOutput, &t.ClaimOwner, &claimUntil, &t.FailureReason, &failureAt, &created, &updated, &readyAt, &t.Revision, &t.ReplacesTaskID, &t.CancelReason)
 	if err != nil {
 		return nil, err
 	}
@@ -1274,9 +1478,31 @@ func max(a, b int) int {
 }
 
 func (s *Service) SetBatchID(ctx context.Context, id, batchID, runID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=?`,
-		batchID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
-	return err
+	// Do not steal a task from another run; explicit orphan adoption uses
+	// AdoptRunMembership.
+	res, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=? AND (run_id='' OR run_id=?)`,
+		batchID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID, runID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// AdoptRunMembership is the explicit owner-confirmed way to attach an
+// unowned task to a run. It never moves a task that belongs to another run.
+func (s *Service) AdoptRunMembership(ctx context.Context, id, runID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=? AND run_id='' AND batch_id=''`,
+		runID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Service) SetBaseCommit(ctx context.Context, id, commit string) error {

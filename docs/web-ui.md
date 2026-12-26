@@ -148,6 +148,18 @@ Backlog · Ready · In Progress · Needs Planning · Review · Blocked · Done
 Card information includes task ID, priority, complexity, labels, worker and
 branch/commit where available.
 
+The counters above the board are filters: **Active**, **Needs attention**,
+**Done** and **Cancelled**. A run filter narrows the board to one Team run or
+manual tasks. Both are stored in the URL (`?filter=…&run=…`) and restored by
+Back and reload. When active columns are empty, the board opens on the latest
+results. Switch between **Kanban** and **List** layout from the header; the
+card **Actions** menu offers only transitions returned by the API for the
+current task revision. A stale action receives `409`, refreshes the board and
+shows an explanation.
+
+**Start queue** shows the number of Ready tasks in its label and explains why
+no task can be started when the count is zero.
+
 ### Task detail
 
 Task detail contains:
@@ -159,7 +171,15 @@ Task detail contains:
 - branch and commit;
 - edit, retry, review and delete actions.
 
-Tasks that are `claimed` or `in_progress` cannot be deleted.
+Tasks that are `claimed` or `in_progress` cannot be deleted. Deletion lives in
+the **More task actions** menu and opens a separate confirmation dialog; Task
+files and commits remain in Git. The detail header shows outcome, attempts,
+verification, commit and a link to the result tab. Replaced and cancelled tasks
+link to each other, and the cancellation reason stays in the history.
+
+Board dialogs trap Tab/Shift+Tab, make the background inert, close the topmost
+dialog on Escape and restore focus to the opener or the board heading. Server
+logs use the same dialog behavior.
 
 ### Dependency blockers
 
@@ -171,7 +191,8 @@ A Ready task whose dependencies are not Done is automatically moved to
 
 When all dependency blockers are resolved the task returns to Ready
 automatically. Question blockers work the same way after the question is
-answered or deleted. **Blocked by** shows only unresolved blockers. Completed
+answered or deleted. **Blocked by** shows only unresolved blockers. Resolved
+blockers are summarized separately under **Earlier blockers**; completed
 dependencies remain available under **Depends on**.
 
 ### Task results

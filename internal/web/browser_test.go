@@ -507,6 +507,115 @@ profiles:
 	runBrowser(t, env, "board", project)
 }
 
+func TestBoardHistoryBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "History Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tr, err := tracker.New(st.DB(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moveDone := func(id string) {
+		t.Helper()
+		for _, status := range []tracker.TaskStatus{tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone} {
+			if _, err := tr.Transition(ctx, id, status, "test"); err != nil {
+				t.Fatalf("transition %s: %v", id, err)
+			}
+		}
+	}
+	doneIDs := map[string]string{}
+	for i := 1; i <= 5; i++ {
+		title := fmt.Sprintf("Completed task %d", i)
+		task, err := tr.Create(ctx, tracker.CreateInput{
+			Title: title, Description: title, Complexity: 1, Priority: 3,
+			Status: tracker.StatusReady, CreatedBy: "user",
+		}, "user")
+		if err != nil {
+			t.Fatal(err)
+		}
+		moveDone(task.ID)
+		doneIDs[title] = task.ID
+	}
+	old, err := tr.Create(ctx, tracker.CreateInput{
+		Title: "Old replaced task", Description: "Superseded requirement", Complexity: 1, Priority: 3,
+		Status: tracker.StatusReady, CreatedBy: "user",
+	}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.TransitionAt(ctx, old.ID, 0, tracker.StatusCancelled, "test", "superseded by replacement"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := tr.Create(ctx, tracker.CreateInput{
+		Title: "Replacement task", Description: "Replaces the cancelled task", Complexity: 1, Priority: 4,
+		Status: tracker.StatusReady, CreatedBy: "master", RunID: "run_alpha", BatchID: "run_alpha",
+		ReplacesTaskID: old.ID,
+	}, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []tracker.TaskStatus{tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview} {
+		if _, err := tr.Transition(ctx, replacement.ID, status, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tr.SaveResult(ctx, replacement.ID, "att_done", 1, "Implemented and verified"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetVerification(ctx, replacement.ID, "passed", "verification: passed\n- go test ./...: exit 0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetExecution(ctx, replacement.ID, "feature/replacement", "abc123def456", "run_alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Transition(ctx, replacement.ID, tracker.StatusDone, "test"); err != nil {
+		t.Fatal(err)
+	}
+	doneIDs["Replacement task"] = replacement.ID
+	beta, err := tr.Create(ctx, tracker.CreateInput{
+		Title: "Run beta task", Description: "Second run", Complexity: 1, Priority: 3,
+		Status: tracker.StatusReady, CreatedBy: "master", RunID: "run_beta", BatchID: "run_beta",
+	}, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moveDone(beta.ID)
+	doneIDs["Run beta task"] = beta.ID
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "board-history", project, old.ID, replacement.ID, doneIDs["Completed task 2"])
+}
+
 func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {
 	t.Helper()
 	s := NewServer()

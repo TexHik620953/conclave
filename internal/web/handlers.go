@@ -35,7 +35,9 @@ type postReq struct {
 	Model        string          `json:"model"`
 	Effort       string          `json:"effort"`
 	TaskID       string          `json:"task_id"`
+	Revision     int64           `json:"revision"`
 	Status       string          `json:"status"`
+	Reason       string          `json:"reason"`
 	Body         string          `json:"body"`
 	Action       string          `json:"action"`
 	Path         string          `json:"path"`
@@ -200,7 +202,9 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 		"pending_question": pendingQuestion,
 	}
 	if st.Session.Mode == domain.ModeConclave {
-		p["conclave"] = ws.App.Conclave().Snapshot()
+		svc := ws.App.Conclave()
+		p["conclave"] = svc.Snapshot()
+		p["reconcile"] = svc.Reconcile(context.Background())
 	}
 	return p
 }
@@ -1025,6 +1029,9 @@ func (s *Server) questionsAnswer(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
+	if svc := ws.App.Conclave(); svc != nil {
+		_ = svc.Wake(r.Context())
+	}
 	writeJSON(w, http.StatusOK, set)
 }
 
@@ -1092,6 +1099,28 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "tasks": tasks, "queue": ws.App.Queue().Status(), "team_runs": runs})
 }
 
+func (s *Server) boardRun(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if runID == "" {
+		httpError(w, fmt.Errorf("run_id is required"), http.StatusBadRequest)
+		return
+	}
+	run, err := ws.App.Run(r.Context(), runID)
+	if err != nil {
+		httpError(w, fmt.Errorf("run %s not found", runID), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws.ID,
+		"run":          domain.SummarizeRun(run),
+	})
+}
+
 func (s *Server) boardTask(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		ws := s.get(r.URL.Query().Get("id"))
@@ -1130,7 +1159,11 @@ func (s *Server) boardTransition(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	task, err := ws.App.Tracker().Transition(r.Context(), req.TaskID, tracker.TaskStatus(req.Status), "user")
+	task, err := ws.App.Tracker().TransitionAt(r.Context(), req.TaskID, req.Revision, tracker.TaskStatus(req.Status), "user", req.Reason)
+	if err == tracker.ErrConflict {
+		httpError(w, err, http.StatusConflict)
+		return
+	}
 	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
@@ -1194,7 +1227,19 @@ func (s *Server) boardTaskDetail(w http.ResponseWriter, r *http.Request) {
 	if results == nil {
 		results = []tracker.Result{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"task": task, "comments": comments, "events": events, "attempts": attempts, "results": results})
+	activeBlockers := []tracker.Blocker{}
+	blockerHistory := []tracker.Blocker{}
+	for _, blocker := range task.Blockers {
+		if blocker.ResolvedAt == nil {
+			activeBlockers = append(activeBlockers, blocker)
+		} else {
+			blockerHistory = append(blockerHistory, blocker)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task": task, "active_blockers": activeBlockers, "blocker_history": blockerHistory,
+		"comments": comments, "events": events, "attempts": attempts, "results": results,
+	})
 }
 
 func (s *Server) boardTaskLogs(w http.ResponseWriter, r *http.Request) {

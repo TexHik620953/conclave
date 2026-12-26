@@ -19,6 +19,7 @@ import (
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/store"
+	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/tui"
 	"github.com/texhik/conclave/internal/web"
 )
@@ -58,6 +59,8 @@ func run() error {
 		return runHeadless(cwd, args)
 	case "sessions":
 		return sessionsCmd()
+	case "board":
+		return boardCmd(cwd, args)
 	case "serve":
 		return serveCmd(args)
 	case "tui":
@@ -211,6 +214,96 @@ func serveCmd(args []string) error {
 	return nil
 }
 
+func boardCmd(cwd string, args []string) error {
+	repair := false
+	adoptRun := ""
+	for i, arg := range args {
+		switch arg {
+		case "audit":
+		case "--repair":
+			repair = true
+		case "adopt":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: conclave board adopt <run_id>")
+			}
+			adoptRun = args[i+1]
+		default:
+			if adoptRun == "" {
+				return fmt.Errorf("usage: conclave board audit [--repair] | adopt <run_id>")
+			}
+		}
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(abs, ".conclave", "conclave.db")
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("no board database at %s", path)
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if adoptRun != "" {
+		tr, err := tracker.New(st.DB(), abs)
+		if err != nil {
+			return err
+		}
+		review, err := tr.List(ctx, tracker.Filter{Status: []tracker.TaskStatus{tracker.StatusReview}, Limit: 1000})
+		if err != nil {
+			return err
+		}
+		adopted := 0
+		for _, task := range review {
+			if task.RunID != "" || task.BatchID != "" {
+				continue
+			}
+			if err := tr.AdoptRunMembership(ctx, task.ID, adoptRun); err != nil {
+				return err
+			}
+			fmt.Printf("adopted %s -> %s\n", task.ID, adoptRun)
+			adopted++
+		}
+		if adopted == 0 {
+			fmt.Println("No unowned Review tasks to adopt.")
+		}
+		return nil
+	}
+	var issues []tracker.Issue
+	if repair {
+		tr, err := tracker.New(st.DB(), abs)
+		if err != nil {
+			return err
+		}
+		if _, err := tr.RecoverInterrupted(ctx, "board audit --repair"); err != nil {
+			return err
+		}
+		issues, err = tr.Audit(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		issues, err = tracker.AuditDB(ctx, st.DB(), "")
+		if err != nil {
+			return err
+		}
+	}
+	for _, issue := range issues {
+		fmt.Printf("%s: %s\n", issue.TaskID, issue.Detail)
+	}
+	if len(issues) > 0 {
+		if repair {
+			return fmt.Errorf("%d board discrepancies remain", len(issues))
+		}
+		return fmt.Errorf("%d board discrepancies; run `conclave board audit --repair`", len(issues))
+	}
+	fmt.Println("No board discrepancies.")
+	return nil
+}
+
 func sessionsCmd() error {
 	st, err := store.Open("")
 	if err != nil {
@@ -330,6 +423,8 @@ Usage:
   conclave login [openai]       sign in with ChatGPT for OpenAI plan usage
   conclave logout [openai]      sign out of ChatGPT
   conclave sessions             list recent sessions
+  conclave board audit [--repair]  report or repair Board state without approving results
+  conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
   conclave version
 
 Environment:

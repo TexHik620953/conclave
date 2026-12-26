@@ -4,6 +4,7 @@ import { Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDow
 import { readRoute, routePath } from './routes'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
+import AppDialog from './components/AppDialog.vue'
 import WorkspaceHome from './components/WorkspaceHome.vue'
 import Mark from './components/Mark.vue'
 import ModelStatus from './components/ModelStatus.vue'
@@ -205,6 +206,8 @@ async function restoreRoute() {
     store.view = route.view
     store.openTaskId = route.task
     store.openQuestionId = route.question
+    store.boardFilter = route.filter
+    store.boardRun = route.run
   } catch (e) {
     toast(e.message, 'error')
     closeWorkspace()
@@ -446,7 +449,7 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
       <div class="side-bottom">
         <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
         <button class="settings-link" :class="{ active: store.view === 'config' }" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
-        <div class="connection"><span :class="{ dot: true, on: store.connected }"></span>{{ store.connected ? 'Server connected' : 'Server offline' }}</div>
+        <div class="connection" role="status" aria-live="polite"><span :class="{ dot: true, on: store.connected }"></span>{{ store.connected ? 'Server connected' : 'Server offline' }}</div>
       </div>
     </aside>
 
@@ -508,13 +511,11 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
     </main>
 
     <ChatHistory ref="historyPanel" />
-    <div v-if="store.logsOpen" class="modal-backdrop" @click.self="store.logsOpen=false">
-      <div class="modal logs-modal">
-        <header><div><h3>Server logs</h3><p class="muted">In-memory log of API and agent requests</p></div><button @click="store.logsOpen=false">×</button></header>
-        <pre class="logs-content">{{ store.logs.length ? store.logs.join('\n') : 'No log entries yet.' }}</pre>
-        <footer><button class="btn ghost" @click="store.logsOpen=false">Close</button></footer>
-      </div>
-    </div>
+    <AppDialog :open="store.logsOpen" panel-class="logs-modal" title-id="server-logs-title" fallback-focus=".logs-link" @close="store.logsOpen=false">
+      <header><div><h3 id="server-logs-title">Server logs</h3><p class="muted">In-memory log of API and agent requests</p></div><button class="modal-close" aria-label="Close server logs" @click="store.logsOpen=false">×</button></header>
+      <pre class="logs-content">{{ store.logs.length ? store.logs.join('\n') : 'No log entries yet.' }}</pre>
+      <footer><button class="btn ghost" @click="store.logsOpen=false">Close</button></footer>
+    </AppDialog>
 
     <dialog ref="modelPicker" aria-label="Chat model" class="history-dialog model-dialog" @click.self="modelPicker.close()" @keydown.esc.prevent="modelPicker.close()" @cancel.prevent="modelPicker.close()">
       <div>

@@ -29,30 +29,38 @@ import (
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 
 type Deps struct {
-	Config    *config.Config
-	Profile   config.Profile
-	Tracker   *tracker.Service
-	Bus       *event.Bus
-	Cwd       string
-	Client    ClientFactory
-	Usage     *usage.Service
-	Questions *questions.Service
-	MCP       *mcp.Manager
+	Config     *config.Config
+	Profile    config.Profile
+	Tracker    *tracker.Service
+	Bus        *event.Bus
+	Cwd        string
+	Client     ClientFactory
+	Usage      *usage.Service
+	Questions  *questions.Service
+	MCP        *mcp.Manager
+	ClaimScope tracker.ClaimScope
 }
 
 type Status struct {
-	Running bool           `json:"running"`
-	Active  int            `json:"active"`
-	Workers map[string]int `json:"workers"`
+	Running   bool           `json:"running"`
+	Active    int            `json:"active"`
+	Workers   map[string]int `json:"workers"`
+	Providers map[string]int `json:"providers,omitempty"`
+	Waiting   string         `json:"waiting,omitempty"`
+	LastError string         `json:"last_error,omitempty"`
+	Since     time.Time      `json:"since,omitempty"`
 }
 
 type Runner struct {
-	deps      Deps
-	mu        sync.Mutex
-	run       bool
-	active    map[string]int
-	providers map[string]int
-	cancel    context.CancelFunc
+	deps         Deps
+	mu           sync.Mutex
+	run          bool
+	active       map[string]int
+	providers    map[string]int
+	cancel       context.CancelFunc
+	waiting      string
+	lastError    string
+	waitingSince time.Time
 }
 
 func New(d Deps) *Runner {
@@ -63,11 +71,13 @@ func (r *Runner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	if r.run {
 		r.mu.Unlock()
-		return fmt.Errorf("queue is already running")
+		return fmt.Errorf("queue is %w", domain.ErrAlreadyRunning)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r.run = true
 	r.cancel = cancel
+	r.waiting, r.lastError = "", ""
+	r.waitingSince = time.Time{}
 	r.mu.Unlock()
 	r.deps.Tracker.SetQueueRunning(context.Background(), true)
 	r.publish("queue.changed", "queue started")
@@ -93,7 +103,43 @@ func (r *Runner) Status() Status {
 	for k, v := range r.active {
 		w[k] = v
 	}
-	return Status{Running: r.run, Active: sum(w), Workers: w}
+	p := map[string]int{}
+	for k, v := range r.providers {
+		p[k] = v
+	}
+	return Status{Running: r.run, Active: sum(w), Workers: w, Providers: p, Waiting: r.waiting, LastError: r.lastError, Since: r.waitingSince}
+}
+
+func (r *Runner) setWaiting(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if reason == "" {
+		r.waiting = ""
+		r.waitingSince = time.Time{}
+		return
+	}
+	if r.waiting != reason {
+		r.waiting = reason
+		r.waitingSince = time.Now()
+	}
+}
+
+func (r *Runner) recordError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	r.mu.Lock()
+	changed := r.lastError != text
+	r.lastError = text
+	r.mu.Unlock()
+	return changed
+}
+
+func (r *Runner) clearError() {
+	r.mu.Lock()
+	r.lastError = ""
+	r.mu.Unlock()
 }
 
 func (r *Runner) Running() bool {
@@ -124,27 +170,62 @@ func (r *Runner) loop(ctx context.Context) {
 }
 
 func (r *Runner) tryDispatch(ctx context.Context) bool {
+	scope := r.deps.ClaimScope
+	if scope == "" {
+		scope = tracker.ProjectScope
+	}
+	waiting := ""
 	for _, w := range r.deps.Profile.Workers {
-		if !r.hasSlot(w) {
-			continue
-		}
 		slots := []tracker.WorkerSlot{{ID: w.ID, Complexities: w.Complexity, Labels: nil}}
-		task, err := r.deps.Tracker.ClaimNext(ctx, w.ID, slots, 15*time.Minute)
+		task, err := r.deps.Tracker.ClaimNextWithCheck(ctx, scope, w.ID, slots, 15*time.Minute, func(t tracker.Task) error {
+			attemptWorker := workerForAttempt(w, t.Attempts+1)
+			if strings.TrimSpace(attemptWorker.Model) == "" {
+				waiting = fmt.Sprintf("worker %s has no model for attempt %d", w.ID, t.Attempts+1)
+				return fmt.Errorf("%s", waiting)
+			}
+			_, model, err := r.deps.Client(attemptWorker.Model)
+			if err != nil {
+				waiting = fmt.Sprintf("worker %s model %q unavailable before attempt %d: %v", w.ID, attemptWorker.Model, t.Attempts+1, err)
+				return err
+			}
+			if !r.hasSlotFor(w, model.Provider) {
+				waiting = fmt.Sprintf("no free slot for worker %s on provider %s", w.ID, model.Provider)
+				return fmt.Errorf("no free slot")
+			}
+			return nil
+		})
 		if err != nil {
+			if r.recordError(err) {
+				r.publish("queue.error", "cannot claim task: "+err.Error())
+			}
 			continue
 		}
 		if task == nil {
 			continue
 		}
-		r.addActive(w, task.ID)
+		attemptWorker := workerForAttempt(w, task.Attempts)
+		client, model, err := r.deps.Client(attemptWorker.Model)
+		if err != nil {
+			// The check above just accepted the same task/model. This can only
+			// happen if configuration changed concurrently.
+			if r.recordError(err) {
+				r.publish("queue.error", "cannot resolve model for "+task.ID+": "+err.Error())
+			}
+			_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, w.ID)
+			continue
+		}
+		r.addActive(w.ID, model.Provider)
+		r.setWaiting("")
+		r.clearError()
 		r.publish("queue.changed", "task claimed: "+task.ID)
-		go r.execute(ctx, *task, w)
+		go r.execute(ctx, *task, w, attemptWorker, client, model, model.Provider)
 		return true
 	}
+	r.setWaiting(waiting)
 	return false
 }
 
-func (r *Runner) hasSlot(w config.WorkerConfig) bool {
+func (r *Runner) hasSlotFor(w config.WorkerConfig, provider string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	limit := w.Instances
@@ -158,59 +239,66 @@ func (r *Runner) hasSlot(w config.WorkerConfig) bool {
 	if max > 0 && sum(r.active) >= max {
 		return false
 	}
-	_, model, err := r.deps.Client(w.Model)
-	if err != nil {
-		return false
+	providerLimit := 0
+	if r.deps.Config != nil {
+		providerLimit = r.deps.Config.Providers[provider].MaxParallel
 	}
-	providerLimit := r.deps.Config.Providers[model.Provider].MaxParallel
 	if providerLimit <= 0 {
 		providerLimit = max
 	}
-	if providerLimit > 0 && r.providers[model.Provider] >= providerLimit {
+	if providerLimit > 0 && r.providers[provider] >= providerLimit {
 		return false
 	}
 	return true
 }
 
-func (r *Runner) addActive(w config.WorkerConfig, taskID string) {
+func (r *Runner) addActive(workerID, provider string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.active[w.ID]++
-	if _, model, err := r.deps.Client(w.Model); err == nil {
-		r.providers[model.Provider]++
+	r.active[workerID]++
+	if provider != "" {
+		r.providers[provider]++
 	}
 }
 
-func (r *Runner) removeActive(w config.WorkerConfig) {
+func (r *Runner) removeActive(workerID, provider string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.active[w.ID] > 0 {
-		r.active[w.ID]--
+	if r.active[workerID] > 0 {
+		r.active[workerID]--
 	}
-	if _, model, err := r.deps.Client(w.Model); err == nil && r.providers[model.Provider] > 0 {
-		r.providers[model.Provider]--
+	if provider != "" && r.providers[provider] > 0 {
+		r.providers[provider]--
 	}
 }
 
-func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.WorkerConfig) {
+func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.WorkerConfig, attemptWorker config.WorkerConfig, client llm.Client, model llm.Model, provider string) {
 	defer func() {
-		r.removeActive(w)
+		r.removeActive(w.ID, provider)
 		r.publish("queue.changed", "task finished: "+task.ID)
 	}()
-	if _, err := r.deps.Tracker.Transition(ctx, task.ID, tracker.StatusInProgress, w.ID); err != nil {
+	active, err := r.deps.Tracker.TransitionAt(ctx, task.ID, task.Revision, tracker.StatusInProgress, w.ID, "")
+	if err != nil || active.Status != tracker.StatusInProgress || active.Attempts != task.Attempts || active.ClaimOwner != w.ID {
 		return
 	}
+	task = *active
 	short := strings.ReplaceAll(task.ID, "-", "")
 	agentID := "board-" + short
-	attemptWorker := workerForAttempt(w, task.Attempts)
-	client, model, err := r.deps.Client(attemptWorker.Model)
+	modelName := attemptWorker.Model
+	if model.Ref != "" {
+		modelName = model.Ref
+	}
+	attempt, err := r.deps.Tracker.StartAttempt(ctx, task.ID, task.Attempts, agentID, w.ID, modelName)
 	if err != nil {
-		r.fail(ctx, task.ID, w.ID, err)
+		r.publish("queue.error", "cannot start attempt "+task.ID+": "+err.Error())
+		_, _ = r.deps.Tracker.TransitionAt(context.Background(), task.ID, task.Revision, tracker.StatusReady, w.ID, "")
 		return
 	}
+	outcome := tracker.Outcome{TaskID: task.ID, AttemptID: attempt.ID, Owner: w.ID, Revision: task.Revision, AttemptNo: task.Attempts, RunID: "board_" + short}
+	fail := func(err error) { r.fail(ctx, outcome, err) }
 	repoDir, err := gitx.ResolveRepo(ctx, r.deps.Cwd, append(append([]string{}, task.WriteScope...), task.Component, task.Title, task.Description)...)
 	if err != nil {
-		r.fail(ctx, task.ID, w.ID, err)
+		fail(err)
 		return
 	}
 	repo := gitx.Repo{Dir: repoDir}
@@ -222,7 +310,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
 		Content: "Execute this project task. Inspect the worktree, implement the change, verify it, and leave the result committed.",
 	}
-	runID := "board_" + short
+	runID := outcome.RunID
 	var base, branch, dir string
 	var history []domain.Message
 	checkpoint, resumed := loadTaskCheckpoint(boardDir, task.ID)
@@ -258,14 +346,14 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		} else {
 			base, err = repo.Snapshot(ctx)
 			if err != nil {
-				r.fail(ctx, task.ID, w.ID, err)
+				fail(err)
 				return
 			}
 		}
 		branch = fmt.Sprintf("conclave/board/%s-a%d", task.ID, task.Attempts)
 		dir = filepath.Join(boardDir, fmt.Sprintf("%s-a%d", task.ID, task.Attempts))
 		if err := repo.WorktreeAdd(ctx, dir, branch, base); err != nil {
-			r.fail(ctx, task.ID, w.ID, err)
+			fail(err)
 			return
 		}
 		history = []domain.Message{initial}
@@ -301,11 +389,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "discarded out-of-scope changes from previous attempt: "+strings.Join(discarded, ", "))
 		}
 	}
-	attempt, err := r.deps.Tracker.StartAttempt(ctx, task.ID, task.Attempts, agentID, w.ID, model.Ref)
-	if err != nil {
-		r.fail(ctx, task.ID, w.ID, err)
-		return
-	}
+	outcome.Branch = branch
 	r.publish("board.changed", "task started: "+task.ID)
 	cp := &taskCheckpoint{TaskID: task.ID, RepoDir: repoDir, Branch: branch, Dir: dir, Base: base, Messages: append([]domain.Message(nil), history...)}
 	saveTaskCheckpoint(boardDir, cp)
@@ -333,14 +417,24 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			case <-heartbeat:
 				return
 			case <-t.C:
-				_ = r.deps.Tracker.Heartbeat(taskCtx, task.ID, w.ID, 15*time.Minute)
+				if err := r.deps.Tracker.Heartbeat(taskCtx, task.ID, w.ID, task.Revision, 15*time.Minute); err != nil {
+					cancel()
+					return
+				}
 			case <-taskCtx.Done():
 				return
 			}
 		}
 	}()
+	defer close(heartbeat)
 	res, runErr := rt.Run(taskCtx, history)
-	close(heartbeat)
+	current, err := r.deps.Tracker.Get(context.Background(), task.ID)
+	if err != nil || current.Revision != task.Revision {
+		if err == nil && current.Attempts == task.Attempts && (current.Status == tracker.StatusNeedsPlanning || current.Status == tracker.StatusBlocked) {
+			r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, string(current.Status), branch, "")
+		}
+		return
+	}
 	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if discarded, cerr := (gitx.Repo{Dir: dir}).DiscardOutsideScopes(cleanCtx, base, task.WriteScope, readOnly); cerr != nil {
 		r.deps.Tracker.Log(cleanCtx, task.ID, attempt.ID, "warn", "error", "could not discard out-of-scope changes: "+cerr.Error())
@@ -362,80 +456,68 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			})
 		}
 	}
-	if runErr != nil {
-		attemptStatus := "failed"
-		if ctx.Err() != nil {
-			attemptStatus = "cancelled"
+	if runErr != nil || ctx.Err() != nil {
+		var scopeBlocked *agent.ScopeBlockedError
+		if errors.As(runErr, &scopeBlocked) && task.Attempts < 2 {
+			r.appendCheckpointFeedback(boardDir, cp, "Previous attempt exceeded its access. Stay within write_scope. Use create_fixture and run_check only if available. Report missing access as a blocker.")
 		}
-		r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, attemptStatus, "", "")
-		if ctx.Err() != nil {
-			_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, "queue")
-			_, _ = r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "cancelled")
-		} else {
-			var scopeBlocked *agent.ScopeBlockedError
-			if errors.As(runErr, &scopeBlocked) && task.Attempts < 2 {
-				r.appendCheckpointFeedback(boardDir, cp,
-					"Previous attempt exceeded its access. Stay within write_scope. Use create_fixture and run_check only if available. Report missing access as a blocker.")
-				r.deps.Tracker.AddComment(context.Background(), task.ID, w.ID, "write_scope violation; retrying once from checkpoint with scope guidance")
-				_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, w.ID)
-				r.publish("board.changed", "task retry after write_scope guidance: "+task.ID)
-			} else {
-				r.fail(ctx, task.ID, w.ID, runErr)
-			}
-		}
-		return
-	}
-	if bt, gerr := r.deps.Tracker.Get(ctx, task.ID); gerr == nil && (bt.Status == tracker.StatusNeedsPlanning || bt.Status == tracker.StatusBlocked) {
-		r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, string(bt.Status), branch, "")
-		r.publish("board.changed", "task waiting: "+task.ID)
+		fail(runErr)
 		return
 	}
 	if !readOnly {
-		verifyCtx, verifyCancel := context.WithTimeout(ctx, verify.DefaultTimeout*2+30*time.Second)
+		verifyCtx, verifyCancel := context.WithTimeout(taskCtx, verify.DefaultTimeout*2+30*time.Second)
 		vres := verify.Run(verifyCtx, r.deps.Config, dir)
 		verifyCancel()
 		if ctx.Err() != nil {
-			r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "cancelled", branch, "")
-			_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, "queue")
+			fail(ctx.Err())
 			return
 		}
 		vtext := verify.Format(vres, 12000)
-		_ = r.deps.Tracker.SetVerification(context.Background(), task.ID, vres.Status, vtext)
+		outcome.VerifyStatus, outcome.VerifyOutput = vres.Status, vtext
 		if !vres.OK() {
 			r.deps.Tracker.Log(context.Background(), task.ID, attempt.ID, "warn", "error", vtext)
 			r.appendCheckpointFeedback(boardDir, cp, "Deterministic verification failed. Fix these failures in the next attempt:\n"+vtext)
-			r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "failed", branch, "")
 			firstLine := strings.SplitN(vtext, "\n", 2)[0]
-			r.fail(ctx, task.ID, w.ID, fmt.Errorf("verification failed: %s", firstLine))
+			fail(fmt.Errorf("verification failed: %s", firstLine))
 			return
 		}
 	}
-	var commit string
 	wtRepo := gitx.Repo{Dir: dir}
-	if readOnly {
-		commit, err = wtRepo.Head(ctx)
-	} else {
-		commit, err = wtRepo.CommitScoped(ctx, "board: "+task.ID+" "+task.Title, task.WriteScope)
-	}
-	if err != nil {
-		r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "failed", branch, "")
-		r.fail(ctx, task.ID, w.ID, err)
-		return
-	}
-	_ = r.deps.Tracker.SetExecution(ctx, task.ID, branch, commit, runID)
-	r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "review", branch, commit)
 	summary := lastAssistant(res.Messages)
 	if summary == "" {
 		summary = "implemented"
 	}
-	_, _ = r.deps.Tracker.SaveResult(ctx, task.ID, attempt.ID, attempt.AttemptNo, summary)
-	_, _ = r.deps.Tracker.AddComment(ctx, task.ID, w.ID, summary)
-	_, err = r.deps.Tracker.Transition(ctx, task.ID, tracker.StatusReview, w.ID)
+	parent, err := wtRepo.Head(taskCtx)
 	if err != nil {
-		r.fail(ctx, task.ID, w.ID, err)
+		fail(err)
 		return
 	}
-	r.publish("board.changed", "task ready for review: "+task.ID)
+	outcome.To, outcome.Summary = tracker.StatusReview, summary
+	if readOnly {
+		outcome.Commit = parent
+	}
+	if err = r.deps.Tracker.PrepareCommit(taskCtx, outcome, dir, parent); err != nil {
+		fail(err)
+		return
+	}
+	if !readOnly {
+		commit, err := wtRepo.CommitScoped(taskCtx, "board: "+task.ID+" "+task.Title+"\n\nConclave-Attempt: "+attempt.ID, task.WriteScope)
+		if err != nil {
+			// A cancelled Git process may already have advanced HEAD.
+			if head, e := wtRepo.Head(context.Background()); e == nil && head == parent {
+				fail(err)
+			} else {
+				r.publish("queue.error", "commit requires recovery: "+task.ID)
+			}
+			return
+		}
+		outcome.Commit = commit
+		if err = r.deps.Tracker.PrepareCommit(context.Background(), outcome, dir, parent); err != nil {
+			r.publish("queue.error", "cannot record commit for "+task.ID+": "+err.Error())
+			return
+		}
+	}
+	r.finalize(outcome)
 }
 
 func clipString(s string, max int) string {
@@ -491,34 +573,29 @@ func workerForAttempt(w config.WorkerConfig, attempt int) config.WorkerConfig {
 	return w
 }
 
-func (r *Runner) fail(ctx context.Context, id, actor string, err error) {
+func (r *Runner) finalize(o tracker.Outcome) {
+	if _, err := r.deps.Tracker.FinalizeAttempt(context.Background(), o); err != nil {
+		r.publish("queue.error", "cannot finalize "+o.TaskID+": "+err.Error())
+	}
+}
+
+func (r *Runner) fail(ctx context.Context, o tracker.Outcome, err error) {
 	var scopeBlocked *agent.ScopeBlockedError
 	var scopeErr *tools.ScopeError
-	if errors.As(err, &scopeBlocked) || errors.As(err, &scopeErr) {
-		reason := "blocked by write_scope/read-only restriction: " + err.Error()
-		_, _ = r.deps.Tracker.AddComment(context.Background(), id, actor, reason)
-		if _, terr := r.deps.Tracker.Transition(context.Background(), id, tracker.StatusBlocked, actor); terr != nil {
-			_ = r.deps.Tracker.FailToBacklog(context.Background(), id, actor, reason)
-		}
-		r.publish("board.changed", "task blocked: "+id+" "+err.Error())
-		return
+	o.To = tracker.StatusReady
+	switch {
+	case ctx.Err() != nil:
+		o.Cancelled, o.Summary = true, "cancelled"
+	case errors.As(err, &scopeBlocked) && o.AttemptNo < 2:
+		o.Summary = "write_scope violation; retrying once from checkpoint with scope guidance"
+	case errors.As(err, &scopeBlocked) || errors.As(err, &scopeErr):
+		o.To, o.Summary = tracker.StatusBlocked, "blocked by write_scope/read-only restriction: "+err.Error()
+	case o.AttemptNo <= maxTaskRetries:
+		o.Summary = fmt.Sprintf("attempt %d/%d failed: %s; retrying from checkpoint", o.AttemptNo, maxTaskRetries+1, err.Error())
+	default:
+		o.To, o.Summary = tracker.StatusBacklog, fmt.Sprintf("failed after %d attempts: %s", o.AttemptNo, err.Error())
 	}
-	task, _ := r.deps.Tracker.Get(context.Background(), id)
-	attempts := 1
-	if task != nil && task.Attempts > 0 {
-		attempts = task.Attempts
-	}
-	if attempts <= maxTaskRetries {
-		_, _ = r.deps.Tracker.AddComment(context.Background(), id, actor,
-			fmt.Sprintf("attempt %d/%d failed: %s; retrying from checkpoint", attempts, maxTaskRetries+1, err.Error()))
-		_, _ = r.deps.Tracker.Transition(context.Background(), id, tracker.StatusReady, actor)
-		r.publish("board.changed", fmt.Sprintf("task retry %d/%d: %s", attempts, maxTaskRetries+1, id))
-		return
-	}
-	reason := fmt.Sprintf("failed after %d attempts: %s", attempts, err.Error())
-	_, _ = r.deps.Tracker.AddComment(context.Background(), id, actor, reason)
-	_ = r.deps.Tracker.FailToBacklog(context.Background(), id, actor, reason)
-	r.publish("board.changed", "task failed: "+id+" "+err.Error())
+	r.finalize(o)
 }
 
 func (r *Runner) publish(typ, text string) {

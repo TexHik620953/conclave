@@ -1006,3 +1006,87 @@ body .app-select-trigger:focus-visible, body .app-select-option:focus-visible { 
 .policy-panel dl > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 6px 0; border-top: 1px solid var(--border-soft); overflow-wrap: anywhere; }
 .policy-panel dd { margin: 0; text-align: right; color: var(--text); }
 .policy-panel .policy-conflict { grid-column: 1 / -1; text-align: left; }
+
+/* Stage 7: Board filters, list, detail summary, dialogs and accessibility */
+.app-dialog-backdrop { z-index: 70; }
+.app-dialog-backdrop .modal:focus { outline: none; }
+.board-shell .board-columns { grid-template-columns: repeat(var(--column-count, 7), minmax(210px, 1fr)); }
+.board-column.cancelled { border-top: 2px solid var(--muted); }
+.status-dot.cancelled { background: var(--muted); }
+.status-pill.cancelled { color: var(--muted); background: var(--panel-2); border-color: var(--border); }
+.board-stats > button.filter-chip { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border-soft); border-radius: 7px; background: var(--panel); color: var(--muted); padding: 4px 8px; font-size: 11px; line-height: 1.15; cursor: pointer; }
+.board-stats > button.filter-chip b { color: var(--text); font-size: 11px; }
+.board-stats > button.filter-chip:hover { border-color: var(--border); color: var(--text); }
+.board-stats > button.filter-chip.selected { border-color: rgba(var(--accent-rgb), .55); background: rgba(var(--accent-rgb), .12); color: var(--text); }
+.board-stats > button.filter-chip.done.selected { border-color: rgba(108, 217, 163, .55); background: rgba(108, 217, 163, .12); }
+.board-stats > button.filter-chip.attention.selected { border-color: rgba(247, 196, 113, .55); background: rgba(247, 196, 113, .12); }
+.board-stats > button.filter-chip.cancelled.selected { border-color: var(--border); background: var(--panel-2); }
+.board-stats .completion-summary { padding: 0; border: 0; background: none; font-size: 11px; }
+.view-toggle { display: inline-flex; border: 1px solid var(--border-soft); border-radius: 8px; overflow: hidden; }
+.view-toggle button { display: inline-grid; place-items: center; width: 34px; height: 36px; color: var(--muted); background: var(--panel); }
+.view-toggle button + button { border-left: 1px solid var(--border-soft); }
+.view-toggle button.active { color: var(--text); background: rgba(var(--accent-rgb), .14); }
+.view-toggle .lucide { width: 15px; height: 15px; }
+.board-actions .app-select { width: 150px; flex: 0 1 150px; }
+.board-actions .app-select-trigger { height: 38px; }
+.board-columns { grid-auto-rows: minmax(0, 1fr); }
+.board-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-bottom: 18px; }
+.board-list-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 10px 12px; text-align: left; color: var(--text); background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 10px; cursor: pointer; }
+.board-list-row:hover { border-color: var(--border); }
+.board-list-row .list-title { font-weight: 550; overflow-wrap: anywhere; }
+.board-list-row .list-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.task-card { position: relative; }
+.card-actions-wrap { position: relative; margin-left: auto; flex: none; }
+.card-actions-btn { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 7px; color: var(--muted); }
+.card-actions-btn:hover, .card-actions-btn[aria-expanded="true"] { color: var(--text); background: var(--panel-3); }
+.card-actions-btn .lucide { width: 15px; height: 15px; }
+.card-actions-menu { position: absolute; right: 0; top: 34px; z-index: 8; min-width: 176px; padding: 5px; display: flex; flex-direction: column; gap: 2px; background: var(--panel); border: 1px solid var(--border); border-radius: 9px; box-shadow: 0 14px 35px rgba(0,0,0,.42); }
+.card-actions-menu button, .task-more-menu button { min-height: 34px; padding: 7px 10px; text-align: left; border-radius: 6px; color: var(--text); font-size: 12px; }
+.card-actions-menu button:hover:not(:disabled), .task-more-menu button:hover:not(:disabled) { background: var(--panel-2); }
+.card-actions-menu button:disabled, .task-more-menu button:disabled { color: var(--dim); }
+.task-links-note { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 8px; font-size: 11px; color: var(--muted); }
+.task-links-note .cancel-note { flex-basis: 100%; color: var(--red); }
+.link-btn { padding: 0; color: var(--accent-2); text-decoration: underline; text-underline-offset: 2px; font-size: inherit; }
+.link-btn:hover { color: var(--text); }
+.attempt-chip { color: var(--muted); font-size: 10px; }
+.task-detail-tools { display: flex; align-items: flex-start; gap: 6px; position: relative; }
+.task-more { position: relative; }
+.more-btn { display: inline-grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; color: var(--muted); }
+.more-btn:hover, .more-btn[aria-expanded="true"] { color: var(--text); background: var(--panel-3); }
+.task-more-menu { position: absolute; right: 0; top: 40px; z-index: 10; min-width: 170px; padding: 5px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 9px; box-shadow: 0 14px 35px rgba(0,0,0,.42); }
+.task-more-menu button { color: var(--red); }
+.side-note { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.side-block .task-link { text-align: left; padding: 2px 0; color: var(--accent-2); font-size: 12px; }
+.detail-outcome { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 14px; margin-bottom: 18px; background: var(--bg-2); border: 1px solid var(--border-soft); border-radius: 11px; }
+.outcome-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.outcome-cell > span { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.outcome-cell b, .outcome-cell .link-btn { font-size: 12px; overflow-wrap: anywhere; }
+.outcome-text { grid-column: 1 / -1; margin: 2px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.verify-preview { grid-column: 1 / -1; margin: 0; max-height: 96px; overflow: auto; padding: 9px 10px; background: var(--panel); border: 1px solid var(--border-soft); border-radius: 7px; color: var(--dim); font: 11px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+.verify-state.passed { color: var(--green); }
+.verify-state.failed { color: var(--red); }
+.verify-state.skipped, .verify-state.none { color: var(--yellow); }
+.blocker-history { margin-top: 18px; color: var(--muted); font-size: 12px; }
+.blocker-history summary { cursor: pointer; color: var(--text); }
+.blocker-history ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; }
+.blocker-history small { display: block; color: var(--dim); }
+.confirm-dialog { width: min(460px, 94vw); }
+.confirm-dialog .modal-footer { justify-content: space-between; }
+.confirm-dialog .modal-footer .form-tip { flex: 1 1 160px; }
+.confirm-dialog .modal-footer > div { flex: none; }
+.reconcile-note { padding: 9px 14px; color: var(--muted); font-size: 12px; line-height: 1.5; border-top: 1px solid rgba(var(--accent-rgb), .14); }
+body :is(button, summary, a, [tabindex], input, select, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.modal-close, .icon-btn { min-width: 36px; min-height: 36px; }
+@media (max-width: 720px) {
+  .board-shell .board-columns { grid-template-columns: repeat(var(--column-count, 7), minmax(240px, 82vw)); }
+  .board-list-row { grid-template-columns: auto minmax(0, 1fr); }
+  .board-list-row .list-meta { grid-column: 1 / -1; }
+  .board-actions .app-select { grid-column: 1 / -1; width: 100%; flex: none; }
+  .detail-outcome { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px; }
+  .modal-close, .more-btn, .card-actions-btn, .view-toggle button { min-width: 44px; min-height: 44px; }
+  .card-actions-btn { width: 44px; height: 44px; }
+  .view-toggle button { width: 44px; height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
