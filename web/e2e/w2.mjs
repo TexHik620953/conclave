@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { dumpFailure, instrumentPage } from './failure.mjs'
 import { chromium } from 'playwright-core'
 
 const [host, project] = process.argv.slice(2)
@@ -17,6 +18,7 @@ await context.addInitScript(() => {
 })
 const page = await context.newPage()
 page.setDefaultTimeout(8000)
+instrumentPage(page)
 const errors = []
 page.on('pageerror', e => errors.push(e.message))
 
@@ -53,6 +55,7 @@ try {
   await page.locator('.task-card').filter({ hasText: 'Reconnect task' }).waitFor()
   assert.deepEqual(errors, [])
 } catch (e) {
+  await dumpFailure(page, 'w2', errors)
   console.error(page.url(), await page.locator('body').innerText(), errors)
   throw e
 } finally {

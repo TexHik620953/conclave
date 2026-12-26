@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { dumpFailure, instrumentPage } from './failure.mjs'
 import { chromium } from 'playwright-core'
 
 const [host, root] = process.argv.slice(2)
@@ -6,6 +7,7 @@ const browser = await chromium.launch(process.env.CHROME_BIN
   ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
 const page = await browser.newPage()
 page.setDefaultTimeout(6000)
+instrumentPage(page)
 const errors = []
 page.on('pageerror', e => errors.push(e.message))
 try {
@@ -44,6 +46,10 @@ try {
     }
   }
   assert.deepEqual(errors, [])
+} catch (e) {
+  await dumpFailure(page, 'team', errors)
+  console.error(page.url(), await page.locator('body').innerText().catch(() => ''), e)
+  throw e
 } finally {
   await browser.close()
 }

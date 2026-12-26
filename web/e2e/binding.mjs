@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { dumpFailure, instrumentPage } from './failure.mjs'
 import { chromium } from 'playwright-core'
 
 const [host, project, projectId, taskId] = process.argv.slice(2)
@@ -6,6 +7,7 @@ const browser = await chromium.launch(process.env.CHROME_BIN
   ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
 const page = await browser.newPage()
 page.setDefaultTimeout(8000)
+instrumentPage(page)
 const errors = []
 page.on('pageerror', e => errors.push(e.message))
 
@@ -52,6 +54,7 @@ try {
   assert.equal(await page.locator('.project-binding-banner').count(), 0)
   assert.deepEqual(errors, [])
 } catch (e) {
+  await dumpFailure(page, 'binding', errors)
   console.error(page.url(), await page.locator('body').innerText(), errors)
   throw e
 } finally {

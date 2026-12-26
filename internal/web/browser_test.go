@@ -209,6 +209,35 @@ func TestW2Browser(t *testing.T) {
 	runBrowser(t, env, "w2", project)
 }
 
+func TestW4Browser(t *testing.T) {
+	root, env := browserRoot(t)
+	project := filepath.Join(root, "W4 Project")
+	if _, err := config.EnsureSeed(project); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	now := time.Now()
+	session := &domain.Session{
+		ID: "ses_w4", Title: "Highlighting", Cwd: project, Mode: domain.ModeBuild,
+		Model: "fake/model", Effort: "medium", CreatedAt: now, UpdatedAt: now,
+		Messages: []domain.Message{
+			{ID: "u1", Role: domain.RoleUser, Content: "Explain this Go block", CreatedAt: now},
+			{ID: "a1", Role: domain.RoleAssistant, Content: "```go\npackage main\n\nfunc main() {\n\tprintln(\"hello\")\n}\n```\n", CreatedAt: now},
+		},
+	}
+	if err := st.SaveSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "w4", project)
+}
+
 func TestSettingsBrowser(t *testing.T) {
 	root, env := browserRoot(t)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

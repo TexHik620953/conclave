@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { dumpFailure, instrumentPage } from './failure.mjs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
@@ -7,10 +8,11 @@ const [host, root, taskId, questionId] = process.argv.slice(2)
 const browser = await chromium.launch(process.env.CHROME_BIN
   ? { executablePath: process.env.CHROME_BIN }
   : { channel: 'chrome' })
+const page = await browser.newPage()
+page.setDefaultTimeout(6000)
+instrumentPage(page)
+const errors = []
 try {
-  const page = await browser.newPage()
-  page.setDefaultTimeout(6000)
-  const errors = []
   let directoryRequests = 0
   page.on('pageerror', e => errors.push(e.message))
   page.on('request', req => { if (req.url().includes('/api/fs?')) directoryRequests++ })
@@ -137,6 +139,10 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('a.project').length === 1)
   assert.ok(existsSync(join(root, 'Второй проект', '.conclave')))
   assert.deepEqual(errors, [])
+} catch (e) {
+  await dumpFailure(page, 'workspaces', errors)
+  console.error(page.url(), await page.locator('body').innerText().catch(() => ''), e)
+  throw e
 } finally {
   await browser.close()
 }

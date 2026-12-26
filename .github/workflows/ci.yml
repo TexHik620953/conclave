@@ -19,9 +19,24 @@ jobs:
           go-version: "1.26.x"
           cache: true
       - name: Test
-        run: go test ./...
+        run: go test ./... -count=1
       - name: Vet
         run: go vet ./...
+
+  race:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+      - name: Race tests
+        run: go test -race ./... -count=1
+      - name: Repeat tracker and runner concurrency tests
+        run: go test -race ./internal/tracker ./internal/board -count=3
 
   web:
     runs-on: ubuntu-latest
@@ -36,4 +51,51 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npm run build
+      - name: Check built assets are committed
+        working-directory: .
+        run: test -z "$(git status --porcelain -- internal/web/dist)"
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build web assets
+        working-directory: web
+        run: npm run build
+      - uses: browser-actions/setup-chrome@v1
+        id: setup-chrome
+      - name: Browser regression suite
+        shell: bash
+        env:
+          CHROME_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
+          E2E_ARTIFACTS_DIR: ${{ github.workspace }}/web/e2e-artifacts
+        run: |
+          set -o pipefail
+          go test ./internal/web -count=1 -v -run Browser$ -args -browser | tee browser-tests.log
+          grep -q -- '--- PASS: Test' browser-tests.log
+          if grep -q -- '--- SKIP:' browser-tests.log; then
+            echo "browser tests were skipped" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failure-artifacts
+          path: |
+            browser-tests.log
+            web/e2e-artifacts
+          if-no-files-found: ignore
