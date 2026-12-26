@@ -1084,17 +1084,13 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 				boardIDs[t.ID] = t.BoardID
 				continue
 			}
-			complexity := t.Complexity
-			if complexity == 0 {
-				complexity = 3
-			}
 			priority := t.Priority
 			if priority == 0 {
 				priority = 3
 			}
 			bt, err := s.tasks.Create(ctx, tracker.CreateInput{
 				Title: t.Title, Description: t.Spec, Context: taskContext,
-				Complexity: maxInt(complexity, 1), Priority: maxInt(priority, 1), Status: tracker.StatusBacklog,
+				Complexity: t.Complexity, Priority: maxInt(priority, 1), Status: tracker.StatusBacklog,
 				Component: "", Labels: nil, Epic: "",
 				WriteScope: t.WriteScope, Acceptance: t.Acceptance,
 				Kind: t.Kind, WorkerID: t.WorkerID, Verification: t.Verification,
@@ -1349,6 +1345,15 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 				return fmt.Errorf("no worker profiles configured")
 			}
 			t.WorkerID = w.ID
+		}
+		if t.Complexity == 0 {
+			t.Complexity = 3
+		}
+		if t.Complexity < 1 || t.Complexity > 5 {
+			return fmt.Errorf("task %q: complexity must be between 1 and 5", t.ID)
+		}
+		if !workerMatchesTask(w, t.WorkerID, t.Complexity) {
+			return fmt.Errorf("task %q: worker %q supports %v, choose a worker that supports complexity %d", t.ID, w.ID, w.Complexity, t.Complexity)
 		}
 		if t.Kind == "" {
 			if strings.EqualFold(w.ID, "researcher") || strings.EqualFold(w.ID, "research") {
@@ -2035,7 +2040,7 @@ func (s *Service) augmentTaskContext(ctx context.Context, integrationDir string,
 			fmt.Fprintf(&b, "Summary: %s\n", clipText(results[0].Content, 1200))
 		}
 		if integrationDir != "" {
-			if files, err := (gitx.Repo{Dir: integrationDir}).ShowFiles(ctx, dep.Commit); err == nil && len(files) > 0 {
+			if files, err := (gitx.Repo{Dir: integrationDir}).DiffFiles(ctx, dep.BaseCommit, dep.Commit); err == nil && len(files) > 0 {
 				fmt.Fprintf(&b, "Changed files: %s\n", strings.Join(files, ", "))
 			}
 		}
@@ -2339,18 +2344,20 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 		}
 		if run.IntegrationDir != "" && t.Commit != "" {
 			repo := gitx.Repo{Dir: run.IntegrationDir}
-			if files, err := repo.ShowFiles(ctx, t.Commit); err == nil && len(files) > 0 {
+			files, err := repo.DiffFiles(ctx, t.BaseCommit, t.Commit)
+			switch {
+			case err != nil:
+				b.WriteString("  task diff unavailable: could not compare base and result commits\n")
+			case len(files) == 0:
+				b.WriteString("  changed files: none (same tree as task base)\n")
+			default:
 				fmt.Fprintf(&b, "  changed files: %s\n", strings.Join(files, ", "))
-			}
-			if stat, err := repo.ShowStat(ctx, t.Commit); err == nil && strings.TrimSpace(stat) != "" {
-				fmt.Fprintf(&b, "  diff stat:\n%s\n", indentLines(clipText(strings.TrimRight(stat, "\n"), 1500), "    "))
-			}
-			if t.BaseCommit != "" {
-				if patch, err := repo.ShowPatch(ctx, t.Commit); err == nil {
-					// Small changes are shown in full; large ones rely on stat + files.
-					if len(patch) <= 6000 {
-						fmt.Fprintf(&b, "  diff:\n%s\n", indentLines(strings.TrimRight(patch, "\n"), "    "))
-					}
+				if stat, err := repo.DiffStat(ctx, t.BaseCommit, t.Commit); err == nil && strings.TrimSpace(stat) != "" {
+					fmt.Fprintf(&b, "  diff stat:\n%s\n", indentLines(clipText(strings.TrimRight(stat, "\n"), 1500), "    "))
+				}
+				// Small changes are shown in full; large ones rely on stat + files.
+				if patch, err := repo.DiffPatch(ctx, t.BaseCommit, t.Commit); err == nil && len(patch) <= 6000 {
+					fmt.Fprintf(&b, "  diff:\n%s\n", indentLines(strings.TrimRight(patch, "\n"), "    "))
 				}
 			}
 		}

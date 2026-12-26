@@ -442,8 +442,20 @@ func (r Repo) Diff(ctx context.Context, base string) (string, error) {
 	return out, err
 }
 
-func (r Repo) ShowFiles(ctx context.Context, rev string) ([]string, error) {
-	out, err := r.git(ctx, "show", "--name-only", "--format=", rev)
+// A task can leave HEAD at its starting point or produce multiple commits.
+// Compare the two recorded trees, independent of the current checkout.
+func (r Repo) commitDiff(ctx context.Context, base, head, format string) (string, error) {
+	if base == "" || head == "" {
+		return "", fmt.Errorf("both base and result commits are required")
+	}
+	if base == head {
+		return "", nil
+	}
+	return r.git(ctx, "diff", "--no-ext-diff", "--no-textconv", format, "--end-of-options", base, head, "--")
+}
+
+func (r Repo) DiffFiles(ctx context.Context, base, head string) ([]string, error) {
+	out, err := r.commitDiff(ctx, base, head, "--name-only")
 	if err != nil {
 		return nil, err
 	}
@@ -457,12 +469,12 @@ func (r Repo) ShowFiles(ctx context.Context, rev string) ([]string, error) {
 	return paths, nil
 }
 
-func (r Repo) ShowStat(ctx context.Context, rev string) (string, error) {
-	return r.git(ctx, "show", "--stat", "--format=", rev)
+func (r Repo) DiffStat(ctx context.Context, base, head string) (string, error) {
+	return r.commitDiff(ctx, base, head, "--stat")
 }
 
-func (r Repo) ShowPatch(ctx context.Context, rev string) (string, error) {
-	return r.git(ctx, "show", "--format=", "--patch", rev)
+func (r Repo) DiffPatch(ctx context.Context, base, head string) (string, error) {
+	return r.commitDiff(ctx, base, head, "--patch")
 }
 
 func (r Repo) CheckoutMerge(ctx context.Context, branch string) error {

@@ -109,10 +109,10 @@ func (s *Service) createConflictFixTask(ctx context.Context, run *domain.Run, in
 		contextText += "\nOriginal task description:\n" + clipText(orig.Description, 3000) + "\n"
 	}
 	if orig.Commit != "" {
-		if files, ferr := integration.ShowFiles(ctx, orig.Commit); ferr == nil && len(files) > 0 {
+		if files, ferr := integration.DiffFiles(ctx, orig.BaseCommit, orig.Commit); ferr == nil && len(files) > 0 {
 			contextText += "Original changed files: " + strings.Join(files, ", ") + "\n"
 		}
-		if patch, perr := integration.ShowPatch(ctx, orig.Commit); perr == nil && strings.TrimSpace(patch) != "" {
+		if patch, perr := integration.DiffPatch(ctx, orig.BaseCommit, orig.Commit); perr == nil && strings.TrimSpace(patch) != "" {
 			contextText += "Original change diff (for reference):\n" + clipText(patch, 6000) + "\n"
 		}
 	}

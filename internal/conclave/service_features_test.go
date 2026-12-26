@@ -73,22 +73,23 @@ func moveDone(t *testing.T, tr *tracker.Service, id string) {
 
 func TestReviewReportIncludesDiffAndVerificationEvidence(t *testing.T) {
 	dir, _ := featureRepo(t)
+	base := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
 	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	git(t, dir, "add", ".")
 	git(t, dir, "commit", "-qm", "add hello")
-	commitOut, err := execCommand(dir, "git", "rev-parse", "HEAD")
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "world.txt"), []byte("world\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	commit := strings.TrimSpace(commitOut)
-	baseOut, _ := execCommand(dir, "git", "rev-parse", "HEAD~1")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-qm", "add world")
+	commit := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
 	svc := &Service{run: &domain.Run{
 		ID: "run_report", Goal: "ship feature", IntegrationDir: dir,
 		Tasks: []domain.Task{{
 			ID: "T-1", BoardID: "T-1", Title: "Add hello", WorkerID: "coder",
-			Status: domain.TaskReview, Branch: "feature", BaseCommit: strings.TrimSpace(baseOut), Commit: commit,
+			Status: domain.TaskReview, Branch: "feature", BaseCommit: base, Commit: commit,
 			Acceptance: []string{"hello.txt exists"}, VerifyStatus: "passed",
 			VerifyOutput: "verification: passed\n- go test ./...: exit 0",
 			Summary:      "added hello",
@@ -96,8 +97,8 @@ func TestReviewReportIncludesDiffAndVerificationEvidence(t *testing.T) {
 	}}
 	report := svc.buildReviewReport(context.Background())
 	for _, want := range []string{
-		"changed files: hello.txt", "diff stat:", "deterministic verification: passed",
-		"verification: passed", "diff:", "+hello", "acceptance: hello.txt exists",
+		"changed files: hello.txt, world.txt", "diff stat:", "deterministic verification: passed",
+		"verification: passed", "diff:", "+hello", "+world", "acceptance: hello.txt exists",
 	} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("review report missing %q:\n%s", want, report)
@@ -105,15 +106,55 @@ func TestReviewReportIncludesDiffAndVerificationEvidence(t *testing.T) {
 	}
 }
 
+func TestReadOnlyReviewAndDependencyExcludeBaseChanges(t *testing.T) {
+	dir, tr := featureRepo(t)
+	ctx := t.Context()
+	base := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
+	dep := createTrackerTask(t, tr, tracker.CreateInput{
+		Title: "Audit", Kind: "research", WorkerID: "researcher", BaseCommit: base,
+	})
+	svc := &Service{tasks: tr, run: &domain.Run{
+		IntegrationDir: dir,
+		Tasks: []domain.Task{{
+			BoardID: dep.ID, Status: domain.TaskReview, WorkerID: dep.WorkerID,
+			Title: dep.Title, BaseCommit: base, Commit: base, Summary: "Audit findings",
+		}},
+	}}
+	report := svc.buildReviewReport(ctx)
+	if !strings.Contains(report, "Audit findings") || !strings.Contains(report, "changed files: none") ||
+		strings.Contains(report, "README.md") || strings.Contains(report, "diff stat:") || strings.Contains(report, "diff:") {
+		t.Fatalf("read-only task was attributed changes from its base:\n%s", report)
+	}
+	moveDone(t, tr, dep.ID)
+	if err := tr.SetExecution(ctx, dep.ID, "audit", base, "run_x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.SaveResult(ctx, dep.ID, "att_1", 1, "Audit findings"); err != nil {
+		t.Fatal(err)
+	}
+	child := createTrackerTask(t, tr, tracker.CreateInput{Title: "Fix UI", DependsOn: []string{dep.ID}})
+	if err := svc.augmentTaskContext(ctx, dir, &child); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := tr.Get(ctx, child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(updated.Context, "Audit findings") || strings.Contains(updated.Context, "README.md") {
+		t.Fatalf("invalid read-only dependency evidence: %s", updated.Context)
+	}
+}
+
 func TestAugmentTaskContextIncludesCompletedDependencies(t *testing.T) {
 	dir, tr := featureRepo(t)
+	base := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
 	if err := os.WriteFile(filepath.Join(dir, "api.go"), []byte("package api\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	git(t, dir, "add", ".")
 	git(t, dir, "commit", "-qm", "add api")
 	commit := strings.TrimSpace(mustExecCommand(t, dir, "git", "rev-parse", "HEAD"))
-	dep := createTrackerTask(t, tr, tracker.CreateInput{Title: "Build API", Description: "api"})
+	dep := createTrackerTask(t, tr, tracker.CreateInput{Title: "Build API", Description: "api", BaseCommit: base})
 	moveDone(t, tr, dep.ID)
 	if err := tr.SetExecution(context.Background(), dep.ID, "branch", commit, "run_x"); err != nil {
 		t.Fatal(err)

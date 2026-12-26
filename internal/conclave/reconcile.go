@@ -285,13 +285,13 @@ func (s *Service) reconcileAvailability(queue QueueState, tasks []reconcileTask,
 	return workerStates, providerStates
 }
 
-func workerMatchesReconcileTask(w config.WorkerConfig, t reconcileTask) bool {
-	if t.WorkerID != "" && t.WorkerID != w.ID {
+func workerMatchesTask(w config.WorkerConfig, workerID string, complexity int) bool {
+	if workerID != "" && workerID != w.ID {
 		return false
 	}
 	if len(w.Complexity) > 0 {
 		for _, c := range w.Complexity {
-			if c == t.Complexity {
+			if c == complexity {
 				return true
 			}
 		}
@@ -410,7 +410,7 @@ func (s *Service) decideReconcile(state *ReconcileState, run *domain.Run, tasks 
 			}
 			for _, w := range s.profile.Workers {
 				ws := workersByID[w.ID]
-				if ws.Configured && workerMatchesReconcileTask(w, t) {
+				if ws.Configured && workerMatchesTask(w, t.WorkerID, t.Complexity) {
 					canConfigure = true
 					if ws.Available {
 						hasFreeSlot = true

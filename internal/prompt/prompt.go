@@ -62,7 +62,8 @@ Planning rules:
     Tasks receive the original user request and Team acceptance as context; still make each task spec self-contained.
 
 Roles:
-- Use exact worker IDs from AVAILABLE WORKER PROFILES.
+- Use exact worker IDs from AVAILABLE WORKER PROFILES. The worker must support the task's complexity (an empty list allows all levels).
+- For complex implementation tasks (4-5), prefer a write-capable senior worker when configured for that level. Use coder for routine changes.
 - Use a read-only research/design worker (for example researcher) with kind "research" and write_scope [] for read-only analysis.
 - Use a write-capable implementation worker (for example coder) for code, tests and documentation.
 - You MUST include a final read-only QA/verification task assigned to the verifier profile when a verifier profile is available.
