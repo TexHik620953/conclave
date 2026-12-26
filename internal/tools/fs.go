@@ -32,7 +32,7 @@ type readFile struct{}
 
 func (readFile) Name() string { return "read_file" }
 func (readFile) Spec() llm.Tool {
-	return llm.Tool{Name: "read_file", Description: "Read a text file. Prefer reading targeted ranges for large files.",
+	return llm.Tool{Name: "read_file", Description: "Read a text file. Each line starts with a line number and tab that are not part of the file. Prefer targeted ranges for large files.",
 		Parameters: schema(map[string]any{
 			"path":   prop("string", "File path, relative to the workspace"),
 			"offset": prop("integer", "1-based line to start from"),

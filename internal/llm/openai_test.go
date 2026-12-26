@@ -3,14 +3,71 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 )
+
+func TestStreamTermination(t *testing.T) {
+	for _, tc := range []struct{ name, data, want string }{
+		{"eof", `{"choices":[{"delta":{"content":"partial"}}]}`, "disconnected"},
+		{"limit", `{"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}`, "output limit"},
+		{"filtered", `{"choices":[{"delta":{},"finish_reason":"content_filter"}]}`, "content_filter"},
+		{"empty", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "no answer"},
+		{"thinking", `{"choices":[{"delta":{"reasoning":"thinking"},"finish_reason":"stop"}]}`, "without producing"},
+		{"broken", `{"choices":`, "invalid provider stream"},
+		{"incomplete tool", `{"choices":[{"delta":{"tool_calls":[{"function":{"name":"write_file","arguments":"{"}}]},"finish_reason":"length"}]}`, "output limit"},
+		{"stop", `{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintln(w, "data:", tc.data)
+			}))
+			defer srv.Close()
+			got, err := Collect(context.Background(), NewOpenAI(config.Provider{BaseURL: srv.URL}), Model{ID: "m"}, Request{})
+			if (tc.want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+			if len(got.ToolCalls) != 0 || strings.Contains(tc.data, "partial") && got.Content != "partial" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestOllamaQwenRecovery(t *testing.T) {
+	for _, finish := range []string{"length", "stop"} {
+		t.Run(finish, func(t *testing.T) {
+			var count atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req apiRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				if count.Add(1) == 1 {
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"},\"finish_reason\":%q}]}\n", finish)
+				} else {
+					if req.Reasoning != "none" || len(req.Messages) != 1 || req.Messages[0].Content != "test" {
+						t.Error("did not preserve the prompt or disable thinking")
+					}
+					fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+				}
+			}))
+			defer srv.Close()
+			got, err := Collect(context.Background(), NewOpenAI(config.Provider{BaseURL: srv.URL}),
+				Model{Provider: "ollama", ID: "qwen3.5:9b"}, Request{Messages: []domain.Message{{Role: domain.RoleUser, Content: "test"}}})
+			if err != nil || got.Content != "ok" || got.Usage.Requests != 2 || count.Load() != 2 {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
 
 func TestStreamAssemblesToolCallsAndUsage(t *testing.T) {
 	var sawParameters bool
@@ -21,6 +78,9 @@ func TestStreamAssemblesToolCallsAndUsage(t *testing.T) {
 		if len(tools) == 1 {
 			fn, _ := tools[0].(map[string]any)["function"].(map[string]any)
 			_, sawParameters = fn["parameters"]
+			if fn["description"] != "read" {
+				t.Error("missing tool description")
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range []string{

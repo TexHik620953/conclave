@@ -38,14 +38,15 @@ type ToolCall struct {
 }
 
 type Message struct {
-	ID         string     `json:"id"`
-	Role       Role       `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	Reasoning  string     `json:"reasoning,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
+	ID          string     `json:"id"`
+	Role        Role       `json:"role"`
+	Content     string     `json:"content,omitempty"`
+	Reasoning   string     `json:"reasoning,omitempty"`
+	Interrupted bool       `json:"interrupted,omitempty"`
+	ToolCalls   []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID  string     `json:"tool_call_id,omitempty"`
+	Name        string     `json:"name,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 type Usage struct {
@@ -150,6 +151,8 @@ type Session struct {
 	Model            string      `json:"model"`
 	Effort           string      `json:"effort"`
 	PlanOnly         bool        `json:"plan_only"`
+	Cancelled        bool        `json:"cancelled,omitempty"`
+	Truncated        bool        `json:"truncated,omitempty"`
 	Messages         []Message   `json:"messages"`
 	ConclaveMessages []Message   `json:"conclave_messages,omitempty"`
 	Usage            Usage       `json:"usage"`

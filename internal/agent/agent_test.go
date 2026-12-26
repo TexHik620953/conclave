@@ -137,3 +137,12 @@ func TestShellReadOnlyClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestAskUserWaitsWithoutToolTimeout(t *testing.T) {
+	if got := toolTimeout("ask_user"); got != 0 {
+		t.Fatalf("ask_user timeout = %s, want 0 (waits for a human or run cancellation)", got)
+	}
+	if got := toolTimeout("read_file"); got <= 0 {
+		t.Fatalf("read_file timeout = %s", got)
+	}
+}

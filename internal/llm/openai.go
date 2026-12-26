@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"sort"
@@ -28,6 +29,7 @@ type OpenAI struct {
 }
 
 var errProviderTimeout = errors.New("provider timeout")
+var errReasoningOnly = errors.New("model finished thinking without producing an answer")
 
 func NewOpenAI(p config.Provider) *OpenAI {
 	return NewOpenAIWithTimeouts(p, 0, 0)
@@ -76,8 +78,9 @@ type apiToolCall struct {
 }
 
 type apiToolFunction struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Arguments   string `json:"arguments"`
 }
 
 type apiTool struct {
@@ -157,6 +160,21 @@ func (o *OpenAI) Stream(ctx context.Context, model Model, req Request, sink func
 			return nil
 		}
 		lastErr = err
+		// Replay only this inference, never the agent loop or any completed tools.
+		if fallbackAllowed() && errors.Is(err, errReasoningOnly) && ctx.Err() == nil &&
+			strings.HasPrefix(strings.ToLower(model.ID), "qwen3.5") &&
+			(strings.EqualFold(model.Provider, "ollama") || strings.HasSuffix(o.baseURL, ":11434/v1")) {
+			var payload apiRequest
+			if json.Unmarshal(body, &payload) == nil && payload.Reasoning != "none" {
+				payload.Reasoning = "none"
+				fallback, err := json.Marshal(payload)
+				if err != nil {
+					return err
+				}
+				log.Printf("llm: %s produced no answer after reasoning; retrying once with reasoning disabled", model.Ref)
+				return o.streamOnce(ctx, fallback, model, sink)
+			}
+		}
 		if emitted || !retryable(err) {
 			return err
 		}
@@ -175,6 +193,14 @@ type httpError struct {
 
 func (e httpError) Error() string {
 	return fmt.Sprintf("provider HTTP %d: %s", e.Status, strings.TrimSpace(e.Body))
+}
+
+func fallbackAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CONCLAVE_QWEN_REASONING_FALLBACK"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
 }
 
 func retryable(err error) bool {
@@ -237,7 +263,7 @@ func (o *OpenAI) buildRequest(model Model, req Request) ([]byte, error) {
 		out.Tools = append(out.Tools, apiTool{
 			Type: "function",
 			Function: apiToolFunction{
-				Name: t.Name, Arguments: mustJSON(t.Parameters),
+				Name: t.Name, Description: t.Description, Arguments: mustJSON(t.Parameters),
 			},
 		})
 	}
@@ -306,10 +332,8 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 
 	idleCtx, idleCancel := context.WithCancel(ctx)
 	defer idleCancel()
-	idleTimer := time.AfterFunc(o.idleTimeout, idleCancel)
-	defer idleTimer.Stop()
-	firstTokenTimer := time.AfterFunc(o.firstTokenTimeout, idleCancel)
-	defer firstTokenTimer.Stop()
+	timer := time.AfterFunc(o.firstTokenTimeout, idleCancel)
+	defer timer.Stop()
 	gotData := false
 	httpReq, err := http.NewRequestWithContext(idleCtx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -345,6 +369,8 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 	calls := map[int]*callState{}
 	var order []int
 	var usage domain.Usage
+	var finish string
+	var done, visible, reasoning bool
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -357,19 +383,19 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			done = true
 			break
 		}
 		var chunk streamResponse
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return fmt.Errorf("invalid provider stream: %w", err)
 		}
 		if chunk.Error != nil {
 			return fmt.Errorf("provider: %s", chunk.Error.Message)
 		}
 		if len(chunk.Choices) > 0 || chunk.Usage != nil {
 			gotData = true
-			firstTokenTimer.Stop()
-			idleTimer.Reset(o.idleTimeout)
+			timer.Reset(o.idleTimeout)
 		}
 		if chunk.Usage != nil {
 			usage.PromptTokens = chunk.Usage.PromptTokens
@@ -378,7 +404,12 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 			usage.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 		}
 		for _, choice := range chunk.Choices {
+			if choice.FinishReason != "" {
+				finish = choice.FinishReason
+			}
 			d := choice.Delta
+			visible = visible || strings.TrimSpace(d.Content) != ""
+			reasoning = reasoning || d.ReasoningContent != "" || d.Reasoning != ""
 			if d.Content != "" {
 				if err := sink(Event{Type: EventText, Text: d.Content}); err != nil {
 					return err
@@ -422,14 +453,39 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 	if idleCtx.Err() != nil && ctx.Err() == nil {
 		return fmt.Errorf("%w: no model response (first token %s / idle %s)", errProviderTimeout, o.firstTokenTimeout, o.idleTimeout)
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if !gotData {
 		return fmt.Errorf("provider returned an empty response stream")
+	}
+	usage.Requests = 1
+	if err := sink(Event{Type: EventUsage, Usage: usage}); err != nil {
+		return err
+	}
+	if !done && finish == "" {
+		return fmt.Errorf("provider disconnected before completing the response")
+	}
+	switch finish {
+	case "", "stop", "tool_calls", "function_call":
+	case "length":
+		if visible || len(calls) != 0 || !reasoning {
+			return fmt.Errorf("model reached its output limit (%d tokens generated); continue or increase the output limit", usage.CompletionTokens)
+		}
+	default:
+		return fmt.Errorf("provider stopped the response: %s", finish)
+	}
+	if !visible && len(calls) == 0 {
+		if reasoning && (finish == "" || finish == "stop" || finish == "length") {
+			return fmt.Errorf("%w (finish_reason=%q, generated tokens=%d)", errReasoningOnly, finish, usage.CompletionTokens)
+		}
+		return fmt.Errorf("model returned no answer or tool calls")
 	}
 	sort.Ints(order)
 	for _, idx := range order {
 		cs := calls[idx]
 		if cs.Name == "" {
-			continue
+			return fmt.Errorf("provider returned an incomplete tool call")
 		}
 		if cs.ID == "" {
 			cs.ID = fmt.Sprintf("call_%d", idx)
@@ -440,10 +496,6 @@ func (o *OpenAI) streamOnce(ctx context.Context, body []byte, model Model, sink 
 		if err := sink(Event{Type: EventTool, ToolCall: domain.ToolCall{ID: cs.ID, Name: cs.Name, Arguments: cs.Args}}); err != nil {
 			return err
 		}
-	}
-	usage.Requests = 1
-	if err := sink(Event{Type: EventUsage, Usage: usage}); err != nil {
-		return err
 	}
 	return sink(Event{Type: EventDone})
 }

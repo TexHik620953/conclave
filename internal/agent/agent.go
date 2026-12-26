@@ -100,41 +100,42 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			case llm.EventTool:
 				calls = append(calls, e.ToolCall)
 			case llm.EventUsage:
-				stepUsage = e.Usage
+				stepUsage.Add(e.Usage)
+				if e.Usage.PromptTokens > 0 {
+					lastPrompt = e.Usage.PromptTokens
+				}
 			}
 			return nil
 		})
+		total.Add(stepUsage)
+		rec := domain.UsageRecord{
+			Provider: r.cfg.Model.Provider, Model: r.cfg.Model.ID,
+			AgentID: r.cfg.AgentID, TaskID: r.cfg.TaskID,
+			InputTokens: stepUsage.PromptTokens, OutputTokens: stepUsage.CompletionTokens,
+			CachedTokens: stepUsage.CachedTokens, ReasoningTokens: stepUsage.ReasoningTokens,
+			Requests: stepUsage.Requests, LastContext: lastPrompt,
+			ContextWindow: r.cfg.Model.Context,
+		}
+		if err == nil || stepUsage.Requests > 0 {
+			records = append(records, rec)
+			r.publish("usage.updated", "", rec)
+		}
 		if err != nil {
-			if content.Len() > 0 || reasoning.Len() > 0 || len(calls) > 0 {
-				partial := domain.Message{ID: domain.NewID("msg"), Role: domain.RoleAssistant, Content: content.String(), Reasoning: reasoning.String(), ToolCalls: calls, CreatedAt: time.Now()}
-				msgs = append(msgs, partial)
+			if content.Len() > 0 || reasoning.Len() > 0 {
+				partial := domain.Message{ID: domain.NewID("msg"), Role: domain.RoleAssistant, Content: content.String(), Reasoning: reasoning.String(), Interrupted: true, CreatedAt: time.Now()}
 				added = append(added, partial)
 				if r.cfg.OnMessage != nil {
 					r.cfg.OnMessage(partial)
 				}
 				r.publish("assistant.completed", "", partial)
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) {
 				r.publish("agent.cancelled", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
 			} else {
 				r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
 			}
 			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
 		}
-		total.Add(stepUsage)
-		if stepUsage.PromptTokens > 0 {
-			lastPrompt = stepUsage.PromptTokens
-		}
-		rec := domain.UsageRecord{
-			Provider: r.cfg.Model.Provider, Model: r.cfg.Model.ID,
-			AgentID: r.cfg.AgentID, TaskID: r.cfg.TaskID,
-			InputTokens: stepUsage.PromptTokens, OutputTokens: stepUsage.CompletionTokens,
-			CachedTokens: stepUsage.CachedTokens, ReasoningTokens: stepUsage.ReasoningTokens,
-			Requests: stepUsage.Requests, LastContext: stepUsage.PromptTokens,
-			ContextWindow: r.cfg.Model.Context,
-		}
-		records = append(records, rec)
-		r.publish("usage.updated", "", rec)
 		assistant := domain.Message{
 			ID: domain.NewID("msg"), Role: domain.RoleAssistant,
 			Content: content.String(), Reasoning: reasoning.String(),
@@ -332,7 +333,10 @@ func (r *Runtime) runTool(ctx context.Context, call domain.ToolCall) (string, er
 	env.AgentID = r.cfg.AgentID
 	env.SessionID = r.cfg.SessionID
 	timeout := toolTimeout(call.Name)
-	toolCtx, cancel := context.WithTimeout(ctx, timeout)
+	toolCtx, cancel := ctx, func() {}
+	if timeout > 0 {
+		toolCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
 	type outcome struct {
 		text string
@@ -374,6 +378,9 @@ func toolTimeout(name string) time.Duration {
 		return 30 * time.Second
 	case "shell", "shell_background":
 		return 10 * time.Minute
+	case "ask_user":
+		// A human decides when to answer; only the run or cancel stops it.
+		return 0
 	default:
 		return 120 * time.Second
 	}

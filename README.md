@@ -406,6 +406,7 @@ conclave help                  show help
 | `CONCLAVE_DB` | Override the SQLite database path |
 | `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first-token timeout |
 | `CONCLAVE_LLM_IDLE_TIMEOUT` | Fallback stream idle timeout |
+| `CONCLAVE_QWEN_REASONING_FALLBACK` | Retry a Qwen 3.5 turn that only produced reasoning once without thinking; set `0` to disable |
 | `XDG_CONFIG_HOME` | Override the global config location |
 | `CONCLAVE_SHELL` | Override the shell used by `shell` and background jobs |
 
