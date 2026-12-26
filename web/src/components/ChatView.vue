@@ -549,8 +549,9 @@ const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave
         <div v-if="plan" class="plan-box">
           <p>{{ plan.goal }}</p>
           <div v-for="task in plan.tasks" :key="task.id" class="plan-task">
-            <span>{{ task.id }}</span><b>{{ task.title }}</b><em>C{{ task.complexity || 3 }} · {{ task.worker }}</em>
+            <span>{{ task.id }}</span><b>{{ task.title }}</b><em>C{{ task.complexity || 3 }} · {{ task.worker }} · {{ conclave.worker_access?.[task.worker] || 'unassigned' }}</em>
           </div>
+          <p>Inspect reads files without a shell. Verify can run listed checks. Write can edit scoped files and use enabled tools. Approve only trusted projects: checks and shell commands run with your system access.</p>
         </div>
         <div v-if="run.phase === 'completed'" class="run-outcome" role="status">
           <span v-if="run.tasks?.length">{{ taskSummary }}</span>

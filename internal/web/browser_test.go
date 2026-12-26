@@ -81,7 +81,7 @@ func TestTeamBrowser(t *testing.T) {
 	}
 	ctx := t.Context()
 	now := time.Now()
-	for _, phase := range []domain.RunPhase{domain.RunCompleted, domain.RunCancelled, domain.RunFailed, domain.RunPaused, domain.RunPlanning} {
+	for _, phase := range []domain.RunPhase{domain.RunCompleted, domain.RunCancelled, domain.RunFailed, domain.RunPaused, domain.RunPlanning, domain.RunApproval} {
 		s := domain.Session{
 			ID: "ses_" + string(phase), Mode: domain.ModeConclave, Cwd: project,
 			CreatedAt: now, UpdatedAt: now, Title: "Team " + string(phase),
@@ -92,6 +92,9 @@ func TestTeamBrowser(t *testing.T) {
 			},
 		}
 		run := domain.Run{ID: "run_" + string(phase), SessionID: s.ID, Phase: phase, Goal: "Check the report", CreatedAt: now, UpdatedAt: now}
+		if phase == domain.RunApproval {
+			run.Plan = &domain.Plan{Goal: run.Goal, Tasks: []domain.Task{{ID: "QA", WorkerID: "verifier", Title: "Check output"}}}
+		}
 		if phase == domain.RunCompleted {
 			s.ConclaveMessages[1].ToolCalls[0].Name = "finish_run"
 			s.ConclaveMessages[2].Name = "finish_run"

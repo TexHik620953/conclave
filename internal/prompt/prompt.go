@@ -143,8 +143,8 @@ If you find any defect, do NOT fix it: record the concrete file paths and report
 Read the original user request, Team acceptance criteria and task acceptance criteria in the task context. Build an explicit
 checklist of every requirement, including output fields, numeric calculations, forecast/history rules, validation errors,
 exit codes, docs and backwards compatibility. Do not rely on unit tests alone.
-Run the project tests from the repository root and run the actual user-facing CLI/API commands with sample data and with
-every error case listed in the requirements. Quote actual command output, exit codes, and JSON/text field names. Verify
+Use only listed run_check IDs when available. Use create_fixture for sample stdin or invalid JSON.
+Report missing checks as evidence gaps. Quote actual output, exit codes, and JSON/text field names. Verify
 numeric results independently from the sample data when the task involves calculations. Check that no build artifacts or
 unrelated files were added.
 Mark FAIL and list concrete defects with file paths if ANY required field, calculation, validation, error exit code or
@@ -228,14 +228,7 @@ func Build(cfg *config.Config, profile config.Profile, mode domain.Mode, cwd, ex
 		parts = append(parts, "Profile: "+cfg.DefaultProfile)
 		var workers []string
 		for _, w := range profile.Workers {
-			access := "write"
-			for _, tool := range w.Tools {
-				if tool == "write_file" || tool == "edit_file" || tool == "shell" {
-					access = "write"
-					break
-				}
-				access = "read-only"
-			}
+			access := w.Access(cfg.Permissions)
 			workers = append(workers, fmt.Sprintf("- %s: model=%s effort=%s complexity=%v instances=%d access=%s", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, access))
 		}
 		parts = append(parts, "AVAILABLE WORKER PROFILES (use these exact IDs for tasks; never ask the user for worker IDs):\n"+strings.Join(workers, "\n"))
@@ -251,31 +244,19 @@ func Build(cfg *config.Config, profile config.Profile, mode domain.Mode, cwd, ex
 	return strings.Join(parts, "\n\n")
 }
 
-func hasWriteTools(w config.WorkerConfig) bool {
-	for _, name := range w.Tools {
-		if name == "write_file" || name == "edit_file" {
-			return true
-		}
-	}
-	return false
-}
-
-func workerRole(task domain.Task, w config.WorkerConfig) string {
-	id := strings.ToLower(strings.TrimSpace(w.ID))
-	if id == "verifier" || id == "reviewer" {
+func workerRole(access config.WorkerAccess) string {
+	switch access {
+	case config.Verify:
 		return "verifier"
-	}
-	if id == "researcher" || id == "research" || task.Kind == "research" {
+	case config.Inspect:
 		return "researcher"
-	}
-	if len(w.Tools) > 0 && !hasWriteTools(w) {
-		return "verifier"
 	}
 	return "worker"
 }
 
 func WorkerSystem(cfg *config.Config, task domain.Task, w config.WorkerConfig, cwd string) string {
-	role := workerRole(task, w)
+	access := w.Access(cfg.Permissions)
+	role := workerRole(access)
 	text, key := worker, "worker"
 	switch role {
 	case "researcher":
@@ -293,9 +274,7 @@ func WorkerSystem(cfg *config.Config, task domain.Task, w config.WorkerConfig, c
 		text = override
 	}
 	parts := []string{text, toolEfficiency(cfg)}
-	if len(w.Tools) > 0 {
-		parts = append(parts, "Configured worker tools: "+strings.Join(w.Tools, ", ")+". Use only tools provided by the runtime.")
-	}
+	parts = append(parts, "Worker access: "+string(access)+". Use only tools provided by the runtime.")
 	parts = append(parts,
 		"Workspace: "+cwd,
 		"Task ID: "+task.ID,

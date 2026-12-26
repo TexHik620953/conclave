@@ -62,7 +62,27 @@ func Run(ctx context.Context, cfg *config.Config, dir string) Result {
 	if len(commands) == 0 {
 		return Result{Status: StatusSkipped}
 	}
+	if cfg != nil && cfg.Permissions.Shell == "deny" {
+		return Result{Status: StatusFailed, Commands: []Command{{
+			Command: commands[0], ExitCode: -1, Output: "verification blocked: shell is disabled by permissions",
+		}}}
+	}
 	res := Result{Status: StatusPassed}
+	_, gitErr := os.Lstat(filepath.Join(dir, ".git"))
+	checkTree := !os.IsNotExist(gitErr)
+	failTree := func(reason string) Result {
+		res.Status = StatusFailed
+		res.Commands = append(res.Commands, Command{Command: "worktree integrity", ExitCode: -1, Output: reason})
+		return res
+	}
+	var before string
+	if checkTree {
+		var err error
+		before, err = treeState(ctx, dir)
+		if err != nil {
+			return failTree("cannot snapshot worktree: " + err.Error())
+		}
+	}
 	for _, command := range commands {
 		item := runCommand(ctx, dir, command)
 		res.Commands = append(res.Commands, item)
@@ -70,7 +90,17 @@ func Run(ctx context.Context, cfg *config.Config, dir string) Result {
 			res.Status = StatusFailed
 		}
 		if ctx.Err() != nil {
+			res.Status = StatusFailed
 			break
+		}
+	}
+	if checkTree && ctx.Err() == nil {
+		after, err := treeState(ctx, dir)
+		if err != nil {
+			return failTree("cannot inspect worktree: " + err.Error())
+		}
+		if before != after {
+			return failTree("verification changed HEAD, tracked files or non-ignored artifacts; clean up generated files before retrying")
 		}
 	}
 	return res
@@ -89,8 +119,10 @@ func runCommand(ctx context.Context, dir, command string) Command {
 	if err != nil {
 		return Command{Command: command, ExitCode: -1, Output: err.Error()}
 	}
-	out, runErr := cmd.CombinedOutput()
-	item := Command{Command: command, Output: strings.TrimSpace(string(out))}
+	out := proc.NewOutput(64_000)
+	cmd.Stdout, cmd.Stderr = out, out
+	runErr := cmd.Run()
+	item := Command{Command: command, Output: strings.TrimSpace(out.String())}
 	if runErr == nil {
 		return item
 	}
@@ -155,5 +187,7 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n...[truncated %d bytes]", len(s)-max)
+	out := proc.NewOutput(max)
+	_, _ = out.Write([]byte(s))
+	return out.String()
 }

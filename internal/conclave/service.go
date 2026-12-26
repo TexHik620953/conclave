@@ -80,14 +80,15 @@ type Service struct {
 }
 
 type Snapshot struct {
-	Run           *domain.Run      `json:"run"`
-	PendingPlan   *domain.Plan     `json:"pending_plan,omitempty"`
-	Messages      []domain.Message `json:"messages,omitempty"`
-	Busy          bool             `json:"busy"`
-	Running       bool             `json:"running"`
-	MasterModel   string           `json:"master_model"`
-	MasterEffort  string           `json:"master_effort"`
-	MasterContext int              `json:"master_context"`
+	WorkerAccess  map[string]config.WorkerAccess `json:"worker_access,omitempty"`
+	Run           *domain.Run                    `json:"run"`
+	PendingPlan   *domain.Plan                   `json:"pending_plan,omitempty"`
+	Messages      []domain.Message               `json:"messages,omitempty"`
+	Busy          bool                           `json:"busy"`
+	Running       bool                           `json:"running"`
+	MasterModel   string                         `json:"master_model"`
+	MasterEffort  string                         `json:"master_effort"`
+	MasterContext int                            `json:"master_context"`
 }
 
 func New(deps Deps) *Service {
@@ -361,7 +362,13 @@ func (s *Service) Snapshot() Snapshot {
 	if m, err := s.cfg.ResolveModel(s.MasterModel()); err == nil {
 		contextLimit = m.Config.Context
 	}
-	return Snapshot{Run: run, PendingPlan: plan, Messages: msgs, Busy: s.busy, Running: s.running, MasterModel: s.MasterModel(), MasterEffort: effort, MasterContext: contextLimit}
+	access := map[string]config.WorkerAccess{}
+	if plan != nil {
+		for _, w := range s.profile.Workers {
+			access[w.ID] = w.Access(s.cfg.Permissions)
+		}
+	}
+	return Snapshot{WorkerAccess: access, Run: run, PendingPlan: plan, Messages: msgs, Busy: s.busy, Running: s.running, MasterModel: s.MasterModel(), MasterEffort: effort, MasterContext: contextLimit}
 }
 
 func (s *Service) Send(ctx context.Context, text string) error {
@@ -881,22 +888,6 @@ func (s *Service) finish(summary string) {
 	s.mu.Unlock()
 }
 
-func hasWriteWorker(w config.WorkerConfig) bool {
-	if len(w.Tools) == 0 {
-		return true
-	}
-	for _, name := range w.Tools {
-		if name == "write_file" || name == "edit_file" {
-			return true
-		}
-	}
-	return false
-}
-
-func readOnlyWorker(w config.WorkerConfig) bool {
-	return !hasWriteWorker(w)
-}
-
 func (s *Service) validatePlan(plan *domain.Plan) error {
 	ids := map[string]bool{}
 	for i := range plan.Tasks {
@@ -951,13 +942,13 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 	for i := range plan.Tasks {
 		a := plan.Tasks[i]
 		wa, ok := workers[a.WorkerID]
-		if ok && hasWriteWorker(wa) && len(a.WriteScope) == 0 {
+		if ok && wa.Access(s.cfg.Permissions) == config.Write && len(a.WriteScope) == 0 {
 			return fmt.Errorf("task %q must define a non-empty write_scope for worker %s", a.ID, a.WorkerID)
 		}
 		for j := i + 1; j < len(plan.Tasks); j++ {
 			b := plan.Tasks[j]
 			wb, ok := workers[b.WorkerID]
-			if !ok || !hasWriteWorker(wb) {
+			if !ok || wb.Access(s.cfg.Permissions) != config.Write {
 				continue
 			}
 			if !scopesOverlap(a.WriteScope, b.WriteScope) {
@@ -1833,25 +1824,23 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	s.mu.Unlock()
 	s.save()
 
-	reg := tools.Builtins()
-	if len(w.Tools) > 0 {
-		reg = reg.Only(w.Tools...)
-	}
-	reg.Add(tools.ProjectMapTool())
-	tools.AddWebTools(reg, s.cfg.Search)
-	if s.mcp != nil {
+	reg := tools.WorkerRegistry(s.cfg, w, taskDir)
+	readOnly := w.Access(s.cfg.Permissions) != config.Write
+	if s.mcp != nil && !readOnly {
 		s.mcp.AddTo(reg)
 	}
-	if s.jobs != nil {
+	if s.jobs != nil && !readOnly && s.cfg.Permissions.Shell != "deny" {
 		s.jobs.AddTo(reg)
 	}
 	if s.tasks != nil {
-		reg.Add(suggestTaskTool{tr: s.tasks})
 		reg.Add(listTasksTool{tr: s.tasks})
-		reg.Add(commentTaskTool{tr: s.tasks})
+		if !readOnly {
+			reg.Add(suggestTaskTool{tr: s.tasks})
+			reg.Add(commentTaskTool{tr: s.tasks})
+		}
 	}
 	reg.Add(listWorkersTool{profile: s.profile})
-	if s.questions != nil {
+	if s.questions != nil && !readOnly {
 		reg.Add(questions.AskTool{Svc: s.questions, Autonomous: true})
 	}
 	system := prompt.WorkerSystem(s.cfg, task, w, taskDir)
@@ -1859,7 +1848,6 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	if effort == "" {
 		effort = "medium"
 	}
-	readOnly := readOnlyWorker(w)
 	rt := agent.New(agent.Config{
 		AgentID: agentID, SessionID: s.sessionID, RunID: run.ID, TaskID: firstNonEmpty(task.BoardID, task.ID),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: w.MaxSteps,

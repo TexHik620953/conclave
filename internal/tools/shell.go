@@ -1,12 +1,11 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -41,8 +40,8 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	if strings.TrimSpace(in.Command) == "" {
 		return "", fmt.Errorf("command is empty")
 	}
-	if env.ReadOnly && !shellAllowedReadOnly(in.Command) {
-		return "", &ScopeError{Message: "shell is read-only for this role; refusing a command that may modify files: " + clip(in.Command, 160) + ". Run tests or inspect files only, and report defects instead of fixing them."}
+	if env.ReadOnly {
+		return "", &ScopeError{Message: "shell is disabled for read-only workers; use run_check if available"}
 	}
 	if in.Timeout <= 0 {
 		in.Timeout = 120
@@ -56,120 +55,37 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	if err != nil {
 		return "", err
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout, stderr := proc.NewOutput(48_000), proc.NewOutput(16_000)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err = cmd.Run()
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit: ")
 	if err == nil {
 		b.WriteString("0\n")
-	} else if ee, ok := err.(*exec.ExitError); ok {
-		fmt.Fprintf(&b, "%d\n", ee.ExitCode())
 	} else if cctx.Err() == context.DeadlineExceeded {
 		b.WriteString("timeout\n")
+	} else if cctx.Err() != nil {
+		b.WriteString("cancelled\n")
+	} else if ee, ok := err.(*exec.ExitError); ok {
+		fmt.Fprintf(&b, "%d\n", ee.ExitCode())
 	} else {
 		fmt.Fprintf(&b, "error: %v\n", err)
 	}
-	if stdout.Len() > 0 {
+	if text := stdout.String(); text != "" {
 		b.WriteString("stdout:\n")
-		b.WriteString(clip(stdout.String(), 48_000))
+		b.WriteString(text)
 		b.WriteString("\n")
 	}
-	if stderr.Len() > 0 {
+	if text := stderr.String(); text != "" {
 		b.WriteString("stderr:\n")
-		b.WriteString(clip(stderr.String(), 16_000))
+		b.WriteString(text)
 		b.WriteString("\n")
 	}
 	return b.String(), nil
 }
 
-func shellAllowedReadOnly(command string) bool {
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return false
-	}
-	command = strings.ReplaceAll(command, "2>/dev/null", "")
-	command = strings.ReplaceAll(command, "2>&1", "")
-	command, ok := stripSafeTempRedirects(command)
-	if !ok {
-		return false
-	}
-	normalized := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n").Replace(command)
-	for _, segment := range strings.Split(normalized, "\n") {
-		fields := strings.Fields(strings.TrimSpace(segment))
-		if len(fields) == 0 {
-			continue
-		}
-		if readOnlyShellSegment(fields) {
-			continue
-		}
-		name := strings.ToLower(filepath.Base(fields[0]))
-		switch name {
-		case "echo", "printf", "mktemp":
-			continue
-		case "go":
-			if len(fields) < 2 {
-				return false
-			}
-			switch fields[1] {
-			case "test", "run", "vet", "list", "build", "version", "env", "doc":
-			default:
-				return false
-			}
-		case "npm", "pnpm", "yarn":
-			if len(fields) < 2 || (fields[1] != "test" && fields[1] != "t") {
-				return false
-			}
-		case "make":
-			if len(fields) < 2 || fields[1] != "test" {
-				return false
-			}
-		case "pytest", "ctest":
-		case "mkdir", "touch", "rm", "rmdir":
-			if !argsOutsideRepo(fields[1:]) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func readOnlyShellSegment(fields []string) bool {
-	if len(fields) == 0 {
-		return false
-	}
-	name := strings.ToLower(filepath.Base(fields[0]))
-	switch name {
-	case "cd", "pwd", "ls", "cat", "head", "tail", "grep", "egrep", "rg", "find", "wc", "sort", "uniq", "cut", "awk", "jq", "stat", "file", "readlink", "realpath", "tree", "du", "df", "test", "true", "false":
-	case "sed":
-		joined := " " + strings.Join(fields[1:], " ") + " "
-		if strings.Contains(joined, " -i ") || strings.Contains(joined, " --in-place") {
-			return false
-		}
-	case "git":
-		if len(fields) < 2 {
-			return false
-		}
-		switch fields[1] {
-		case "status", "log", "show", "diff", "rev-parse", "ls-tree", "ls-files", "branch", "merge-base", "grep", "blame", "describe", "tag":
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-	joined := " " + strings.Join(fields[1:], " ") + " "
-	if name == "find" && (strings.Contains(joined, " -delete ") || strings.Contains(joined, " -exec ") || strings.Contains(joined, " -execdir ")) {
-		return false
-	}
-	if name == "awk" && strings.Contains(joined, "system(") {
-		return false
-	}
-	return true
-}
+var gitReadFlag = regexp.MustCompile(`^(--(short|stat|name-only|name-status|oneline|cached|staged|summary|numstat|all|list|show-current|abbrev-ref|porcelain|graph|no-color|patch)|-[pbuav]+|-n[0-9]+|--max-count=[0-9]+|--)$`)
 
 type gitTool struct{}
 
@@ -199,11 +115,21 @@ func (gitTool) Run(ctx context.Context, env Env, args json.RawMessage) (string, 
 	if !ok {
 		return "", fmt.Errorf("git subcommand %q is not allowed", first[0])
 	}
-	cmd := exec.CommandContext(ctx, "git", first...)
-	cmd.Dir = env.Cwd
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), fmt.Errorf("git: %w", err)
+	if first[0] == "branch" && !(len(first) == 2 && first[1] == "--show-current") {
+		first = append([]string{"branch", "--list"}, first[1:]...)
 	}
-	return clip(string(out), 60_000), nil
+	for _, arg := range first[1:] {
+		if strings.HasPrefix(arg, "-") && !gitReadFlag.MatchString(arg) {
+			return "", fmt.Errorf("unsupported read-only git option %q", arg)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"}, first...)...)
+	cmd.Dir = env.Cwd
+	out := proc.NewOutput(60_000)
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	if err != nil {
+		return out.String(), fmt.Errorf("git: %w", err)
+	}
+	return out.String(), nil
 }

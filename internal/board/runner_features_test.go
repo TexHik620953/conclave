@@ -195,8 +195,8 @@ func TestRunnerScopeViolationGuidanceAllowsRecovery(t *testing.T) {
 			return nil
 		}
 		if call == 4 {
-			sawGuidance = strings.Contains(req.Messages[len(req.Messages)-1].Content, "OS temporary directory") ||
-				strings.Contains(req.Messages[len(req.Messages)-2].Content, "OS temporary directory")
+			sawGuidance = strings.Contains(req.Messages[len(req.Messages)-1].Content, "Stay within write_scope") ||
+				strings.Contains(req.Messages[len(req.Messages)-2].Content, "Stay within write_scope")
 			emitTool(sink, "w1", "write_file", `{"path":"allowed.txt","content":"ok"}`)
 			return nil
 		}

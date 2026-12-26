@@ -410,6 +410,32 @@ but cannot be applied to that live runtime. The API returns a warning and the UI
 shows it as a toast. Restart the server or wait until the workspace is idle and
 reload configuration to apply it.
 
+## Team worker access
+
+The approval preview shows the access derived from each worker's `tools`
+and effective permissions. The worker ID is a label, not a permission.
+
+- `inspect`: structured reads, no shell or file edits.
+- `verify`: inspection plus `run_check` when checks are available. A legacy
+  list with `shell` and no file editing tools selects this role. New profiles
+  can list `run_check` instead.
+- `write`: `write_file` or `edit_file`, subject to `write_scope`. An empty
+  tool list selects the default write-capable tool set. Shell access depends
+  on the tool list and permissions. `write: deny` removes write access.
+
+QA checks are selected by number from the verification commands below.
+`create_fixture` accepts text (16 inputs per attempt, up to 64 KiB each).
+`run_check(check_id, fixture_id)` receives the selected input on stdin and
+as a temporary file named by `CONCLAVE_FIXTURE`. IDs expire with the attempt.
+Each invocation exports the Git index to a fresh directory, rejects symlinks,
+uses a limited environment and removes the directory on exit. Untracked
+dependencies, Git metadata and unstaged edits are unavailable there.
+
+Only approve trusted repositories and commands. Project code runs with your
+OS permissions and can access other paths. For untrusted code, disable shell
+and external executors or use an isolated environment. `shell: deny` also
+blocks automatic checks and records a verification failure when checks exist.
+
 ## Deterministic verification
 
 Conclave runs deterministic checks before accepting a worker result and on the
@@ -424,9 +450,13 @@ verification:
 ```
 
 Set the config in the global or project `.conclave/config.yaml`. A failing
-command keeps the worker checkpoint, records the full output on the task, and
+command keeps the worker checkpoint, records bounded output on the task, and
 feeds the failure back to the next attempt. Integration failures stop
 `finish_run` instead of reporting a false completion.
+The runner captures up to 64,000 bytes per command, keeping the beginning
+and end. In Git worktrees, a change to HEAD, tracked content or non-ignored
+artifacts during automatic verification fails the check. Keep generated
+files in temporary directories or clean them up before checks finish.
 
 ## Retry escalation
 

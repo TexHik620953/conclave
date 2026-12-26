@@ -14,7 +14,7 @@ try {
   const { workspace } = await res.json()
   const banner = page.locator('.conclave-banner')
   const recovery = page.locator('.recovery-panel')
-  for (const phase of ['completed', 'cancelled', 'failed', 'paused', 'planning']) {
+  for (const phase of ['completed', 'cancelled', 'failed', 'paused', 'planning', 'awaiting_approval']) {
     await page.goto(`${host}/workspaces/${workspace.slug}/team/${phase}`)
     await banner.locator('.conclave-phase').filter({ hasText: phase }).waitFor()
     if (phase === 'planning') {
@@ -22,6 +22,10 @@ try {
       continue
     }
     assert.equal(await recovery.count(), 0, phase)
+    if (phase === 'awaiting_approval') {
+      assert.match(await banner.locator('.plan-task').innerText(), /verifier · verify/i)
+      assert.match(await banner.innerText(), /Approve only trusted projects/)
+    }
     assert.doesNotMatch(await banner.innerText(), /Workers start after/)
     if (phase === 'failed' || phase === 'paused') {
       assert.match(await banner.innerText(), /Review needs attention/)

@@ -293,7 +293,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			system += "\n\nRecent task comments:\n- " + strings.Join(notes, "\n- ")
 		}
 	}
-	readOnly := readOnlyWorker(w)
+	readOnly := attemptWorker.Access(r.deps.Config.Permissions) != config.Write
 	if resumed {
 		if discarded, cerr := (gitx.Repo{Dir: dir}).DiscardOutsideScopes(ctx, base, task.WriteScope, readOnly); cerr != nil {
 			r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "could not clean previous attempt worktree: "+cerr.Error())
@@ -312,7 +312,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	rt := agent.New(agent.Config{
 		AgentID: agentID, SessionID: "board", RunID: runID, TaskID: task.ID,
 		Model: model, Client: client, System: system, Effort: attemptWorker.Effort, MaxSteps: attemptWorker.MaxSteps,
-		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config.Search, r.deps.MCP, attemptWorker), Events: r.deps.Bus,
+		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config, r.deps.MCP, attemptWorker, dir), Events: r.deps.Bus,
 		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
 		OnEvent: func(ev domain.Event) {
 			r.logEvent(attempt.ID, task.ID, ev)
@@ -344,6 +344,9 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if discarded, cerr := (gitx.Repo{Dir: dir}).DiscardOutsideScopes(cleanCtx, base, task.WriteScope, readOnly); cerr != nil {
 		r.deps.Tracker.Log(cleanCtx, task.ID, attempt.ID, "warn", "error", "could not discard out-of-scope changes: "+cerr.Error())
+		if runErr == nil {
+			runErr = fmt.Errorf("cannot verify worktree scope: %w", cerr)
+		}
 	} else if len(discarded) > 0 {
 		r.deps.Tracker.Log(cleanCtx, task.ID, attempt.ID, "warn", "error", "discarded changes outside write_scope: "+strings.Join(discarded, ", "))
 	}
@@ -372,7 +375,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			var scopeBlocked *agent.ScopeBlockedError
 			if errors.As(runErr, &scopeBlocked) && task.Attempts < 2 {
 				r.appendCheckpointFeedback(boardDir, cp,
-					"Previous attempt stopped because it repeatedly tried to write outside write_scope. Never create temporary or scratch files outside write_scope. Use the OS temporary directory via shell for throwaway checks, or create/remove scratch files inside write_scope. If a real project change outside write_scope is required, finish with a concise blocker report instead of writing it.")
+					"Previous attempt exceeded its access. Stay within write_scope. Use create_fixture and run_check only if available. Report missing access as a blocker.")
 				r.deps.Tracker.AddComment(context.Background(), task.ID, w.ID, "write_scope violation; retrying once from checkpoint with scope guidance")
 				_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, w.ID)
 				r.publish("board.changed", "task retry after write_scope guidance: "+task.ID)
@@ -388,9 +391,14 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		return
 	}
 	if !readOnly {
-		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), verify.DefaultTimeout*2+30*time.Second)
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, verify.DefaultTimeout*2+30*time.Second)
 		vres := verify.Run(verifyCtx, r.deps.Config, dir)
 		verifyCancel()
+		if ctx.Err() != nil {
+			r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "cancelled", branch, "")
+			_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, "queue")
+			return
+		}
 		vtext := verify.Format(vres, 12000)
 		_ = r.deps.Tracker.SetVerification(context.Background(), task.ID, vres.Status, vtext)
 		if !vres.OK() {
@@ -404,7 +412,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	}
 	var commit string
 	wtRepo := gitx.Repo{Dir: dir}
-	if readOnlyWorker(w) {
+	if readOnly {
 		commit, err = wtRepo.Head(ctx)
 	} else {
 		commit, err = wtRepo.CommitScoped(ctx, "board: "+task.ID+" "+task.Title, task.WriteScope)
@@ -527,29 +535,12 @@ func sum(m map[string]int) int {
 	return n
 }
 
-func readOnlyWorker(w config.WorkerConfig) bool {
-	if len(w.Tools) == 0 {
-		return false
-	}
-	for _, name := range w.Tools {
-		if name == "write_file" || name == "edit_file" {
-			return false
-		}
-	}
-	return true
-}
-
-func boardTools(tr *tracker.Service, qsvc *questions.Service, searchCfg config.SearchConfig, mcpMgr *mcp.Manager, w config.WorkerConfig) *tools.Registry {
-	reg := tools.Builtins()
-	if len(w.Tools) > 0 {
-		reg = reg.Only(w.Tools...)
-	}
-	reg.Add(tools.ProjectMapTool())
-	tools.AddWebTools(reg, searchCfg)
-	if mcpMgr != nil {
+func boardTools(tr *tracker.Service, qsvc *questions.Service, cfg *config.Config, mcpMgr *mcp.Manager, w config.WorkerConfig, dir string) *tools.Registry {
+	reg := tools.WorkerRegistry(cfg, w, dir)
+	readOnly := w.Access(cfg.Permissions) != config.Write
+	if mcpMgr != nil && !readOnly {
 		mcpMgr.AddTo(reg)
 	}
-	readOnly := readOnlyWorker(w)
 	taskTools := conclave.TaskTools(tr)
 	if readOnly {
 		taskTools = conclave.ReadOnlyTaskTools(tr)

@@ -73,7 +73,7 @@ func TestWriteScopeRestrictsWrites(t *testing.T) {
 }
 
 func TestReadOnlyShellGuard(t *testing.T) {
-	allowed := []string{
+	denied := []string{
 		`go test ./...`,
 		`cd internal && go test ./report -run TestX`,
 		`go run ./cmd/expense report --file transactions.json --budgets budgets.json --month 2025-03 --format text`,
@@ -84,13 +84,6 @@ func TestReadOnlyShellGuard(t *testing.T) {
 		`git status --short && cat README.md | head -20`,
 		`echo "--month 2025-13" | go run ./cmd/expense report --file transactions.json --budgets budgets.json 2>&1; echo "Exit code: $?"`,
 		`mkdir -p /tmp/expense-check && echo "not valid json" > /tmp/expense-check/bad.json && rm -rf /tmp/expense-check`,
-	}
-	for _, command := range allowed {
-		if !shellAllowedReadOnly(command) {
-			t.Errorf("read-only shell should allow %q", command)
-		}
-	}
-	denied := []string{
 		`cat > cmd/expense/main.go << 'EOF'`,
 		`printf x > file`,
 		`echo x > src/main.go`,
@@ -102,14 +95,15 @@ func TestReadOnlyShellGuard(t *testing.T) {
 		`go test ./... && rm -rf .`,
 		`python3 -c "open('x','w').write('x')"`,
 	}
-	for _, command := range denied {
-		if shellAllowedReadOnly(command) {
-			t.Errorf("read-only shell should reject %q", command)
-		}
-	}
 	dir := t.TempDir()
 	env := Env{Cwd: dir, Mode: domain.ModeBuild, ReadOnly: true}
 	tool, _ := Builtins().Get("shell")
+	for _, command := range denied {
+		args, _ := json.Marshal(map[string]string{"command": command})
+		if _, err := tool.Run(t.Context(), env, args); err == nil {
+			t.Errorf("read-only shell should deny %q", command)
+		}
+	}
 	_, err := tool.Run(context.Background(), env, json.RawMessage(`{"command":"echo hacked > README.md"}`))
 	var scopeErr *ScopeError
 	if !errors.As(err, &scopeErr) {

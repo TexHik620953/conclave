@@ -482,7 +482,7 @@ func toolTimeout(name string) time.Duration {
 		return 60 * time.Second
 	case "glob", "list_dir", "read_file", "web_fetch", "web_search", "git":
 		return 30 * time.Second
-	case "shell", "shell_background":
+	case "shell", "shell_background", "run_check":
 		return 10 * time.Minute
 	case "ask_user":
 		// A human decides when to answer; only the run or cancel stops it.

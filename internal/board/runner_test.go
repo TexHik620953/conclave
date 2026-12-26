@@ -219,7 +219,7 @@ func TestRunnerReadOnlyVerifierCannotModifyFiles(t *testing.T) {
 	logs, _ := tr.Logs(context.Background(), task.ID, attempts[0].ID)
 	foundReadOnlyError := false
 	for _, entry := range logs {
-		if strings.Contains(entry.Content, "shell is read-only") {
+		if strings.Contains(entry.Content, `unknown tool "shell"`) {
 			foundReadOnlyError = true
 		}
 	}
