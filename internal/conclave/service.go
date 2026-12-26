@@ -26,6 +26,7 @@ import (
 	"github.com/texhik/conclave/internal/tools"
 	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/usage"
+	"github.com/texhik/conclave/internal/verify"
 )
 
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
@@ -467,6 +468,23 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 	return nil
 }
 
+func cleanupTaskCheckpoint(cwd, taskID string) {
+	if strings.TrimSpace(cwd) == "" || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	root := filepath.Join(cwd, ".conclave", "board")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	name := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(taskID) + ".resume.json"
+	for _, entry := range entries {
+		if entry.IsDir() {
+			_ = os.Remove(filepath.Join(root, entry.Name(), name))
+		}
+	}
+}
+
 func (s *Service) Approve(ctx context.Context) error {
 	s.mu.Lock()
 	if s.busy {
@@ -505,6 +523,10 @@ func (s *Service) Approve(ctx context.Context) error {
 			if t.BoardID != "" {
 				ids = append(ids, t.BoardID)
 			}
+		}
+		if err := s.setPendingTaskBases(ctx); err != nil {
+			s.fail("set task base: " + err.Error())
+			return err
 		}
 		if err := s.tasks.AssignBatch(ctx, ids, s.run.ID); err != nil {
 			s.fail("assign batch: " + err.Error())
@@ -821,7 +843,7 @@ func (s *Service) canFinish() error {
 	}
 	researchGoal := false
 	goal := strings.ToLower(s.run.Goal)
-	for _, word := range []string{"research", "analy", "audit", "исслед", "изуч", "анализ", "аудит"} {
+	for _, word := range []string{"research", "analy", "audit", "РёСЃСЃР»РµРґ", "РёР·СѓС‡", "Р°РЅР°Р»РёР·", "Р°СѓРґРёС‚"} {
 		if strings.Contains(goal, word) {
 			researchGoal = true
 			break
@@ -832,7 +854,7 @@ func (s *Service) canFinish() error {
 		if t.Kind == "research" {
 			hasResearch = true
 		}
-		if t.Status == domain.TaskFailed || t.Status == domain.TaskCanceled {
+		if t.Status == domain.TaskFailed {
 			return fmt.Errorf("cannot finish: task %s is %s", t.ID, t.Status)
 		}
 		if t.Status == domain.TaskReview {
@@ -1120,7 +1142,8 @@ func (s *Service) watchBatch(ctx context.Context) {
 			s.fail("master review: " + err.Error())
 			return
 		}
-		if err := s.mergeApprovedTasks(ctx); err != nil {
+		_, conflictFix, err := s.mergeApprovedTasks(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -1135,7 +1158,18 @@ func (s *Service) watchBatch(ctx context.Context) {
 		s.newPool = false
 		s.planSubmitted = false
 		s.mu.Unlock()
+		if conflictFix {
+			// A conflict fix task must run and be reviewed before finishing.
+			finish = false
+		}
 		if finish {
+			if err := s.verifyIntegration(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.fail("integration verification failed: " + err.Error())
+				return
+			}
 			s.completeBatch(summary)
 			return
 		}
@@ -1157,6 +1191,7 @@ func (s *Service) watchBatch(ctx context.Context) {
 				s.save()
 				return
 			}
+			s.cancelSupersededFailedTasks(context.Background())
 			s.approveReviewTasks(context.Background())
 			s.mu.Lock()
 			s.run.Iteration++
@@ -1219,6 +1254,13 @@ func (s *Service) watchBatch(ctx context.Context) {
 		}
 		if err := s.canFinish(); err == nil {
 			// All work is approved; tolerate a model that omitted finish_run.
+			if err := s.verifyIntegration(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.fail("integration verification failed: " + err.Error())
+				return
+			}
 			s.completeBatch(lastAssistant(s.Messages()))
 			return
 		} else {
@@ -1277,7 +1319,10 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 			continue
 		}
 		s.run.Tasks[i].Branch = bt.Branch
+		s.run.Tasks[i].BaseCommit = bt.BaseCommit
 		s.run.Tasks[i].Commit = bt.Commit
+		s.run.Tasks[i].VerifyStatus = bt.VerifyStatus
+		s.run.Tasks[i].VerifyOutput = bt.VerifyOutput
 		switch bt.Status {
 		case tracker.StatusDone:
 			s.run.Tasks[i].Status = domain.TaskDone
@@ -1303,24 +1348,25 @@ func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
 	}
 }
 
-func (s *Service) mergeApprovedTasks(ctx context.Context) error {
+func (s *Service) verifyIntegration(ctx context.Context) error {
 	s.mu.Lock()
 	run := cloneRun(s.run)
 	s.mu.Unlock()
 	if run == nil || run.IntegrationDir == "" {
 		return nil
 	}
-	integration := gitx.Repo{Dir: run.IntegrationDir}
-	for _, t := range run.Tasks {
-		if t.Status != domain.TaskDone || t.Commit == "" || t.Branch == "" {
-			continue
-		}
-		if integration.Contains(ctx, t.Commit) {
-			continue
-		}
-		if err := integration.Merge(ctx, t.Branch, "conclave: merge "+t.ID+" "+t.Title); err != nil {
-			return fmt.Errorf("merge task %s (%s): %w", t.ID, t.Title, err)
-		}
+	res := verify.Run(ctx, s.cfg, run.IntegrationDir)
+	text := verify.Format(res, 12000)
+	s.mu.Lock()
+	if s.run != nil {
+		s.run.IntegrationVerifyStatus = res.Status
+		s.run.IntegrationVerifyOutput = text
+	}
+	s.mu.Unlock()
+	s.save()
+	s.publish("integration.verification", text, map[string]any{"status": res.Status})
+	if !res.OK() {
+		return fmt.Errorf("%s", clipText(text, 2500))
 	}
 	return nil
 }
@@ -1349,9 +1395,91 @@ func (s *Service) setPendingTaskBases(ctx context.Context) error {
 			if err := s.tasks.SetBaseCommit(ctx, t.BoardID, head); err != nil {
 				return err
 			}
+			if err := s.augmentTaskContext(ctx, run.IntegrationDir, bt); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// augmentTaskContext appends compact results of completed dependencies so the
+// worker can reuse their API and files without rediscovering them.
+func (s *Service) augmentTaskContext(ctx context.Context, integrationDir string, bt *tracker.Task) error {
+	if bt == nil || len(bt.DependsOn) == 0 {
+		return nil
+	}
+	contextText := bt.Context
+	added := false
+	for _, depID := range bt.DependsOn {
+		dep, err := s.tasks.Get(ctx, depID)
+		if err != nil || dep.Status != tracker.StatusDone || dep.Commit == "" {
+			continue
+		}
+		marker := fmt.Sprintf("[dependency %s commit %s]", dep.ID, short(dep.Commit, 8))
+		if strings.Contains(contextText, marker) {
+			continue
+		}
+		if !added {
+			if strings.TrimSpace(contextText) != "" {
+				contextText = strings.TrimRight(contextText, "\n") + "\n\nCompleted dependency results:\n"
+			} else {
+				contextText = "Completed dependency results:\n"
+			}
+			added = true
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s\n", marker)
+		fmt.Fprintf(&b, "Title: %s\n", dep.Title)
+		if dep.VerifyStatus != "" {
+			fmt.Fprintf(&b, "Verification: %s\n", dep.VerifyStatus)
+		}
+		if results, err := s.tasks.Results(ctx, dep.ID); err == nil && len(results) > 0 {
+			fmt.Fprintf(&b, "Summary: %s\n", clipText(results[0].Content, 1200))
+		}
+		if integrationDir != "" {
+			if files, err := (gitx.Repo{Dir: integrationDir}).ShowFiles(ctx, dep.Commit); err == nil && len(files) > 0 {
+				fmt.Fprintf(&b, "Changed files: %s\n", strings.Join(files, ", "))
+			}
+		}
+		contextText += b.String()
+	}
+	if !added {
+		return nil
+	}
+	return s.tasks.SetContext(ctx, bt.ID, contextText)
+}
+
+// cancelSupersededFailedTasks marks failed tasks cancelled when the master
+// submits a follow-up plan to replace them, so the replacement can finish.
+func (s *Service) cancelSupersededFailedTasks(ctx context.Context) {
+	s.mu.Lock()
+	tasks := append([]domain.Task(nil), s.run.Tasks...)
+	s.mu.Unlock()
+	if s.tasks == nil {
+		return
+	}
+	for _, t := range tasks {
+		if t.BoardID == "" || t.Status != domain.TaskFailed {
+			continue
+		}
+		bt, err := s.tasks.Get(ctx, t.BoardID)
+		if err != nil {
+			continue
+		}
+		switch bt.Status {
+		case tracker.StatusBacklog, tracker.StatusBlocked, tracker.StatusReady:
+			if _, err := s.tasks.Transition(ctx, t.BoardID, tracker.StatusCancelled, "conclave"); err == nil {
+				s.mu.Lock()
+				for i := range s.run.Tasks {
+					if s.run.Tasks[i].BoardID == t.BoardID {
+						s.run.Tasks[i].Status = domain.TaskCanceled
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
 }
 
 func (s *Service) approveReviewTasks(ctx context.Context) {
@@ -1367,6 +1495,7 @@ func (s *Service) approveReviewTasks(ctx context.Context) {
 			continue
 		}
 		if _, err := s.tasks.Transition(ctx, t.BoardID, tracker.StatusDone, "master-review"); err == nil {
+			cleanupTaskCheckpoint(s.cwd, t.BoardID)
 			s.mu.Lock()
 			for j := range s.run.Tasks {
 				if s.run.Tasks[j].BoardID == t.BoardID {
@@ -1393,6 +1522,7 @@ func (s *Service) completeBatch(summary string) {
 			bt, err := s.tasks.Get(context.Background(), t.BoardID)
 			if err == nil && bt.Status == tracker.StatusReview {
 				_, _ = s.tasks.Transition(context.Background(), t.BoardID, tracker.StatusDone, "conclave")
+				cleanupTaskCheckpoint(s.cwd, t.BoardID)
 			}
 		}
 	}
@@ -1454,6 +1584,13 @@ func (s *Service) execute(ctx context.Context) {
 		s.newPool = false
 		s.mu.Unlock()
 		if finish {
+			if err := s.verifyIntegration(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.fail("integration verification failed: " + err.Error())
+				return
+			}
 			s.mu.Lock()
 			s.run.Phase = domain.RunCompleted
 			for _, t := range s.run.Tasks {
@@ -1467,6 +1604,13 @@ func (s *Service) execute(ctx context.Context) {
 			return
 		}
 		if !newPool {
+			if err := s.verifyIntegration(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.fail("integration verification failed: " + err.Error())
+				return
+			}
 			s.mu.Lock()
 			s.run.Phase = domain.RunCompleted
 			for _, t := range s.run.Tasks {
@@ -1693,6 +1837,7 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	if len(w.Tools) > 0 {
 		reg = reg.Only(w.Tools...)
 	}
+	reg.Add(tools.ProjectMapTool())
 	tools.AddWebTools(reg, s.cfg.Search)
 	if s.mcp != nil {
 		s.mcp.AddTo(reg)
@@ -1868,39 +2013,69 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 	if effort == "" {
 		effort = "high"
 	}
-	streamed := false
-	s.resetTurnStop()
-	rt := agent.New(agent.Config{
-		AgentID: "master-review", SessionID: s.sessionID, RunID: runID,
-		Model: model, Client: client, System: prompt.ReviewSystem(s.cfg, s.run),
-		Effort: effort, MaxSteps: s.profile.Master.MaxSteps, Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
-		Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
-		OnMessage: func(msg domain.Message) {
-			streamed = true
+	reviewInstructions := "\n\nReview instructions:\n" +
+		"- Call review_results ONCE with a decision for EVERY and ONLY task whose status is review. Use exact board_id values " +
+		"(for example TEAMRE-12) and never include a 'board=' prefix.\n" +
+		"- Approve tasks that meet every acceptance criterion and whose report shows tests/build verification. Reject tasks with concrete feedback when scope, API reuse, tests, or acceptance evidence is missing or wrong.\n" +
+		"- Never approve or reject blocked, pending, running, done or failed tasks.\n" +
+		"- After review_results: if any blocked or pending tasks remain, do NOT call finish_run or submit_plan; end your turn " +
+		"with a short note and the run will continue when dependencies finish.\n" +
+		"- If all tasks are done and the goal and acceptance criteria are met, call finish_run with a concise final summary.\n" +
+		"- If new isolated work is genuinely required, call submit_plan ONCE with the next task pool.\n" +
+		"- Do not call create_task to fix current run tasks.\n" +
+		"- Keep tool-call arguments compact: do not include extra fields, task specs, or long prose in review_results/submit_plan."
+
+	runReview := func(reviewEffort, extra string) (agent.Result, error) {
+		s.mu.Lock()
+		before := len(s.messages)
+		s.mu.Unlock()
+		streamed := false
+		s.resetTurnStop()
+		rt := agent.New(agent.Config{
+			AgentID: "master-review", SessionID: s.sessionID, RunID: runID,
+			Model: model, Client: client, System: prompt.ReviewSystem(s.cfg, s.run) + extra,
+			Effort: reviewEffort, MaxSteps: s.profile.Master.MaxSteps, Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
+			Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
+			OnMessage: func(msg domain.Message) {
+				streamed = true
+				s.mu.Lock()
+				s.messages = append(s.messages, msg)
+				_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
+				s.mu.Unlock()
+			},
+			StopAfterTools: func([]domain.Message) bool { return s.consumeTurnStop() },
+		})
+		res, runErr := rt.Run(ctx, []domain.Message{{
+			ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
+			Content: report + reviewInstructions + extra,
+		}})
+		if runErr != nil {
+			// Roll back partial streamed output from a failed review turn so a
+			// retry starts from clean history.
 			s.mu.Lock()
-			s.messages = append(s.messages, msg)
-			_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
+			if len(s.messages) > before {
+				s.messages = s.messages[:before]
+			}
 			s.mu.Unlock()
-		},
-		StopAfterTools: func([]domain.Message) bool { return s.consumeTurnStop() },
-	})
-	res, err := rt.Run(ctx, []domain.Message{{
-		ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
-		Content: report + "\n\nReview instructions:\n" +
-			"- Call review_results ONCE with a decision for EVERY and ONLY task whose status is review. Use exact board_id values " +
-			"(for example TEAMRE-12) and never include a 'board=' prefix.\n" +
-			"- Approve tasks that meet every acceptance criterion and whose report shows tests/build verification. Reject tasks with concrete feedback when scope, API reuse, tests, or acceptance evidence is missing or wrong.\n" +
-			"- Never approve or reject blocked, pending, running, done or failed tasks.\n" +
-			"- After review_results: if any blocked or pending tasks remain, do NOT call finish_run or submit_plan; end your turn " +
-			"with a short note and the run will continue when dependencies finish.\n" +
-			"- If all tasks are done and the goal and acceptance criteria are met, call finish_run with a concise final summary.\n" +
-			"- If new isolated work is genuinely required, call submit_plan ONCE with the next task pool.\n" +
-			"- Do not call create_task to fix current run tasks.",
-	}})
-	s.mu.Lock()
-	if !streamed {
-		s.messages = append(s.messages, res.Messages...)
+			return res, runErr
+		}
+		s.mu.Lock()
+		if !streamed {
+			s.messages = append(s.messages, res.Messages...)
+		}
+		s.mu.Unlock()
+		return res, nil
 	}
+	res, err := runReview(effort, "")
+	if err != nil && ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "output limit") {
+		retryEffort := effort
+		if retryEffort == "high" || retryEffort == "ultra" {
+			retryEffort = "medium"
+		}
+		extra := "\n\nIMPORTANT: the previous review response hit the output limit. Be concise: do not output long reasoning, do not restate task specs or diffs, and keep review_results/submit_plan arguments short. Make decisions now."
+		res, err = runReview(retryEffort, extra)
+	}
+	s.mu.Lock()
 	s.run.Usage.Add(res.Usage)
 	for _, rec := range res.Records {
 		s.run.Ledger.Add(rec)
@@ -1941,6 +2116,29 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 		if t.Branch != "" {
 			fmt.Fprintf(&b, "  branch: %s\n", t.Branch)
 		}
+		if run.IntegrationDir != "" && t.Commit != "" {
+			repo := gitx.Repo{Dir: run.IntegrationDir}
+			if files, err := repo.ShowFiles(ctx, t.Commit); err == nil && len(files) > 0 {
+				fmt.Fprintf(&b, "  changed files: %s\n", strings.Join(files, ", "))
+			}
+			if stat, err := repo.ShowStat(ctx, t.Commit); err == nil && strings.TrimSpace(stat) != "" {
+				fmt.Fprintf(&b, "  diff stat:\n%s\n", indentLines(clipText(strings.TrimRight(stat, "\n"), 1500), "    "))
+			}
+			if t.BaseCommit != "" {
+				if patch, err := repo.ShowPatch(ctx, t.Commit); err == nil {
+					// Small changes are shown in full; large ones rely on stat + files.
+					if len(patch) <= 6000 {
+						fmt.Fprintf(&b, "  diff:\n%s\n", indentLines(strings.TrimRight(patch, "\n"), "    "))
+					}
+				}
+			}
+		}
+		if t.VerifyStatus != "" || t.VerifyOutput != "" {
+			fmt.Fprintf(&b, "  deterministic verification: %s\n", t.VerifyStatus)
+			if t.VerifyOutput != "" {
+				fmt.Fprintf(&b, "%s\n", indentLines(clipText(t.VerifyOutput, 2500), "    "))
+			}
+		}
 		if s.tasks == nil || t.BoardID == "" {
 			continue
 		}
@@ -1959,7 +2157,7 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 	if reviewable == 0 {
 		b.WriteString("- (none)\n")
 	}
-	b.WriteString("\nOther tasks (NOT in review — never pass them to review_results):\n")
+	b.WriteString("\nOther tasks (NOT in review вЂ” never pass them to review_results):\n")
 	other := 0
 	for _, t := range run.Tasks {
 		if t.Status == domain.TaskReview {
@@ -1983,7 +2181,22 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 	if other == 0 {
 		b.WriteString("- (none)\n")
 	}
+	if run.IntegrationVerifyStatus != "" || run.IntegrationVerifyOutput != "" {
+		fmt.Fprintf(&b, "\nIntegration verification: %s\n", run.IntegrationVerifyStatus)
+		if run.IntegrationVerifyOutput != "" {
+			b.WriteString(indentLines(clipText(run.IntegrationVerifyOutput, 2500), "  "))
+			b.WriteString("\n")
+		}
+	}
 	return b.String()
+}
+
+func indentLines(text, prefix string) string {
+	lines := strings.Split(text, "\n")
+	for i := range lines {
+		lines[i] = prefix + lines[i]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (s *Service) resolveBoardTaskID(ctx context.Context, raw string) string {
@@ -2039,6 +2252,7 @@ func (s *Service) approveBoardTask(ctx context.Context, boardID, actor, feedback
 	if _, err := s.tasks.Transition(ctx, boardID, tracker.StatusDone, actor); err != nil {
 		return err
 	}
+	cleanupTaskCheckpoint(s.cwd, boardID)
 	s.mu.Lock()
 	for i := range s.run.Tasks {
 		if s.run.Tasks[i].BoardID == boardID {

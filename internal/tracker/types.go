@@ -56,6 +56,8 @@ type Task struct {
 	Branch           string     `json:"branch,omitempty"`
 	BaseCommit       string     `json:"base_commit,omitempty"`
 	Commit           string     `json:"commit,omitempty"`
+	VerifyStatus     string     `json:"verify_status,omitempty"`
+	VerifyOutput     string     `json:"verify_output,omitempty"`
 	ClaimOwner       string     `json:"claim_owner,omitempty"`
 	ClaimUntil       *time.Time `json:"claim_until,omitempty"`
 	FailureReason    string     `json:"failure_reason,omitempty"`

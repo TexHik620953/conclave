@@ -340,16 +340,42 @@ func pathInScope(rel string, scopes []string) bool {
 }
 
 func (r Repo) Merge(ctx context.Context, branch, message string) error {
-	_, err := r.git(ctx, "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd := exec.CommandContext(ctx, "git", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		_, _ = r.git(ctx, "merge", "--abort")
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, strings.TrimSpace(string(out)))
 	}
-	return err
+	return nil
 }
 
 func (r Repo) Diff(ctx context.Context, base string) (string, error) {
 	out, err := r.git(ctx, "diff", "--stat", "--patch", base)
 	return out, err
+}
+
+func (r Repo) ShowFiles(ctx context.Context, rev string) ([]string, error) {
+	out, err := r.git(ctx, "show", "--name-only", "--format=", rev)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (r Repo) ShowStat(ctx context.Context, rev string) (string, error) {
+	return r.git(ctx, "show", "--stat", "--format=", rev)
+}
+
+func (r Repo) ShowPatch(ctx context.Context, rev string) (string, error) {
+	return r.git(ctx, "show", "--format=", "--patch", rev)
 }
 
 func (r Repo) CheckoutMerge(ctx context.Context, branch string) error {

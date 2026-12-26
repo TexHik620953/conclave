@@ -2,6 +2,7 @@ package board
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/texhik/conclave/internal/tools"
 	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/usage"
+	"github.com/texhik/conclave/internal/verify"
 )
 
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
@@ -200,7 +202,8 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	}
 	short := strings.ReplaceAll(task.ID, "-", "")
 	agentID := "board-" + short
-	client, model, err := r.deps.Client(w.Model)
+	attemptWorker := workerForAttempt(w, task.Attempts)
+	client, model, err := r.deps.Client(attemptWorker.Model)
 	if err != nil {
 		r.fail(ctx, task.ID, w.ID, err)
 		return
@@ -267,10 +270,28 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		}
 		history = []domain.Message{initial}
 	}
-	taskDomain := domain.Task{ID: task.ID, Title: task.Title, Spec: task.Description, Acceptance: task.Acceptance, WriteScope: task.WriteScope, WorkerID: w.ID, Model: w.Model}
-	system := prompt.WorkerSystem(r.deps.Config, taskDomain, w, dir)
+	history = compactCheckpointHistory(history, model.Context)
+	taskDomain := domain.Task{ID: task.ID, Title: task.Title, Spec: task.Description, Acceptance: task.Acceptance, WriteScope: task.WriteScope, WorkerID: w.ID, Model: attemptWorker.Model}
+	system := prompt.WorkerSystem(r.deps.Config, taskDomain, attemptWorker, dir)
 	if task.Context != "" {
 		system += "\n\nTask context:\n" + task.Context
+	}
+	if comments, cerr := r.deps.Tracker.Comments(ctx, task.ID); cerr == nil {
+		var notes []string
+		for _, c := range comments {
+			if c.Author == "queue" || c.Author == w.ID || strings.HasPrefix(c.Author, "board-") {
+				continue
+			}
+			if strings.TrimSpace(c.Body) != "" {
+				notes = append(notes, c.Author+": "+clipString(c.Body, 1200))
+			}
+		}
+		if len(notes) > 4 {
+			notes = notes[len(notes)-4:]
+		}
+		if len(notes) > 0 {
+			system += "\n\nRecent task comments:\n- " + strings.Join(notes, "\n- ")
+		}
 	}
 	readOnly := readOnlyWorker(w)
 	if resumed {
@@ -290,8 +311,8 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	saveTaskCheckpoint(boardDir, cp)
 	rt := agent.New(agent.Config{
 		AgentID: agentID, SessionID: "board", RunID: runID, TaskID: task.ID,
-		Model: model, Client: client, System: system, Effort: w.Effort, MaxSteps: w.MaxSteps,
-		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config.Search, r.deps.MCP, w), Events: r.deps.Bus,
+		Model: model, Client: client, System: system, Effort: attemptWorker.Effort, MaxSteps: attemptWorker.MaxSteps,
+		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config.Search, r.deps.MCP, attemptWorker), Events: r.deps.Bus,
 		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
 		OnEvent: func(ev domain.Event) {
 			r.logEvent(attempt.ID, task.ID, ev)
@@ -348,7 +369,16 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 			_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, "queue")
 			_, _ = r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "cancelled")
 		} else {
-			r.fail(ctx, task.ID, w.ID, runErr)
+			var scopeBlocked *agent.ScopeBlockedError
+			if errors.As(runErr, &scopeBlocked) && task.Attempts < 2 {
+				r.appendCheckpointFeedback(boardDir, cp,
+					"Previous attempt stopped because it repeatedly tried to write outside write_scope. Never create temporary or scratch files outside write_scope. Use the OS temporary directory via shell for throwaway checks, or create/remove scratch files inside write_scope. If a real project change outside write_scope is required, finish with a concise blocker report instead of writing it.")
+				r.deps.Tracker.AddComment(context.Background(), task.ID, w.ID, "write_scope violation; retrying once from checkpoint with scope guidance")
+				_, _ = r.deps.Tracker.Transition(context.Background(), task.ID, tracker.StatusReady, w.ID)
+				r.publish("board.changed", "task retry after write_scope guidance: "+task.ID)
+			} else {
+				r.fail(ctx, task.ID, w.ID, runErr)
+			}
 		}
 		return
 	}
@@ -356,6 +386,21 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, string(bt.Status), branch, "")
 		r.publish("board.changed", "task waiting: "+task.ID)
 		return
+	}
+	if !readOnly {
+		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), verify.DefaultTimeout*2+30*time.Second)
+		vres := verify.Run(verifyCtx, r.deps.Config, dir)
+		verifyCancel()
+		vtext := verify.Format(vres, 12000)
+		_ = r.deps.Tracker.SetVerification(context.Background(), task.ID, vres.Status, vtext)
+		if !vres.OK() {
+			r.deps.Tracker.Log(context.Background(), task.ID, attempt.ID, "warn", "error", vtext)
+			r.appendCheckpointFeedback(boardDir, cp, "Deterministic verification failed. Fix these failures in the next attempt:\n"+vtext)
+			r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "failed", branch, "")
+			firstLine := strings.SplitN(vtext, "\n", 2)[0]
+			r.fail(ctx, task.ID, w.ID, fmt.Errorf("verification failed: %s", firstLine))
+			return
+		}
 	}
 	var commit string
 	wtRepo := gitx.Repo{Dir: dir}
@@ -382,8 +427,24 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		r.fail(ctx, task.ID, w.ID, err)
 		return
 	}
-	removeTaskCheckpoint(boardDir, task.ID)
 	r.publish("board.changed", "task ready for review: "+task.ID)
+}
+
+func clipString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n...[truncated]"
+}
+
+func (r *Runner) appendCheckpointFeedback(boardDir string, cp *taskCheckpoint, text string) {
+	if cp == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	cp.Messages = append(cp.Messages, domain.Message{
+		ID: domain.NewID("msg"), Role: domain.RoleUser, Content: text, CreatedAt: time.Now(),
+	})
+	saveTaskCheckpoint(boardDir, cp)
 }
 
 func (r *Runner) logEvent(attemptID, taskID string, ev domain.Event) {
@@ -409,7 +470,31 @@ func (r *Runner) logEvent(attemptID, taskID string, ev domain.Event) {
 
 const maxTaskRetries = 3
 
+func workerForAttempt(w config.WorkerConfig, attempt int) config.WorkerConfig {
+	if attempt <= 1 {
+		return w
+	}
+	if strings.TrimSpace(w.RetryModel) != "" {
+		w.Model = w.RetryModel
+	}
+	if strings.TrimSpace(w.RetryEffort) != "" {
+		w.Effort = w.RetryEffort
+	}
+	return w
+}
+
 func (r *Runner) fail(ctx context.Context, id, actor string, err error) {
+	var scopeBlocked *agent.ScopeBlockedError
+	var scopeErr *tools.ScopeError
+	if errors.As(err, &scopeBlocked) || errors.As(err, &scopeErr) {
+		reason := "blocked by write_scope/read-only restriction: " + err.Error()
+		_, _ = r.deps.Tracker.AddComment(context.Background(), id, actor, reason)
+		if _, terr := r.deps.Tracker.Transition(context.Background(), id, tracker.StatusBlocked, actor); terr != nil {
+			_ = r.deps.Tracker.FailToBacklog(context.Background(), id, actor, reason)
+		}
+		r.publish("board.changed", "task blocked: "+id+" "+err.Error())
+		return
+	}
 	task, _ := r.deps.Tracker.Get(context.Background(), id)
 	attempts := 1
 	if task != nil && task.Attempts > 0 {
@@ -459,6 +544,7 @@ func boardTools(tr *tracker.Service, qsvc *questions.Service, searchCfg config.S
 	if len(w.Tools) > 0 {
 		reg = reg.Only(w.Tools...)
 	}
+	reg.Add(tools.ProjectMapTool())
 	tools.AddWebTools(reg, searchCfg)
 	if mcpMgr != nil {
 		mcpMgr.AddTo(reg)

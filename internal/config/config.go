@@ -22,6 +22,7 @@ type Config struct {
 	Prompts          map[string]string    `yaml:"prompts,omitempty"`
 	Permissions      Permissions          `yaml:"permissions,omitempty"`
 	Search           SearchConfig         `yaml:"search,omitempty"`
+	Verification     VerificationConfig   `yaml:"verification,omitempty"`
 	Server           ServerConfig         `yaml:"server,omitempty"`
 
 	Path    string `yaml:"-"`
@@ -123,14 +124,20 @@ type AgentConfig struct {
 }
 
 type WorkerConfig struct {
-	ID         string   `yaml:"id" json:"id"`
-	Model      string   `yaml:"model" json:"model"`
-	Effort     string   `yaml:"effort" json:"effort"`
-	Complexity []int    `yaml:"complexity,omitempty" json:"complexity,omitempty"`
-	Instances  int      `yaml:"instances" json:"instances"`
-	Tools      []string `yaml:"tools,omitempty" json:"tools,omitempty"`
-	Prompt     string   `yaml:"prompt,omitempty" json:"prompt,omitempty"`
-	MaxSteps   int      `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
+	ID          string   `yaml:"id" json:"id"`
+	Model       string   `yaml:"model" json:"model"`
+	Effort      string   `yaml:"effort" json:"effort"`
+	RetryModel  string   `yaml:"retry_model,omitempty" json:"retry_model,omitempty"`
+	RetryEffort string   `yaml:"retry_effort,omitempty" json:"retry_effort,omitempty"`
+	Complexity  []int    `yaml:"complexity,omitempty" json:"complexity,omitempty"`
+	Instances   int      `yaml:"instances" json:"instances"`
+	Tools       []string `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Prompt      string   `yaml:"prompt,omitempty" json:"prompt,omitempty"`
+	MaxSteps    int      `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
+}
+
+type VerificationConfig struct {
+	Commands []string `yaml:"commands,omitempty" json:"commands,omitempty"`
 }
 
 type Limits struct {
@@ -369,6 +376,9 @@ func merge(dst *Config, src Config) {
 	if src.Server.Address != "" {
 		dst.Server.Address = src.Server.Address
 	}
+	if src.Verification.Commands != nil {
+		dst.Verification.Commands = append([]string(nil), src.Verification.Commands...)
+	}
 }
 
 func (c *Config) expandEnv() {
@@ -408,6 +418,13 @@ func (c *Config) Validate() error {
 	if c.Search.MaxResults <= 0 {
 		c.Search.MaxResults = 5
 	}
+	commands := c.Verification.Commands[:0]
+	for _, command := range c.Verification.Commands {
+		if command = strings.TrimSpace(command); command != "" {
+			commands = append(commands, command)
+		}
+	}
+	c.Verification.Commands = commands
 	if c.Server.Address == "" {
 		c.Server.Address = "127.0.0.1:8787"
 	}
@@ -451,6 +468,11 @@ func (c *Config) Validate() error {
 			}
 			if _, err := c.ResolveModel(w.Model); err != nil {
 				return fmt.Errorf("config: profile %q worker %q: %w", pn, w.ID, err)
+			}
+			if w.RetryModel != "" {
+				if _, err := c.ResolveModel(w.RetryModel); err != nil {
+					return fmt.Errorf("config: profile %q worker %q retry model: %w", pn, w.ID, err)
+				}
 			}
 			if w.Instances <= 0 {
 				w.Instances = 1
@@ -526,6 +548,14 @@ func (c *Config) ValidateProfile(name string, p Profile) error {
 		}
 		if !validEffort(w.Effort) {
 			return fmt.Errorf("profile %q: worker %q effort must be low, medium, high or ultra", name, id)
+		}
+		if strings.TrimSpace(w.RetryModel) != "" {
+			if _, err := c.ResolveModel(w.RetryModel); err != nil {
+				return fmt.Errorf("profile %q: worker %q retry model: %w", name, id, err)
+			}
+		}
+		if !validEffort(w.RetryEffort) {
+			return fmt.Errorf("profile %q: worker %q retry effort must be low, medium, high or ultra", name, id)
 		}
 		if w.Instances < 0 {
 			return fmt.Errorf("profile %q: worker %q instances cannot be negative", name, id)
@@ -737,6 +767,11 @@ permissions:
   outside_cwd: deny
   network: allow
   allow_private_network: false
+
+# Deterministic verification commands run before review and on integration.
+# Go repositories default to "go test ./..." when this section is omitted.
+# verification:
+#   commands: ["go test ./..."]
 
 # Native web search. Supported: tavily, brave, searxng, exa.
 # search:

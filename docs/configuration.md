@@ -396,3 +396,38 @@ If a workspace has an active agent, Conclave run or queue, the config is saved
 but cannot be applied to that live runtime. The API returns a warning and the UI
 shows it as a toast. Restart the server or wait until the workspace is idle and
 reload configuration to apply it.
+
+## Deterministic verification
+
+Conclave runs deterministic checks before accepting a worker result and on the
+integration branch before a Team run completes. Go repositories default to
+`go test ./...` when `verification.commands` is omitted:
+
+```yaml
+verification:
+  commands:
+    - go test ./...
+    - go vet ./...
+```
+
+Set the config in the global or project `.conclave/config.yaml`. A failing
+command keeps the worker checkpoint, records the full output on the task, and
+feeds the failure back to the next attempt. Integration failures stop
+`finish_run` instead of reporting a false completion.
+
+## Retry escalation
+
+Workers can switch model and effort after the first failed attempt:
+
+```yaml
+workers:
+  - id: coder
+    model: ollama/qwen3.5:9b
+    effort: medium
+    retry_model: openai/gpt-6.2-sol
+    retry_effort: high
+```
+
+Attempts resume from the task checkpoint, including transcript history and
+deterministic verification feedback. Review rejections also keep the checkpoint
+until the task is approved.

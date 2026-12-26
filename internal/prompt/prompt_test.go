@@ -33,4 +33,7 @@ func TestRolePromptsPreventLoopsAndReadOnlyWrites(t *testing.T) {
 	if !strings.Contains(review, "NOT failures") || !strings.Contains(review, "optional follow-up") {
 		t.Fatalf("review prompt missing suggestion semantics: %s", review)
 	}
+	if !strings.Contains(review, "deterministic verification") {
+		t.Fatalf("review prompt missing deterministic evidence guidance: %s", review)
+	}
 }

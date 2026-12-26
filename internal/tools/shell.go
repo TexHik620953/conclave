@@ -73,12 +73,12 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	}
 	if stdout.Len() > 0 {
 		b.WriteString("stdout:\n")
-		b.WriteString(clip(stdout.String(), 80_000))
+		b.WriteString(clip(stdout.String(), 48_000))
 		b.WriteString("\n")
 	}
 	if stderr.Len() > 0 {
 		b.WriteString("stderr:\n")
-		b.WriteString(clip(stderr.String(), 40_000))
+		b.WriteString(clip(stderr.String(), 16_000))
 		b.WriteString("\n")
 	}
 	return b.String(), nil
@@ -91,7 +91,8 @@ func shellAllowedReadOnly(command string) bool {
 	}
 	command = strings.ReplaceAll(command, "2>/dev/null", "")
 	command = strings.ReplaceAll(command, "2>&1", "")
-	if strings.ContainsAny(command, "><`") || strings.Contains(command, "$(") {
+	command, ok := stripSafeTempRedirects(command)
+	if !ok {
 		return false
 	}
 	normalized := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n").Replace(command)
@@ -105,6 +106,8 @@ func shellAllowedReadOnly(command string) bool {
 		}
 		name := strings.ToLower(filepath.Base(fields[0]))
 		switch name {
+		case "echo", "printf", "mktemp":
+			continue
 		case "go":
 			if len(fields) < 2 {
 				return false
@@ -123,6 +126,10 @@ func shellAllowedReadOnly(command string) bool {
 				return false
 			}
 		case "pytest", "ctest":
+		case "mkdir", "touch", "rm", "rmdir":
+			if !argsOutsideRepo(fields[1:]) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -198,5 +205,5 @@ func (gitTool) Run(ctx context.Context, env Env, args json.RawMessage) (string, 
 	if err != nil {
 		return string(out), fmt.Errorf("git: %w", err)
 	}
-	return clip(string(out), 100_000), nil
+	return clip(string(out), 60_000), nil
 }

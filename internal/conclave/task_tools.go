@@ -291,17 +291,58 @@ func (t reviewResultsTool) Spec() llm.Tool {
 			"required": []string{"decisions"},
 		}}
 }
+
+type reviewDecision struct {
+	TaskID   string `json:"task_id"`
+	Verdict  string `json:"verdict"`
+	Feedback string `json:"feedback"`
+}
+
+// normalizeReviewDecisions tolerates malformed multi-object output such as a
+// feedback-only continuation object and duplicate decisions for the same task.
+func normalizeReviewDecisions(decisions []reviewDecision) []reviewDecision {
+	var out []reviewDecision
+	index := map[string]int{}
+	for _, d := range decisions {
+		d.TaskID = strings.TrimSpace(d.TaskID)
+		d.Verdict = strings.TrimSpace(d.Verdict)
+		if d.TaskID == "" && d.Verdict == "" && strings.TrimSpace(d.Feedback) != "" && len(out) > 0 {
+			last := &out[len(out)-1]
+			if strings.TrimSpace(last.Feedback) == "" {
+				last.Feedback = d.Feedback
+			} else {
+				last.Feedback += "\n" + d.Feedback
+			}
+			continue
+		}
+		if d.TaskID == "" {
+			out = append(out, d)
+			continue
+		}
+		if i, ok := index[d.TaskID]; ok {
+			if strings.EqualFold(out[i].Verdict, d.Verdict) && strings.TrimSpace(d.Feedback) != "" {
+				if strings.TrimSpace(out[i].Feedback) == "" {
+					out[i].Feedback = d.Feedback
+				} else {
+					out[i].Feedback += "\n" + d.Feedback
+				}
+			}
+			continue
+		}
+		index[d.TaskID] = len(out)
+		out = append(out, d)
+	}
+	return out
+}
+
 func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
 	var in struct {
-		Decisions []struct {
-			TaskID   string `json:"task_id"`
-			Verdict  string `json:"verdict"`
-			Feedback string `json:"feedback"`
-		} `json:"decisions"`
+		Decisions []reviewDecision `json:"decisions"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", err
 	}
+	in.Decisions = normalizeReviewDecisions(in.Decisions)
 	if len(in.Decisions) == 0 {
 		return "", fmt.Errorf("decisions are empty")
 	}

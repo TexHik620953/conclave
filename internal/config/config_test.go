@@ -127,3 +127,70 @@ func TestValidateProfile(t *testing.T) {
 		t.Fatal("profile with out-of-range complexity accepted")
 	}
 }
+
+func TestVerificationConfigAndRetryWorkerValidation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	global := GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := `version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    models:
+      fast: {context: 8192, max_output: 1024, capabilities: {tools: true}}
+      strong: {context: 8192, max_output: 1024, capabilities: {tools: true}}
+profiles:
+  default:
+    agent: {model: fake/fast, effort: medium}
+    master: {model: fake/fast, effort: high}
+    workers:
+      - id: coder
+        model: fake/fast
+        effort: low
+        retry_model: fake/strong
+        retry_effort: high
+        complexity: [1, 2]
+        instances: 1
+verification:
+  commands: ["go test ./..."]
+`
+	if err := os.WriteFile(global, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".conclave", "config.yaml"), []byte("version: 1\nverification:\n  commands: [\"echo project\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Verification.Commands) != 1 || cfg.Verification.Commands[0] != "echo project" {
+		t.Fatalf("verification commands = %v", cfg.Verification.Commands)
+	}
+	p, err := cfg.Profile("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateProfile("default", p); err != nil {
+		t.Fatalf("valid retry worker rejected: %v", err)
+	}
+	bad := p
+	bad.Workers = append([]WorkerConfig(nil), p.Workers...)
+	bad.Workers[0].RetryModel = "fake/missing"
+	if err := cfg.ValidateProfile("default", bad); err == nil {
+		t.Fatal("invalid retry_model accepted")
+	}
+	bad.Workers[0].RetryModel = "fake/strong"
+	bad.Workers[0].RetryEffort = "extreme"
+	if err := cfg.ValidateProfile("default", bad); err == nil {
+		t.Fatal("invalid retry_effort accepted")
+	}
+}

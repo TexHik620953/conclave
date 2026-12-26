@@ -45,6 +45,18 @@ type Result struct {
 	LastPromptTokens int
 }
 
+// ScopeBlockedError means the agent repeatedly tried to modify files outside
+// its write_scope or read-only role and stopped early. Retrying the same task
+// with the same scope cannot fix it.
+type ScopeBlockedError struct {
+	Count int
+	Last  string
+}
+
+func (e *ScopeBlockedError) Error() string {
+	return fmt.Sprintf("agent stopped after %d write_scope/read-only violations: %s", e.Count, e.Last)
+}
+
 type Runtime struct {
 	cfg Config
 }
@@ -224,7 +236,7 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, nil
 		}
 		if scopeErrors >= 3 {
-			err := fmt.Errorf("agent stopped after %d write_scope/read-only violations: %s", scopeErrors, lastScopeError)
+			err := &ScopeBlockedError{Count: scopeErrors, Last: lastScopeError}
 			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
 			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
 		}

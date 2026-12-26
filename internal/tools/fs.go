@@ -70,7 +70,7 @@ func (readFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	}
 	limit := in.Limit
 	if limit <= 0 || limit > 400 {
-		limit = 400
+		limit = 300
 	}
 	end := start - 1 + limit
 	if end > len(lines) {
@@ -80,7 +80,10 @@ func (readFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	for i := start - 1; i < end; i++ {
 		fmt.Fprintf(&bld, "%6d\t%s\n", i+1, lines[i])
 	}
-	return clip(bld.String(), 80_000), nil
+	if end < len(lines) {
+		fmt.Fprintf(&bld, "\n...[lines %d-%d of %d; use offset=%d to continue]", start, end, len(lines), end+1)
+	}
+	return clip(bld.String(), 48_000), nil
 }
 
 func utf8ish(s string) bool {
@@ -349,7 +352,7 @@ func (grepTool) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 			if re.MatchString(line) {
 				fmt.Fprintf(&b, "%s:%d:%s\n", filepath.ToSlash(rel), i+1, clip(line, 300))
 				matches++
-				if matches >= 400 {
+				if matches >= 200 {
 					return filepath.SkipAll
 				}
 			}
@@ -362,7 +365,7 @@ func (grepTool) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	if b.Len() == 0 {
 		return "no matches", nil
 	}
-	return clip(b.String(), 60_000), nil
+	return clip(b.String(), 32_000), nil
 }
 
 var _ = bytes.MinRead

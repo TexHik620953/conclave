@@ -126,6 +126,8 @@ const allModels = computed(() => {
   return out.sort()
 })
 const coordinatorModelOptions = computed(() => [{ value: '', label: 'Same as chat model' }, ...allModels.value])
+const retryModelOptions = computed(() => [{ value: '', label: 'Same as model' }, ...allModels.value.map(m => ({ value: m, label: m }))])
+const retryEffortOptions = computed(() => [{ value: '', label: 'Same effort' }, ...effortOptions.map(e => ({ value: e, label: e }))])
 const models = ref([])
 watch(current, provider => {
   models.value = Object.entries(provider?.models || {}).map(([id, m]) => ({ id, ...m })).sort((a, b) => a.id.localeCompare(b.id))
@@ -185,7 +187,10 @@ function profilePayload(form) {
     const steps = optionalInt(w.max_steps)
     if (steps === undefined) delete w.max_steps
     else w.max_steps = steps
-    return { ...w, effort: w.effort || 'medium', instances: Number(w.instances), complexity }
+    return {
+      ...w, effort: w.effort || 'medium', instances: Number(w.instances), complexity,
+      retry_model: String(w.retry_model || '').trim(), retry_effort: String(w.retry_effort || '').trim(),
+    }
   })
   return profile
 }
@@ -536,6 +541,8 @@ function loadProfile(name, force = false) {
     w._max = w.complexity?.[w.complexity.length - 1] || 5
     w.instances = w.instances || 1
     w.effort ||= 'medium'
+    w.retry_model ||= ''
+    w.retry_effort ||= ''
   })
   profileForm.value = p
   profileBaseline.value = JSON.stringify(profilePayload(p))
@@ -550,7 +557,7 @@ function addWorker() {
     while (used.has('worker-' + n)) n++
     id = 'worker-' + n
   }
-  profileForm.value.workers.push({ id, model: allModels.value[0] || '', effort: 'medium', instances: 1, _min: 1, _max: 3 })
+  profileForm.value.workers.push({ id, model: allModels.value[0] || '', effort: 'medium', retry_model: '', retry_effort: '', instances: 1, _min: 1, _max: 3 })
 }
 function removeWorker(i) { profileForm.value.workers.splice(i, 1) }
 async function createProfile() {
@@ -910,6 +917,8 @@ async function clearSearchKey() {
               <div class="field"><span>Max C</span><AppSelect v-model="w._max" :options="complexityOptions" aria-label="Max complexity" /></div>
               <label class="field"><span>Instances</span><input v-model.number="w.instances" type="number" min="1" /></label>
               <label class="field"><span>Max steps</span><input v-model.number="w.max_steps" type="number" min="1" placeholder="120" /></label>
+              <div class="field wide"><span>Retry model</span><AppSelect v-model="w.retry_model" :options="retryModelOptions" aria-label="Retry model" /></div>
+              <div class="field"><span>Retry effort</span><AppSelect v-model="w.retry_effort" :options="retryEffortOptions" aria-label="Retry effort" /></div>
               <button class="btn small ghost danger" :aria-label="`Remove worker ${w.id}`" :title="`Remove worker ${w.id}`" @click="removeWorker(i)">×</button>
             </div>
           </div>

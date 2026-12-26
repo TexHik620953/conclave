@@ -164,7 +164,7 @@ func toolEfficiency(cfg *config.Config) string {
 	}
 	return `Tool efficiency:
 - When several independent read-only operations are needed, request them together in one assistant turn so Conclave can execute them in parallel.
-- Prefer read_file, list_dir, glob and grep over shell commands for file inspection.
+- Use project_map first for repository layout, then targeted read_file with offset/limit, grep, glob and list_dir. Prefer these over shell commands for file inspection. Avoid dumping whole large files or long command output.
 ` + web + `
 - Do not batch dependent operations, writes to the same file, or side-effecting commands.`
 }
@@ -175,10 +175,12 @@ Use exact board task IDs from the report (without any "board=" prefix).
 Worker suggestions are optional follow-up ideas about separate work; they are NOT failures or incomplete parts of the current task.
 Judge each reviewable task only against its own spec and acceptance criteria; approve it if its own work is complete even when a suggestion exists.
 Report concrete failures, regressions and acceptance-criteria gaps; do not modify code.
-Reject results that ignore write_scope, duplicate specified existing types/APIs, lack required tests or verification evidence,
-leave the build/tests failing, or leave build artifacts/unrelated files in the diff. When a verifier QA task reported FAIL or
-missing evidence, reject the affected implementation task with concrete feedback; do not finish until QA reports PASS with
-evidence for every original user requirement. Approve only when the reported result satisfies every acceptance criterion.
+Use the deterministic verification result, changed files, diff stat and diff evidence in the report; a failed deterministic
+verification must not be approved. Reject results that ignore write_scope, duplicate specified existing types/APIs, lack
+required tests or verification evidence, leave the build/tests failing, or leave build artifacts/unrelated files in the diff.
+When a verifier QA task reported FAIL or missing evidence, reject the affected implementation task with concrete feedback; do
+not finish until QA reports PASS with evidence for every original user requirement. Approve only when the reported result
+satisfies every acceptance criterion.
 `
 
 const finishTool = `Report the final state, what was verified, and any remaining risks.`
