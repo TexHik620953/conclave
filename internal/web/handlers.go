@@ -624,18 +624,26 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(globalProfiles)
 	var workspaceOverrides []string
+	permissions := cfg.PermissionSettings()
 	if id := r.URL.Query().Get("id"); id != "" {
-		if ws := s.get(id); ws != nil {
-			if effective, err := config.Load(ws.Path); err == nil {
-				profiles = map[string]config.Profile{}
-				for name := range effective.Profiles {
-					if p, err := effective.Profile(name); err == nil {
-						profiles[name] = p
-					}
-				}
-				workspaceOverrides = config.WorkspaceProfileOverrides(ws.Path)
+		ws := s.get(id)
+		if ws == nil {
+			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+			return
+		}
+		effective, err := config.Load(ws.Path)
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		permissions = effective.PermissionSettings()
+		profiles = map[string]config.Profile{}
+		for name := range effective.Profiles {
+			if p, err := effective.Profile(name); err == nil {
+				profiles[name] = p
 			}
 		}
+		workspaceOverrides = config.WorkspaceProfileOverrides(ws.Path)
 	}
 	if workspaceOverrides == nil {
 		workspaceOverrides = []string{}
@@ -667,7 +675,8 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers, "default_profile": cfg.DefaultProfile, "profiles": profiles,
 		"global_profiles": globalProfiles, "workspace_overrides": workspaceOverrides,
-		"mcp": mcpServers,
+		"permissions": permissions,
+		"mcp":         mcpServers,
 		"search": map[string]any{
 			"provider": cfg.Search.Provider, "base_url": cfg.Search.BaseURL,
 			"max_results": cfg.Search.MaxResults, "has_key": searchKey != "",

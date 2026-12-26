@@ -5,9 +5,14 @@ Conclave reads YAML configuration from two locations and merges them:
 1. global: `~/.config/conclave/config.yaml` on Linux/macOS, `%AppData%\conclave\config.yaml` on Windows
 2. project: `<workspace>/.conclave/config.yaml`
 
-Project values win. On first load, provider and profile definitions found in a
+Omitted project values inherit the global configuration. Explicit project
+values override it within the permission limits below. A new workspace starts
+with a minimal `version: 1` file when global profiles already exist.
+On first load, provider and profile definitions found in a
 project config are migrated into the global config so API keys and models are
-shared across workspaces.
+shared across workspaces. A provider with a conflicting `base_url` stops
+migration; give it a distinct name. Changing the search provider or endpoint
+in a project drops the inherited search key.
 
 Use `conclave config path` to print the project path and
 `conclave config validate` to validate the merged result.
@@ -202,6 +207,14 @@ permissions:
   network: allow
   yolo: false
 ```
+
+Global `deny` for shell, write or network takes precedence over project
+settings. Enable `outside_cwd: allow`, `allow_private_network: true` or
+`yolo: true` in the global file first. A project may disable these opt-ins.
+These settings govern individual tools; they do not sandbox project code.
+In **Profiles → Effective permissions**, each permission shows its source
+(`default`, `global` or `workspace`). Blocked workspace requests appear next
+to the effective limit. The panel describes saved policy across profiles.
 
 `allow` and `deny` are enforced. `ask` is reserved for a future interactive
 approval flow and currently behaves like the default value. `outside_cwd: deny`

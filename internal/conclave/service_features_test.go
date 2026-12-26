@@ -42,6 +42,37 @@ func featureRepo(t *testing.T) (string, *tracker.Service) {
 	return dir, tr
 }
 
+func TestApplyRequiresCompletedRun(t *testing.T) {
+	dir, _ := featureRepo(t)
+	git(t, dir, "checkout", "-qb", "integration")
+	path := filepath.Join(dir, "result.txt")
+	if err := os.WriteFile(path, []byte("verified result"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", "result.txt")
+	git(t, dir, "commit", "-qm", "integration result")
+	git(t, dir, "checkout", "-q", "-")
+
+	svc := &Service{cwd: dir, run: &domain.Run{IntegrationBranch: "integration"}}
+	for _, phase := range []domain.RunPhase{domain.RunPlanning, domain.RunApproval, domain.RunRunning, domain.RunReviewing, domain.RunPaused, domain.RunFailed, domain.RunCancelled} {
+		svc.run.Phase = phase
+		if err := svc.Apply(t.Context()); err == nil || !strings.Contains(err.Error(), string(phase)) {
+			t.Fatalf("apply during %s: %v", phase, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected result on target branch during %s: %v", phase, err)
+		}
+	}
+	svc.run.Phase = domain.RunCompleted
+	svc.run.IntegrationVerifyStatus = "passed"
+	if err := svc.Apply(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "verified result" {
+		t.Fatalf("applied result: %q, %v", data, err)
+	}
+}
+
 func createTrackerTask(t *testing.T, tr *tracker.Service, in tracker.CreateInput) tracker.Task {
 	t.Helper()
 	if in.Complexity == 0 {

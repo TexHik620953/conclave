@@ -105,6 +105,7 @@ func TestConfigWorkspaceProfileOverride(t *testing.T) {
 	}
 	globalRaw := `version: 1
 default_profile: default
+permissions: {shell: deny, write: deny}
 providers:
   fake:
     base_url: http://127.0.0.1:1/v1
@@ -126,6 +127,7 @@ profiles:
 	}
 	projectRaw := `version: 1
 workspace_profile: default
+permissions: {shell: allow, network: deny, allow_private_network: true}
 profiles:
   default:
     agent: {model: fake/other, effort: low}
@@ -140,14 +142,15 @@ profiles:
 	if err := os.WriteFile(filepath.Join(project, ".conclave", "config.yaml"), []byte(projectRaw), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	openBody, _ := json.Marshal(map[string]any{"path": project})
 	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
+	closeServer := func(server *Server) {
+		for _, ws := range server.workspaces {
 			_ = ws.App.Close()
 		}
-		s.global.Close()
-	}()
-	openBody, _ := json.Marshal(map[string]any{"path": project})
+		server.global.Close()
+	}
+	defer func() { closeServer(s) }()
 	w := httptest.NewRecorder()
 	s.openWorkspace(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
 	if w.Code != http.StatusOK {
@@ -164,8 +167,9 @@ profiles:
 	w = httptest.NewRecorder()
 	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+opened.Workspace.ID, nil))
 	var cfgResp struct {
-		Profiles  map[string]config.Profile `json:"profiles"`
-		Overrides []string                  `json:"workspace_overrides"`
+		Profiles    map[string]config.Profile  `json:"profiles"`
+		Overrides   []string                   `json:"workspace_overrides"`
+		Permissions []config.PermissionSetting `json:"permissions"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &cfgResp); err != nil {
 		t.Fatal(err)
@@ -189,6 +193,9 @@ profiles:
 		t.Fatal(err)
 	}
 	saved, err := eff.Profile("default")
+	if eff.Permissions.Shell != "deny" || eff.Permissions.Write != "deny" {
+		t.Fatalf("workspace profile save changed permissions: %+v", eff.Permissions)
+	}
 	if err != nil || saved.Agent.Effort != "high" {
 		t.Fatalf("workspace profile not saved: %#v %v", saved, err)
 	}
@@ -198,6 +205,32 @@ profiles:
 	}
 	if glob.Profiles["default"].Agent.Effort != "medium" {
 		t.Fatalf("global profile was modified: %#v", glob.Profiles["default"])
+	}
+	closeServer(s)
+	s = NewServer()
+	w = httptest.NewRecorder()
+	s.openWorkspace(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("reopen: %d %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+opened.Workspace.ID, nil))
+	cfgResp.Permissions = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"shell": "deny/global/allow", "write": "deny/global/", "network": "deny/workspace/",
+		"outside_cwd": "deny/default/", "allow_private_network": "false/default/true", "yolo": "false/default/",
+	}
+	for _, p := range cfgResp.Permissions {
+		if got := p.Value + "/" + p.Source + "/" + p.Requested; got != want[p.Name] {
+			t.Errorf("permission %s: %s, want %s", p.Name, got, want[p.Name])
+		}
+		delete(want, p.Name)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing permissions after restart: %v", want)
 	}
 }
 

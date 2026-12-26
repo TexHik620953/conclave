@@ -863,6 +863,8 @@ body { background: radial-gradient(1200px 700px at 15% -10%, rgba(var(--accent-r
 .conclave-hint { padding: 10px 15px; color: var(--dim); font-size: 10px; border-bottom: 1px solid rgba(var(--accent-rgb),.1); }
 .conclave-banner .plan-box { padding: 12px 15px 0; }
 .conclave-banner .banner-actions { padding: 10px 15px 13px; margin-top: 0; }
+.conclave-banner .run-outcome { display: grid; gap: 5px; padding: 12px 15px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.conclave-banner .run-outcome span { font-size: inherit; color: inherit; text-transform: none; letter-spacing: normal; }
 
 .topbar { position: relative; z-index: 10; }
 .toast { display: flex; flex-direction: column; gap: 3px; animation: toast-up .2s ease; }

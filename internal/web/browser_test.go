@@ -69,6 +69,52 @@ func TestWorkspaceBrowser(t *testing.T) {
 	runBrowser(t, browserEnv, "workspaces", root, task.ID, question.ID)
 }
 
+func TestTeamBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	project := filepath.Join(root, "Team Project")
+	if _, err := config.EnsureSeed(project); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	now := time.Now()
+	for _, phase := range []domain.RunPhase{domain.RunCompleted, domain.RunCancelled, domain.RunFailed, domain.RunPaused, domain.RunPlanning} {
+		s := domain.Session{
+			ID: "ses_" + string(phase), Mode: domain.ModeConclave, Cwd: project,
+			CreatedAt: now, UpdatedAt: now, Title: "Team " + string(phase),
+			ConclaveMessages: []domain.Message{
+				{ID: "start", Role: domain.RoleUser, Content: "Check the report"},
+				{ID: "call", Role: domain.RoleAssistant, ToolCalls: []domain.ToolCall{{ID: "c1", Name: "list_tasks", Arguments: "{}"}}},
+				{ID: "result", Role: domain.RoleTool, ToolCallID: "c1", Name: "list_tasks", Content: "Report checked"},
+			},
+		}
+		run := domain.Run{ID: "run_" + string(phase), SessionID: s.ID, Phase: phase, Goal: "Check the report", CreatedAt: now, UpdatedAt: now}
+		if phase == domain.RunCompleted {
+			s.ConclaveMessages[1].ToolCalls[0].Name = "finish_run"
+			s.ConclaveMessages[2].Name = "finish_run"
+			run.IntegrationBranch = "conclave/demo/integration"
+			run.IntegrationVerifyStatus = "passed"
+			run.Tasks = []domain.Task{{ID: "first", Status: domain.TaskDone}, {ID: "old", Status: domain.TaskCanceled}}
+		}
+		if phase == domain.RunFailed || phase == domain.RunPaused {
+			run.Error = "Review needs attention"
+		}
+		if err := st.SaveSession(ctx, &s); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveRun(ctx, &run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "team", project)
+}
+
 func TestChatBrowser(t *testing.T) {
 	root, env := browserRoot(t)
 	var calls atomic.Int32
@@ -143,6 +189,7 @@ func TestSettingsBrowser(t *testing.T) {
 	}
 	raw := fmt.Sprintf(`version: 1
 default_profile: default
+permissions: {shell: deny}
 providers:
   fake:
     base_url: %s/v1
@@ -180,7 +227,14 @@ server:
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runBrowser(t, env, "settings", root)
+	project := filepath.Join(root, "Policy")
+	if err := os.MkdirAll(filepath.Dir(config.ProjectPath(project)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.ProjectPath(project), []byte("version: 1\npermissions: {shell: allow, network: deny}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "settings", project)
 }
 
 func TestUsageBrowser(t *testing.T) {
@@ -429,6 +483,10 @@ profiles:
 		t.Fatal(err)
 	}
 	if _, err := tr.SaveResult(ctx, task.ID, attempt.ID, 1, "Implemented API successfully"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO task_blockers(task_id,kind,ref_id,reason,created_at,resolved_at)
+		VALUES (?, 'dependency', 'OLD-1', 'dependency completed', ?, ?)`, task.ID, time.Now().Format(time.RFC3339Nano), time.Now().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tr.AddComment(ctx, task.ID, "user", "Looks good"); err != nil {

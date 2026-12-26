@@ -60,6 +60,12 @@ The top bar shows the workspace, section and current conversation. Use
   then choose **Approve & start** to dispatch workers. **Team settings**
   opens Profiles for coordinator and worker configuration.
 
+After planning, Team uses the saved run phase to show recovery actions.
+A completed run shows accepted and cancelled task counts, the recorded
+integration check status and the integration branch when available. Completion
+does not imply the branch was applied. Sending another goal after completion,
+failure or cancellation starts a new run in the same conversation.
+
 ### Workspace profile
 
 Workspace profile selection is persisted in:
@@ -165,7 +171,8 @@ A Ready task whose dependencies are not Done is automatically moved to
 
 When all dependency blockers are resolved the task returns to Ready
 automatically. Question blockers work the same way after the question is
-answered or deleted.
+answered or deleted. **Blocked by** shows only unresolved blockers. Completed
+dependencies remain available under **Depends on**.
 
 ### Task results
 

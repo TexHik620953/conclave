@@ -999,3 +999,10 @@ body .app-select-trigger:focus-visible, body .app-select-option:focus-visible { 
 
 .config-shell .openai-auth-card { gap: 12px; }
 .config-shell .error-text { color: var(--red); }
+.policy-panel summary { cursor: pointer; font-weight: 600; }
+.policy-panel summary span, .policy-panel .policy-conflict { color: var(--yellow); }
+.policy-panel summary span { margin-left: 6px; font-size: 12px; }
+.policy-panel p, .policy-panel dl { margin: 12px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.policy-panel dl > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 6px 0; border-top: 1px solid var(--border-soft); overflow-wrap: anywhere; }
+.policy-panel dd { margin: 0; text-align: right; color: var(--text); }
+.policy-panel .policy-conflict { grid-column: 1 / -1; text-align: left; }

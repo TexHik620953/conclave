@@ -353,18 +353,29 @@ const turns = computed(() => {
 function isLastTurn(t) { return t === turns.value.length - 1 }
 
 const conclave = computed(() => team.value ? store.conclave : null)
+const run = computed(() => conclave.value?.run)
+// After planning, the run owns recovery. Its last message may legitimately
+// be a tool result (finish_run, submit_plan, review_results).
+const canRecoverTurn = computed(() => !run.value?.phase || run.value.phase === 'planning')
+const startsNextRun = computed(() => ['completed', 'cancelled', 'failed'].includes(run.value?.phase))
+const taskSummary = computed(() => {
+  const tasks = run.value?.tasks || []
+  const count = status => tasks.filter(task => task.status === status).length
+  const cancelled = count('cancelled')
+  return `${count('done')} accepted` + (cancelled ? ` · ${cancelled} cancelled` : '')
+})
 const lastMessage = computed(() => (team.value ? store.state?.session?.conclave_messages : store.state?.session?.messages)?.at(-1))
 const stopped = computed(() => !team.value && store.state?.session?.cancelled)
 const forkPrompt = computed(() => !team.value && store.state?.session?.truncated && lastMessage.value?.role === 'user')
 const interrupted = computed(() => {
   const session = store.state?.session
-  if (!session || store.busy) return false
+  if (!session || store.busy || !canRecoverTurn.value) return false
   if (stopped.value || forkPrompt.value) return true
   if (session.cancelled || session.truncated) return false
   const last = lastMessage.value
   return !!last && (last.role !== 'assistant' || last.interrupted || !last.content?.trim())
 })
-const plan = computed(() => store.conclave?.pending_plan)
+const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave.value?.pending_plan)
 </script>
 
 <template>
@@ -470,7 +481,7 @@ const plan = computed(() => store.conclave?.pending_plan)
             </button>
             <button :disabled="store.busy || store.compacting || turn.answer.item.messageIndex === undefined" title="Start a new chat from this answer" @click.stop="forkAt(turn.answer.item.messageIndex)"><GitFork/>Fork</button>
             <button v-if="!team" :disabled="store.busy" title="Copy this answer into an editable team draft" @click="sendToTeam(turn.answer.item.content)"><Users/>Send to Team</button>
-            <button v-if="isLastTurn(t) && turn.answer.item.messageIndex > 0 && lastMessage?.role === 'assistant' && !interrupted && !store.lastError" :disabled="store.busy || store.compacting" @click.stop="regenerate(turn.answer.item.messageIndex)"><RefreshCw/>Regenerate</button>
+            <button v-if="canRecoverTurn && isLastTurn(t) && turn.answer.item.messageIndex > 0 && lastMessage?.role === 'assistant' && !interrupted && !store.lastError" :disabled="store.busy || store.compacting" @click.stop="regenerate(turn.answer.item.messageIndex)"><RefreshCw/>Regenerate</button>
           </div>
         </article>
       </template>
@@ -505,8 +516,8 @@ const plan = computed(() => store.conclave?.pending_plan)
           </div>
         </div>
         <div class="panel-actions">
-          <button v-if="lastMessage && lastMessage.role !== 'user'" class="btn" @click="continueChat">Continue</button>
-          <button v-if="lastMessage" class="btn" @click="regenerate()">Retry</button>
+          <button v-if="canRecoverTurn && lastMessage && lastMessage.role !== 'user'" class="btn" @click="continueChat">Continue</button>
+          <button v-if="canRecoverTurn && lastMessage" class="btn" @click="regenerate()">Retry</button>
           <button class="btn ghost" @click="openLogs">Logs</button>
           <button class="btn ghost" @click="store.lastError = ''">Dismiss</button>
         </div>
@@ -526,12 +537,12 @@ const plan = computed(() => store.conclave?.pending_plan)
         </div>
       </div>
 
-      <div v-if="conclave && (conclave.run?.goal || plan || conclave.running || conclave.run?.phase === 'paused' || conclave.run?.phase === 'failed')" class="conclave-banner">
+      <div v-if="run && (run.goal || plan || conclave.running || run.phase !== 'planning')" class="conclave-banner">
         <div class="conclave-status">
           <span class="conclave-orb">◆</span>
           <div class="conclave-status-text">
             <b>Team coordinator</b>
-            <small>{{ conclave.run?.goal || 'Discuss the goal, then approve the plan to dispatch workers.' }}</small>
+            <small v-if="run.goal">{{ run.goal }}</small>
           </div>
           <span class="conclave-phase">{{ conclave.run?.phase || 'planning' }}</span>
         </div>
@@ -541,10 +552,16 @@ const plan = computed(() => store.conclave?.pending_plan)
             <span>{{ task.id }}</span><b>{{ task.title }}</b><em>C{{ task.complexity || 3 }} · {{ task.worker }}</em>
           </div>
         </div>
-        <div v-if="!plan && !conclave.running && conclave.run?.phase !== 'paused'" class="conclave-hint">
+        <div v-if="run.phase === 'completed'" class="run-outcome" role="status">
+          <span v-if="run.tasks?.length">{{ taskSummary }}</span>
+          <span>Integration checks: {{ run.integration_verify_status || 'not recorded' }}</span>
+          <span v-if="run.integration_branch">Integration branch: <code>{{ run.integration_branch }}</code></span>
+        </div>
+        <div v-else-if="run.error && ['paused', 'failed'].includes(run.phase)" class="run-outcome" role="status">{{ run.error }}</div>
+        <div v-else-if="run.phase === 'planning' && !conclave.running" class="conclave-hint">
           The coordinator can draft tasks on the Board. Workers start after you approve the plan.
         </div>
-        <div class="banner-actions">
+        <div v-if="plan || conclave.running || ['paused', 'failed'].includes(run.phase)" class="banner-actions">
           <button v-if="plan" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
           <button v-if="conclave.running" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
           <button v-if="conclave.run?.phase === 'paused'" class="btn" @click="conclaveAction('resume')">Resume run</button>
@@ -632,12 +649,12 @@ const plan = computed(() => store.conclave?.pending_plan)
           aria-label="Message"
           v-model="input"
           rows="1"
-          :placeholder="team ? 'Describe a goal for the team…' : planning ? 'Describe what you want to plan…' : 'Ask a question, describe a change, or type / for commands…'"
+          :placeholder="startsNextRun ? 'Describe a goal for the next run…' : team ? 'Describe a goal for the team…' : planning ? 'Describe what you want to plan…' : 'Ask a question, describe a change, or type / for commands…'"
           @keydown="onKey"
         ></textarea>
         <div class="composer-tools">
           <slot/>
-          <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !input.trim()" @click="submit()" title="Send (Enter)" aria-label="Send"><ArrowUp/></button>
+          <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !input.trim()" @click="submit()" :title="startsNextRun ? 'Start next run (Enter)' : 'Send (Enter)'" :aria-label="startsNextRun ? 'Start next run' : 'Send'"><ArrowUp/></button>
           <button v-else class="send-btn stop-btn" :disabled="store.phase === 'Stopping…'" @click="cancelRequest" title="Stop request" aria-label="Stop request">
             <span class="stop-glyph"></span>
           </button>

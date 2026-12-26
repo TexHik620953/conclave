@@ -701,7 +701,7 @@ func (s *Service) Apply(ctx context.Context) error {
 	if run == nil || run.IntegrationBranch == "" {
 		return fmt.Errorf("no integration branch for this run")
 	}
-	if run.Phase != domain.RunCompleted && run.Phase != domain.RunReviewing {
+	if run.Phase != domain.RunCompleted {
 		return fmt.Errorf("run is not complete (phase: %s)", run.Phase)
 	}
 	repo := gitx.Repo{Dir: s.cwd}

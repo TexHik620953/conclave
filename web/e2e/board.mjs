@@ -50,6 +50,7 @@ try {
   assert.match(page.url(), /\/board\/[A-Z0-9]+-\d+/)
   assert.match(await detail.innerText(), /feature\/api/)
   assert.match(await detail.innerText(), /abcdef123456/)
+  assert.equal(await detail.locator('.blocker-list').count(), 0, 'resolved blocker shown in task details')
 
   await detail.getByRole('tab', { name: /Result/ }).click()
   await detail.locator('.result-version').first().waitFor()

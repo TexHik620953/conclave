@@ -460,7 +460,7 @@ func LoadGlobalRaw() (*Config, error) {
 		}
 		return nil, err
 	}
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
+	if err := cfg.decodeLayer(b, false); err != nil {
 		return nil, err
 	}
 	ensureOllamaProvider(&cfg)
@@ -494,8 +494,11 @@ func MaskKey(key string) string {
 func MigrateProjectToGlobal(cwd string) error {
 	projectPath := ProjectPath(cwd)
 	pb, err := os.ReadFile(projectPath)
-	if err != nil {
+	if os.IsNotExist(err) {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	pdoc := map[string]any{}
 	if err := yaml.Unmarshal(pb, &pdoc); err != nil {
@@ -518,6 +521,13 @@ func MigrateProjectToGlobal(cwd string) error {
 			continue
 		}
 		gentry, _ := globalProviders[name].(map[string]any)
+		if gentry != nil {
+			globalURL, _ := gentry["base_url"].(string)
+			projectURL, _ := pentry["base_url"].(string)
+			if projectURL != "" && strings.TrimRight(projectURL, "/") != strings.TrimRight(globalURL, "/") {
+				return fmt.Errorf("provider %q has conflicting base_url settings; use a distinct provider name", name)
+			}
+		}
 		if gentry == nil {
 			gentry = map[string]any{}
 		}
@@ -566,11 +576,7 @@ func MigrateProjectToGlobal(cwd string) error {
 		// config would re-import deleted providers or stale profile models.
 		delete(pdoc, "providers")
 		delete(pdoc, "profiles")
-		b, err := yaml.Marshal(pdoc)
-		if err != nil {
-			return err
-		}
-		_ = os.WriteFile(projectPath, b, 0o600)
+		return writeProjectDoc(projectPath, pdoc)
 	}
 	return nil
 }

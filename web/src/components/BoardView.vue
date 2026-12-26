@@ -380,6 +380,7 @@ async function queue(action) {
   finally { queueBusy.value = false }
 }
 const detailTask = computed(() => detail.value?.task)
+const activeBlockers = computed(() => (detailTask.value?.blockers || []).filter(b => !b.resolved_at))
 const isActiveStatus = computed(() => ['claimed', 'in_progress'].includes(detailTask.value?.status))
 const originSession = computed(() => detailTask.value?.origin_session_id ? store.sessions.find(s => s.id === detailTask.value.origin_session_id) : null)
 const originMode = computed(() => detailTask.value?.created_by === 'master' ? 'conclave' : originSession.value?.mode)
@@ -773,10 +774,10 @@ const stats = computed(() => {
               <b>{{ detailTask.assignee || 'Unassigned' }}</b>
               <small>Created by {{ detailTask.created_by }} · {{ attemptLabel(detailTask.attempts) }}</small>
             </div>
-            <div v-if="detailTask.blockers?.length" class="side-block">
+            <div v-if="activeBlockers.length" class="side-block">
               <span class="side-label">Blocked by</span>
               <div class="blocker-list">
-                <button v-for="b in detailTask.blockers" :key="b.kind + b.ref_id" :title="b.reason" @click="openBlocker(b)">
+                <button v-for="b in activeBlockers" :key="b.kind + b.ref_id" :title="b.reason" @click="openBlocker(b)">
                   {{ b.kind === 'question' ? 'Question: ' + b.ref_id : b.ref_id }}
                 </button>
               </div>

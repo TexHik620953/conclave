@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 
-const [host] = process.argv.slice(2)
+const [host, project] = process.argv.slice(2)
 const browser = await chromium.launch(process.env.CHROME_BIN
   ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
 const page = await browser.newPage()
@@ -149,6 +149,16 @@ try {
       assert.ok(overflow <= 1, `${name} overflows by ${overflow}px at ${width}px`)
     }
   }
+  const opened = await page.request.post(host + '/api/workspace/open', {data: {path: project}})
+  assert.ok(opened.ok())
+  const {workspace} = await opened.json()
+  await page.goto(`${host}/workspaces/${workspace.slug}/settings/profiles`)
+  const policy = page.locator('.policy-panel[open]')
+  await policy.waitFor()
+  assert.match(await policy.locator('[data-permission="shell"]').innerText(), /deny · global/)
+  assert.match(await policy.locator('.policy-conflict').innerText(), /Workspace requested allow/)
+  assert.match(await policy.locator('[data-permission="network"]').innerText(), /deny · workspace/)
+  assert.ok(await policy.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   assert.deepEqual(errors, [])
 } catch (e) {
   console.error(page.url(), await page.locator('body').innerText(), errors)

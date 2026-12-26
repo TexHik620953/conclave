@@ -27,6 +27,11 @@ const section = computed(() => sections.find(([id]) => id === tab.value))
 const profileName = ref('')
 const defaultProfile = ref('')
 const workspaceOverrides = ref([])
+const permissionNames = {
+  shell: 'Shell', write: 'File writes', outside_cwd: 'Outside workspace',
+  network: 'Network', allow_private_network: 'Private network', yolo: 'YOLO flag',
+}
+const permissionConflicts = computed(() => cfg.value?.permissions?.filter(p => p.requested).length || 0)
 const profileForm = ref(null)
 const profileBaseline = ref('')
 const newProfileName = ref('')
@@ -873,6 +878,20 @@ async function clearSearchKey() {
       </aside>
 
       <div v-if="profileForm" class="config-editor">
+        <details v-if="cfg.permissions?.length" class="editor-card policy-panel" :open="permissionConflicts > 0">
+          <summary>Effective permissions
+            <span v-if="permissionConflicts">{{ permissionConflicts }} workspace {{ permissionConflicts === 1 ? 'override' : 'overrides' }} blocked</span>
+          </summary>
+          <p>These settings apply across profiles. They control individual tools. Project code runs with your system access.</p>
+          <dl>
+            <div v-for="p in cfg.permissions" :key="p.name" :data-permission="p.name">
+              <dt>{{ permissionNames[p.name] || p.name }}</dt>
+              <dd>{{ p.value }} · {{ p.source }}</dd>
+              <dd v-if="p.requested" class="policy-conflict">Workspace requested {{ p.requested }}. The {{ p.source }} limit takes precedence.</dd>
+            </div>
+          </dl>
+          <p v-if="cfg.permissions.some(p => p.value === 'ask')">Interactive approval is unavailable. Use deny to block a tool.</p>
+        </details>
         <div class="editor-card">
           <div class="editor-head">
             <div><h3>{{ profileName }} <span v-if="profileDirty" class="dirty-pill">Unsaved changes</span></h3><p class="muted">Model routing and worker limits</p></div>

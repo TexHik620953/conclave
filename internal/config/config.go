@@ -8,8 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
@@ -25,8 +23,9 @@ type Config struct {
 	Verification     VerificationConfig   `yaml:"verification,omitempty"`
 	Server           ServerConfig         `yaml:"server,omitempty"`
 
-	Path    string `yaml:"-"`
-	Project string `yaml:"-"`
+	Path               string `yaml:"-"`
+	Project            string `yaml:"-"`
+	permissionSettings []PermissionSetting
 }
 
 type Provider struct {
@@ -234,7 +233,9 @@ func ProjectPath(cwd string) string {
 
 // Load merges the global config with the project config. Project values win.
 func Load(cwd string) (*Config, error) {
-	_ = MigrateProjectToGlobal(cwd)
+	if err := MigrateProjectToGlobal(cwd); err != nil {
+		return nil, fmt.Errorf("migrate %s: %w", ProjectPath(cwd), err)
+	}
 	cfg := Default()
 	loaded := false
 	for _, p := range []string{GlobalPath(), ProjectPath(cwd)} {
@@ -245,11 +246,11 @@ func Load(cwd string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		next := Default()
-		if err := yaml.Unmarshal(b, &next); err != nil {
+		// Decode onto the previous layer. YAML preserves omitted fields and
+		// replaces explicit false, zero, empty slices and named profile entries.
+		if err := cfg.decodeLayer(b, p == ProjectPath(cwd)); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", p, err)
 		}
-		merge(&cfg, next)
 		cfg.Path = p
 		loaded = true
 	}
@@ -272,7 +273,7 @@ func LoadFile(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg := Default()
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
+	if err := cfg.decodeLayer(b, false); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	cfg.Path = path
@@ -284,101 +285,22 @@ func LoadFile(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-func merge(dst *Config, src Config) {
-	if src.Version != 0 {
-		dst.Version = src.Version
+// A repository may tighten the user's policy, including disabling opt-ins.
+func (p *Permissions) restrictTo(global Permissions) {
+	if global.Shell == "deny" {
+		p.Shell = "deny"
 	}
-	if src.DefaultProfile != "" {
-		dst.DefaultProfile = src.DefaultProfile
+	if global.Write == "deny" {
+		p.Write = "deny"
 	}
-	if src.WorkspaceProfile != "" {
-		dst.WorkspaceProfile = src.WorkspaceProfile
+	if global.Network == "deny" {
+		p.Network = "deny"
 	}
-	if dst.Providers == nil {
-		dst.Providers = map[string]Provider{}
+	if global.OutsideCwd != "allow" && p.OutsideCwd == "allow" {
+		p.OutsideCwd = "deny"
 	}
-	for k, v := range src.Providers {
-		if old, ok := dst.Providers[k]; ok {
-			if v.BaseURL == "" {
-				v.BaseURL = old.BaseURL
-			}
-			if v.APIKey == "" {
-				v.APIKey = old.APIKey
-			}
-			if v.Auth == "" {
-				v.Auth = old.Auth
-			}
-			if v.MaxParallel == 0 {
-				v.MaxParallel = old.MaxParallel
-			}
-			if v.Headers == nil {
-				v.Headers = old.Headers
-			}
-			if v.Models == nil {
-				v.Models = old.Models
-			} else if old.Models != nil {
-				models := map[string]Model{}
-				for mk, mv := range old.Models {
-					models[mk] = mv
-				}
-				for mk, mv := range v.Models {
-					models[mk] = mv
-				}
-				v.Models = models
-			}
-		}
-		dst.Providers[k] = v
-	}
-	if dst.Profiles == nil {
-		dst.Profiles = map[string]Profile{}
-	}
-	for k, v := range src.Profiles {
-		dst.Profiles[k] = v
-	}
-	if dst.MCP == nil {
-		dst.MCP = map[string]MCPServer{}
-	}
-	for k, v := range src.MCP {
-		dst.MCP[k] = v
-	}
-	if dst.Prompts == nil {
-		dst.Prompts = map[string]string{}
-	}
-	for k, v := range src.Prompts {
-		dst.Prompts[k] = v
-	}
-	if src.Permissions.Shell != "" {
-		dst.Permissions.Shell = src.Permissions.Shell
-	}
-	if src.Permissions.Write != "" {
-		dst.Permissions.Write = src.Permissions.Write
-	}
-	if src.Permissions.OutsideCwd != "" {
-		dst.Permissions.OutsideCwd = src.Permissions.OutsideCwd
-	}
-	dst.Permissions.AllowPrivateNetwork = dst.Permissions.AllowPrivateNetwork || src.Permissions.AllowPrivateNetwork
-	if src.Permissions.Network != "" {
-		dst.Permissions.Network = src.Permissions.Network
-	}
-	dst.Permissions.Yolo = dst.Permissions.Yolo || src.Permissions.Yolo
-	if src.Search.Provider != "" {
-		dst.Search.Provider = src.Search.Provider
-	}
-	if src.Search.APIKey != "" {
-		dst.Search.APIKey = src.Search.APIKey
-	}
-	if src.Search.BaseURL != "" {
-		dst.Search.BaseURL = src.Search.BaseURL
-	}
-	if src.Search.MaxResults > 0 {
-		dst.Search.MaxResults = src.Search.MaxResults
-	}
-	if src.Server.Address != "" {
-		dst.Server.Address = src.Server.Address
-	}
-	if src.Verification.Commands != nil {
-		dst.Verification.Commands = append([]string(nil), src.Verification.Commands...)
-	}
+	p.AllowPrivateNetwork = global.AllowPrivateNetwork && p.AllowPrivateNetwork
+	p.Yolo = global.Yolo && p.Yolo
 }
 
 func (c *Config) expandEnv() {
@@ -653,7 +575,17 @@ func Seed(cwd string) (string, error) {
 	if _, err := os.Stat(path); err == nil {
 		return path, fmt.Errorf("%s already exists", path)
 	}
-	if err := os.WriteFile(path, []byte(seedYAML), 0o644); err != nil {
+	// A full seed would re-import stock providers and shadow the user's
+	// default profile and permissions every time a new workspace opens.
+	global, err := LoadGlobalRaw()
+	if err != nil {
+		return "", fmt.Errorf("read global config before seeding: %w", err)
+	}
+	seed := seedYAML
+	if len(global.Profiles) > 0 {
+		seed = "version: 1\n"
+	}
+	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		return "", err
 	}
 	runsDir := filepath.Join(cwd, ".conclave", "runs")
