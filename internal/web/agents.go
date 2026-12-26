@@ -39,15 +39,24 @@ type AgentInfo struct {
 
 func agentKind(id string) string {
 	switch {
+	case id == "main" || id == "chat":
+		return "chat"
 	case id == "master":
 		return "master"
 	case id == "master-review":
 		return "reviewer"
-	case strings.HasPrefix(id, "board-"):
+	case strings.HasPrefix(id, "board-"), strings.HasPrefix(id, "worker_"):
 		return "worker"
 	default:
 		return "agent"
 	}
+}
+
+func splitModelRef(ref string) (string, string) {
+	if provider, model, ok := strings.Cut(ref, "/"); ok {
+		return provider, model
+	}
+	return "", ref
 }
 
 func (s *Server) newAgentInfo(ws *workspace, ev domain.Event, agentID, phase string) *AgentInfo {
@@ -60,8 +69,8 @@ func (s *Server) newAgentInfo(ws *workspace, ev domain.Event, agentID, phase str
 		info.StartedAt = time.Now()
 	}
 	if payload, ok := ev.Payload.(map[string]any); ok {
-		if model, ok := payload["model"].(string); ok {
-			info.Model = model
+		if model, ok := payload["model"].(string); ok && model != "" {
+			info.Provider, info.Model = splitModelRef(model)
 		}
 	}
 	if info.TaskID != "" {
@@ -134,6 +143,7 @@ func (s *Server) trackAgent(ws *workspace, ev domain.Event) {
 			}
 			if ev.Type == "tool.completed" || ev.Type == "tool.failed" {
 				info.CurrentTool = ""
+				info.Phase = "thinking"
 			}
 		}
 	case "usage.updated":
@@ -206,8 +216,8 @@ func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
 					info.StartedAt = attempt.StartedAt
 				}
 			}
-			if provider, model, ok := strings.Cut(info.Model, "/"); ok {
-				info.Provider, info.Model = provider, model
+			if info.Model != "" && info.Provider == "" {
+				info.Provider, info.Model = splitModelRef(info.Model)
 			}
 			if _, exists := byID[info.ID]; !exists {
 				byID[info.ID] = info

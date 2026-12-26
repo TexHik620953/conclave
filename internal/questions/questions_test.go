@@ -125,6 +125,83 @@ func TestInteractiveQuestionsStayOutOfProjectBoard(t *testing.T) {
 	}
 }
 
+func TestQuestionValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tr, err := tracker.New(st.DB(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := New(st.DB(), tr, event.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, questions := range map[string][]Question{
+		"empty":         {},
+		"no text":       {{ID: "q1", Type: "text"}},
+		"unknown type":  {{ID: "q1", Text: "Q?", Type: "freetext"}},
+		"no options":    {{ID: "q1", Text: "Q?", Type: "single"}},
+		"duplicate opt": {{ID: "q1", Text: "Q?", Type: "single", Options: []Option{{ID: "a", Label: "A"}, {ID: "a", Label: "B"}}}},
+		"duplicate q":   {{ID: "q1", Text: "Q1?", Type: "text"}, {ID: "q1", Text: "Q2?", Type: "text"}},
+		"text options":  {{ID: "q1", Text: "Q?", Type: "text", Options: []Option{{ID: "a", Label: "A"}}}},
+	} {
+		if _, err := q.Create(ctx, Set{Title: name, Questions: questions}, false); err == nil {
+			t.Fatalf("%s question set was accepted", name)
+		}
+	}
+	set, err := q.Create(ctx, Set{
+		TaskID: "task-validation", Title: "Validate", Questions: []Question{
+			{ID: "single", Text: "Pick one?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}}},
+			{ID: "text", Text: "Why?", Type: "text", Required: true},
+		},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{"single": {Selected: []string{"a"}}}, "human"); err == nil {
+		t.Fatal("missing required text accepted")
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"missing"}}, "text": {CustomText: "ok"},
+	}, "human"); err == nil {
+		t.Fatal("unknown option accepted")
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"a", "b"}}, "text": {CustomText: "ok"},
+	}, "human"); err == nil {
+		t.Fatal("multiple selected options on single question accepted")
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"a"}, CustomText: "extra"}, "text": {CustomText: "ok"},
+	}, "human"); err == nil {
+		t.Fatal("custom answer on disallowed question accepted")
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"a"}}, "text": {CustomText: "ok"}, "unknown": {},
+	}, "human"); err == nil {
+		t.Fatal("unknown question id accepted")
+	}
+	answered, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"a"}}, "text": {CustomText: "because"},
+	}, "human")
+	if err != nil || answered.Status != "answered" {
+		t.Fatalf("valid answer = %#v, err %v", answered, err)
+	}
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{
+		"single": {Selected: []string{"b"}}, "text": {CustomText: "again"},
+	}, "human"); err == nil {
+		t.Fatal("answered question was overwritten")
+	}
+	listed, err := q.List(ctx, "")
+	if err != nil || len(listed) != 1 || listed[0].Status != "answered" || len(listed[0].Questions) != 2 || listed[0].Questions[1].CustomText != "because" {
+		t.Fatalf("listed sets = %#v, err %v", listed, err)
+	}
+}
+
 func TestAskToolCleansUpInteractiveQuestionAfterAnswer(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))

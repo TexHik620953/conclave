@@ -208,6 +208,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 	if in.Status == "" {
 		in.Status = StatusBacklog
 	}
+	if !validStatus(in.Status) {
+		return nil, fmt.Errorf("unknown task status %q", in.Status)
+	}
+	in.DependsOn = cleanIDs(in.DependsOn)
+	in.ParentID = strings.TrimSpace(in.ParentID)
 	if in.CreatedBy == "" {
 		in.CreatedBy = actor
 	}
@@ -345,6 +350,20 @@ func (s *Service) List(ctx context.Context, f Filter) ([]Task, error) {
 	return out, nil
 }
 
+func cleanIDs(items []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
 func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor string) (*Task, error) {
 	t, err := s.Get(ctx, id)
 	if err != nil {
@@ -353,24 +372,37 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 	if strings.TrimSpace(in.Title) == "" {
 		in.Title = t.Title
 	}
-	if in.Description == "" {
-		in.Description = t.Description
-	}
 	if in.Complexity < 1 || in.Complexity > 5 {
 		in.Complexity = t.Complexity
 	}
 	if in.Priority < 1 || in.Priority > 5 {
 		in.Priority = t.Priority
 	}
+	in.DependsOn = cleanIDs(in.DependsOn)
+	in.ParentID = strings.TrimSpace(in.ParentID)
+	if in.ParentID == id {
+		return nil, fmt.Errorf("task %s cannot be its own parent", id)
+	}
+	for _, dep := range in.DependsOn {
+		if dep == id {
+			return nil, fmt.Errorf("task %s cannot depend on itself", id)
+		}
+	}
+	if in.Status != "" && in.Status != t.Status && !canTransition(t.Status, in.Status) {
+		return nil, fmt.Errorf("cannot move %s from %s to %s", id, t.Status, in.Status)
+	}
 	_, err = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET title=?,description=?,context=?,requirements=?,constraints=?,verification=?,out_of_scope=?,complexity=?,complexity_reason=?,priority=?,
-		component=?,labels=?,epic=?,kind=?,parent_id=?,depends_on=?,write_scope=?,acceptance=?,assignee=?,updated_at=? WHERE id=? AND project_id=?`,
+		component=?,labels=?,epic=?,kind=?,parent_id=?,depends_on=?,write_scope=?,acceptance=?,assignee=CASE WHEN ?<>'' THEN ? ELSE assignee END,updated_at=? WHERE id=? AND project_id=?`,
 		in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
-		in.Assignee, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		in.Assignee, in.Assignee, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
 	if err != nil {
 		return nil, err
 	}
 	_ = s.addEvent(ctx, id, "updated", actor, "")
+	if in.Status != "" && in.Status != t.Status {
+		return s.Transition(ctx, id, in.Status, actor)
+	}
 	_ = s.RefreshDependencyBlockers(ctx, id)
 	return s.Get(ctx, id)
 }
@@ -437,6 +469,31 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if t.Status == StatusClaimed || t.Status == StatusInProgress {
 		return fmt.Errorf("task %s is running; cancel it before deleting", id)
 	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,depends_on FROM tracker_tasks WHERE project_id=? AND id<>?`, s.project.ID, id)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var otherID, raw string
+		if rows.Scan(&otherID, &raw) != nil || raw == "" || raw == "[]" {
+			continue
+		}
+		var deps []string
+		if json.Unmarshal([]byte(raw), &deps) != nil {
+			continue
+		}
+		for _, dep := range deps {
+			if dep == id {
+				rows.Close()
+				return fmt.Errorf("task %s is required by %s; remove that dependency first", id, otherID)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -448,6 +505,8 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		`DELETE FROM tracker_comments WHERE task_id=?`,
 		`DELETE FROM tracker_events WHERE task_id=?`,
 		`DELETE FROM tracker_claims WHERE task_id=?`,
+		`DELETE FROM task_blockers WHERE task_id=?`,
+		`DELETE FROM task_results WHERE task_id=?`,
 		`DELETE FROM tracker_tasks WHERE id=? AND project_id=?`,
 	} {
 		if q == `DELETE FROM tracker_tasks WHERE id=? AND project_id=?` {
@@ -471,6 +530,9 @@ func (s *Service) SetExecution(ctx context.Context, id, branch, commit, runID st
 }
 
 func (s *Service) AddComment(ctx context.Context, id, author, body string) (*Comment, error) {
+	if _, err := s.Get(ctx, id); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(body) == "" {
 		return nil, fmt.Errorf("comment is empty")
 	}
@@ -803,6 +865,16 @@ func (s *Service) Logs(ctx context.Context, taskID, attemptID string) ([]LogEntr
 	return out, rows.Err()
 }
 
+func validStatus(status TaskStatus) bool {
+	switch status {
+	case StatusBacklog, StatusReady, StatusClaimed, StatusInProgress, StatusNeedsPlanning,
+		StatusReview, StatusDone, StatusBlocked, StatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
 func canTransition(from, to TaskStatus) bool {
 	if from == to {
 		return true
@@ -818,6 +890,8 @@ func canTransition(from, to TaskStatus) bool {
 		return to == StatusReview || to == StatusBlocked || to == StatusCancelled || to == StatusReady || to == StatusBacklog
 	case StatusReview:
 		return to == StatusDone || to == StatusReady || to == StatusBlocked
+	case StatusNeedsPlanning:
+		return to == StatusReady || to == StatusBacklog || to == StatusDone || to == StatusBlocked || to == StatusCancelled
 	case StatusBlocked:
 		return to == StatusReady || to == StatusBacklog || to == StatusCancelled
 	case StatusDone, StatusCancelled:

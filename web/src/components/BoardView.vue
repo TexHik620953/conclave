@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, MessageSquare } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { ChevronLeft, ChevronRight, GitBranch, Info, Kanban, MessageSquare, Pause, Play, Plus, Search, SearchX, TriangleAlert, UserRound, X } from '@lucide/vue'
 import { api } from '../api'
 import { highlight } from '../highlight'
 import { store, toast, refreshBoard, refreshState, conclaveAction, openSession } from '../store'
@@ -8,15 +8,47 @@ import { modeLabel, titleOf } from '../conversations'
 import AppSelect from './AppSelect.vue'
 
 const columns = [
-  ['backlog', 'Backlog'],
-  ['ready', 'Ready'],
-  ['in_progress', 'In Progress'],
-  ['needs_planning', 'Needs Planning'],
-  ['review', 'Review'],
-  ['blocked', 'Blocked'],
-  ['done', 'Done'],
+  ['backlog', 'Backlog', 'Manually created work; the AI queue does not claim it.'],
+  ['ready', 'Ready', 'Available for the AI queue.'],
+  ['in_progress', 'In Progress', 'Claimed by a worker or running in a git worktree.'],
+  ['needs_planning', 'Needs Planning', 'Split into child tasks or waiting for planning.'],
+  ['review', 'Review', 'Finished by a worker and waiting for review.'],
+  ['blocked', 'Blocked', 'Waiting for a dependency, question or decision.'],
+  ['done', 'Done', 'Accepted work.'],
 ]
+const transitions = {
+  backlog: ['ready'],
+  ready: ['backlog', 'blocked'],
+  claimed: ['ready', 'blocked'],
+  in_progress: ['review', 'blocked', 'ready', 'backlog'],
+  needs_planning: ['ready', 'backlog', 'done', 'blocked'],
+  review: ['done', 'ready', 'blocked'],
+  blocked: ['ready', 'backlog'],
+  done: ['ready'],
+  cancelled: ['ready'],
+}
+function canDrop(task, key) {
+  if (!task || key === 'in_progress') return false
+  return (transitions[task.status] || []).includes(key)
+}
+function statusLabel(status = '') { return status.replaceAll('_', ' ') }
+function shortBranch(branch = '') { return branch.split('/').pop() || branch }
+function attemptLabel(count = 0) {
+  if (!count) return 'No attempts yet'
+  return count === 1 ? '1 attempt' : `${count} attempts`
+}
+function formatTime(value) {
+  if (!value) return ''
+  return new Date(value).toLocaleString()
+}
+function formatClock(value) {
+  if (!value) return ''
+  return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
 const search = ref('')
+const searchQuery = computed(() => search.value.trim())
+const searchActive = computed(() => !!searchQuery.value)
+function clearSearch() { search.value = '' }
 const lanes = ref(null)
 const canScrollLeft = ref(false)
 const canScrollRight = ref(false)
@@ -27,16 +59,33 @@ function measureLanes() {
   canScrollRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
 }
 const laneObserver = new ResizeObserver(measureLanes)
-onMounted(() => laneObserver.observe(lanes.value))
-onBeforeUnmount(() => laneObserver.disconnect())
+watch(lanes, (el, previous) => {
+  if (previous) laneObserver.unobserve(previous)
+  if (el) { laneObserver.observe(el); measureLanes() }
+})
+function onDocumentPointerDown(event) {
+  if (!infoPinned.value) return
+  if (event.target.closest?.('.status-help') || event.target.closest?.('.info-btn')) return
+  infoPinned.value = false
+}
+onMounted(() => {
+  window.addEventListener('resize', measureLanes)
+  document.addEventListener('keydown', onEscape)
+  document.addEventListener('pointerdown', onDocumentPointerDown)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', measureLanes)
+  document.removeEventListener('keydown', onEscape)
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
+  laneObserver.disconnect()
+})
 function shiftLanes(direction) {
   const el = lanes.value
+  if (!el || el.children.length < 2) return
   const step = el.children[1].offsetLeft - el.children[0].offsetLeft
   el.scrollBy({ left: direction * step })
 }
-const infoHover = ref(false)
 const infoPinned = ref(false)
-const showInfo = computed(() => infoHover.value || infoPinned.value)
 const formOpen = ref(false)
 const editing = ref(null)
 const detail = ref(null)
@@ -59,17 +108,27 @@ const attemptOptions = computed(() => (detail.value?.attempts || []).map(a => ({
 const deleteTaskArmed = ref(false)
 const draggedTask = ref(null)
 const dragOverStatus = ref('')
+const savingTask = ref(false)
+const queueBusy = ref(false)
+const commentBusy = ref(false)
+const formError = ref('')
+const titleInput = ref(null)
 let suppressClick = false
+let suppressTimer = null
 let logTimer = null
+let deleteTimer = null
+let detailRefreshTimer = null
 const comment = ref('')
 const form = reactive({ title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status: 'backlog', requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
 
+const boardTasks = computed(() => (store.board.tasks || []).filter(t => t.status !== 'cancelled'))
 const filteredTasks = computed(() => {
-  const tasks = store.board.tasks || []
-  const q = search.value.toLowerCase().trim()
+  const tasks = boardTasks.value
+  const q = searchQuery.value.toLowerCase()
   if (!q) return tasks
-  return tasks.filter(t => (t.title + ' ' + t.description + ' ' + t.context + ' ' + (t.labels || []).join(' ')).toLowerCase().includes(q))
+  return tasks.filter(t => [t.id, t.title, t.description, t.context, t.component, t.assignee, t.created_by, ...(t.labels || [])].join(' ').toLowerCase().includes(q))
 })
+watch([filteredTasks, () => store.board.tasks], () => nextTick(measureLanes))
 function tasksFor(status) {
   if (status === 'in_progress') {
     return filteredTasks.value.filter(t => t.status === 'in_progress' || t.status === 'claimed')
@@ -79,18 +138,32 @@ function tasksFor(status) {
 let detailVersion = 0
 watch(() => store.openTaskId, id => {
   stopLogPolling()
+  clearTimeout(deleteTimer)
   detail.value = null
+  detailTab.value = 'overview'
+  logs.value = []
+  selectedAttempt.value = ''
   comment.value = ''
   deleteTaskArmed.value = false
   if (id) loadDetail(id)
 }, { immediate: true })
+watch(() => store.board, () => {
+  if (!store.openTaskId || !detail.value) return
+  clearTimeout(detailRefreshTimer)
+  detailRefreshTimer = setTimeout(() => { if (store.openTaskId) loadDetail(store.openTaskId, true) }, 120)
+})
 function openNew(status = 'backlog') {
+  if (store.openTaskId) store.openTaskId = ''
   editing.value = null
+  formError.value = ''
   Object.assign(form, { title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status, requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
   formOpen.value = true
+  nextTick(() => titleInput.value?.focus())
 }
 function openEdit(task) {
+  if (store.openTaskId) store.openTaskId = ''
   editing.value = task
+  formError.value = ''
   Object.assign(form, {
     title: task.title, description: task.description, context: task.context,
     complexity: task.complexity, priority: task.priority,
@@ -102,9 +175,16 @@ function openEdit(task) {
     complexity_reason: task.complexity_reason || '', kind: task.kind || 'work', parent_id: task.parent_id || '',
   })
   formOpen.value = true
+  nextTick(() => titleInput.value?.focus())
 }
 async function save() {
-  if (!form.title.trim()) { toast('title is required', 'error'); return }
+  if (savingTask.value) return
+  if (!form.title.trim()) {
+    formError.value = 'Title is required.'
+    titleInput.value?.focus()
+    return
+  }
+  formError.value = ''
   const payload = {
     title: form.title, description: form.description, context: form.context,
     complexity: Number(form.complexity), priority: Number(form.priority),
@@ -119,13 +199,17 @@ async function save() {
     out_of_scope: form.out_of_scope.split('\n').map(x => x.trim()).filter(Boolean),
     complexity_reason: form.complexity_reason, kind: form.kind, parent_id: form.parent_id,
   }
+  savingTask.value = true
   try {
-    if (editing.value) await api.updateTask(store.workspace.id, editing.value.id, payload)
-    else await api.createTask(store.workspace.id, payload)
+    const updated = editing.value
+      ? await api.updateTask(store.workspace.id, editing.value.id, payload)
+      : await api.createTask(store.workspace.id, payload)
     formOpen.value = false
     await refreshBoard()
-    toast(editing.value ? 'task updated' : 'task created')
+    if (store.openTaskId && detail.value?.task?.id === store.openTaskId) loadDetail(store.openTaskId, true)
+    toast(updated ? (editing.value ? 'Task updated' : 'Task created') : 'Task saved')
   } catch (e) { toast(e.message, 'error') }
+  finally { savingTask.value = false }
 }
 async function move(task, status) {
   if (!task || task.status === status) return
@@ -136,12 +220,12 @@ async function move(task, status) {
   try {
     await api.transition(store.workspace.id, task.id, status)
     await refreshBoard()
-    if (detail.value?.task.id === task.id) await openDetail(task)
-    toast(`${task.id} → ${status.replace('_', ' ')}`)
+    toast(`${task.id} → ${statusLabel(status)}`)
   } catch (e) { toast(e.message, 'error') }
 }
 function dragStart(task, e) {
   draggedTask.value = task
+  dragOverStatus.value = ''
   suppressClick = true
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
@@ -151,9 +235,14 @@ function dragStart(task, e) {
 function dragEnd() {
   draggedTask.value = null
   dragOverStatus.value = ''
-  setTimeout(() => { suppressClick = false }, 180)
+  clearTimeout(suppressTimer)
+  suppressTimer = setTimeout(() => { suppressClick = false }, 180)
 }
 function dragOver(status, e) {
+  if (!canDrop(draggedTask.value, status)) {
+    dragOverStatus.value = ''
+    return
+  }
   e.preventDefault()
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
   dragOverStatus.value = status
@@ -163,8 +252,9 @@ function drop(status, e) {
   const task = draggedTask.value
   dragOverStatus.value = ''
   draggedTask.value = null
-  if (task) move(task, status)
-  setTimeout(() => { suppressClick = false }, 180)
+  if (task && canDrop(task, status)) move(task, status)
+  clearTimeout(suppressTimer)
+  suppressTimer = setTimeout(() => { suppressClick = false }, 180)
 }
 const otherRuns = computed(() => (store.board.team_runs || []).filter(r => r.id !== store.conclave?.run?.id))
 async function openTeam(id) {
@@ -177,10 +267,12 @@ async function approvePlan() {
 async function removeTask(task) {
   if (!deleteTaskArmed.value) {
     deleteTaskArmed.value = true
-    setTimeout(() => { deleteTaskArmed.value = false }, 4000)
+    clearTimeout(deleteTimer)
+    deleteTimer = setTimeout(() => { deleteTaskArmed.value = false }, 4000)
     return
   }
   deleteTaskArmed.value = false
+  clearTimeout(deleteTimer)
   try {
     await api.deleteTask(store.workspace.id, task.id)
     toast(`${task.id} deleted`)
@@ -195,24 +287,42 @@ function openBlocker(blocker) {
     store.view = 'questions'
     return
   }
-  store.openTaskId = blocker.ref_id
+  openRelatedTask(blocker.ref_id)
+}
+function openRelatedTask(taskId) {
+  if (!taskId) return
   store.view = 'board'
+  if (store.openTaskId === taskId) {
+    loadDetail(taskId, true)
+    return
+  }
+  store.openTaskId = taskId
 }
 function openDetail(task) {
   if (suppressClick) return
-  if (store.openTaskId === task.id) return loadDetail(task.id)
+  if (store.openTaskId === task.id) return loadDetail(task.id, true)
   store.openTaskId = task.id
 }
-async function loadDetail(id) {
+async function loadDetail(id, keepTab = false) {
   const version = ++detailVersion
+  const previousAttempt = selectedAttempt.value
   try {
     const data = await api.taskDetail(store.workspace.id, id)
     if (version !== detailVersion || store.openTaskId !== id) return
     detail.value = data
-    detailTab.value = 'overview'
-    logs.value = []
-    selectedAttempt.value = detail.value.attempts?.at(-1)?.id || ''
-    stopLogPolling()
+    const attempts = data.attempts || []
+    if (!keepTab) {
+      detailTab.value = 'overview'
+      logs.value = []
+      selectedAttempt.value = attempts.at(-1)?.id || ''
+      stopLogPolling()
+    } else if (detailTab.value === 'logs') {
+      selectedAttempt.value = attempts.some(a => a.id === previousAttempt) ? previousAttempt : (attempts.at(-1)?.id || '')
+      await loadLogs()
+      startLogPolling()
+    } else {
+      selectedAttempt.value = attempts.some(a => a.id === previousAttempt) ? previousAttempt : (attempts.at(-1)?.id || '')
+    }
   } catch (e) {
     if (version !== detailVersion || store.openTaskId !== id) return
     toast(e.message, 'error')
@@ -234,24 +344,43 @@ function startLogPolling() {
 }
 function stopLogPolling() { if (logTimer) { clearInterval(logTimer); logTimer = null } }
 function closeDetail() { store.openTaskId = '' }
-onBeforeUnmount(() => { detailVersion++; stopLogPolling() })
+function onEscape(event) {
+  if (event.key !== 'Escape') return
+  if (formOpen.value) { formOpen.value = false; event.stopPropagation(); return }
+  if (infoPinned.value) { infoPinned.value = false; event.stopPropagation(); return }
+  if (detailTask.value) { closeDetail(); event.stopPropagation() }
+}
+onBeforeUnmount(() => {
+  detailVersion++
+  stopLogPolling()
+  clearTimeout(deleteTimer)
+  clearTimeout(detailRefreshTimer)
+  clearTimeout(suppressTimer)
+})
 async function sendComment() {
-  if (!comment.value.trim()) return
+  const taskId = detail.value?.task?.id
+  if (!taskId || !comment.value.trim() || commentBusy.value) return
+  commentBusy.value = true
   try {
-    await api.comment(store.workspace.id, detail.value.task.id, comment.value)
+    await api.comment(store.workspace.id, taskId, comment.value)
     comment.value = ''
-    await openDetail(detail.value.task)
+    if (store.openTaskId === taskId) await loadDetail(taskId, true)
   } catch (e) { toast(e.message, 'error') }
+  finally { commentBusy.value = false }
 }
 async function queue(action) {
+  if (queueBusy.value) return
+  queueBusy.value = true
   try {
     await api.queue(store.workspace.id, action)
     await refreshBoard()
     await refreshState(false)
-    toast(action === 'start' ? 'queue started' : 'queue paused')
+    toast(action === 'start' ? 'Queue started' : 'Queue paused')
   } catch (e) { toast(e.message, 'error') }
+  finally { queueBusy.value = false }
 }
 const detailTask = computed(() => detail.value?.task)
+const isActiveStatus = computed(() => ['claimed', 'in_progress'].includes(detailTask.value?.status))
 const originSession = computed(() => detailTask.value?.origin_session_id ? store.sessions.find(s => s.id === detailTask.value.origin_session_id) : null)
 const originMode = computed(() => detailTask.value?.created_by === 'master' ? 'conclave' : originSession.value?.mode)
 async function openOrigin() {
@@ -261,6 +390,19 @@ async function openOrigin() {
 }
 const results = computed(() => detail.value?.results || [])
 const pendingResult = computed(() => results.value.find(r => r.verdict === 'pending') || null)
+const statusActions = computed(() => {
+  const actions = {
+    backlog: [{ label: 'Move to Ready', target: 'ready', primary: true }],
+    ready: [{ label: 'Move to Backlog', target: 'backlog' }, { label: 'Block task', target: 'blocked' }],
+    claimed: [{ label: 'Block task', target: 'blocked' }, { label: 'Return to Ready', target: 'ready' }],
+    in_progress: [{ label: 'Block task', target: 'blocked' }, { label: 'Return to Ready', target: 'ready' }],
+    needs_planning: [{ label: 'Return to Ready', target: 'ready', primary: true }, { label: 'Move to Backlog', target: 'backlog' }, { label: 'Mark Done', target: 'done' }],
+    review: [{ label: 'Approve result', target: 'done', primary: true }, { label: 'Reject result', target: 'ready' }, { label: 'Block task', target: 'blocked' }],
+    blocked: [{ label: 'Retry', target: 'ready', primary: true }, { label: 'Move to Backlog', target: 'backlog' }],
+    done: [{ label: 'Reopen', target: 'ready' }],
+  }
+  return actions[detailTask.value?.status] || []
+})
 
 function splitTool(content) {
   const text = content || ''
@@ -301,8 +443,16 @@ const groupedLogs = computed(() => {
   return out
 })
 const stats = computed(() => {
-  const tasks = store.board.tasks || []
-  return { total: tasks.length, done: tasks.filter(t => t.status === 'done').length }
+  const tasks = boardTasks.value
+  return {
+    total: tasks.length,
+    done: tasks.filter(t => t.status === 'done').length,
+    ready: tasks.filter(t => t.status === 'ready').length,
+    active: tasks.filter(t => t.status === 'in_progress' || t.status === 'claimed').length,
+    review: tasks.filter(t => t.status === 'review').length,
+    blocked: tasks.filter(t => t.status === 'blocked').length,
+    searchMatches: filteredTasks.value.length,
+  }
 })
 </script>
 
@@ -310,54 +460,64 @@ const stats = computed(() => {
   <section class="board-shell">
     <header class="board-head">
       <div class="board-title-block">
-        <div>
+        <div class="board-title-row">
           <h2>Project board</h2>
+          <div class="info-anchor">
+            <button class="info-btn" :class="{ active: infoPinned }" title="How statuses work" aria-label="How statuses work" :aria-expanded="infoPinned" @click="infoPinned = !infoPinned"><Info/></button>
+            <aside v-if="infoPinned" class="status-help" role="dialog" aria-label="How task statuses work">
+              <header>
+                <b>How task statuses work</b>
+                <button aria-label="Close status help" @click="infoPinned = false">×</button>
+              </header>
+              <div class="status-help-list">
+                <div><span class="status-dot backlog"></span><b>Backlog</b><p>An idea or manually created task. The AI queue does not see or claim it.</p></div>
+                <div><span class="status-dot ready"></span><b>Ready</b><p>The task is allowed to run. The queue can claim it when complexity, labels and a worker slot match.</p></div>
+                <div><span class="status-dot active"></span><b>In Progress</b><p>A worker claimed the task or is working in its own git worktree. Branch and commit appear here.</p></div>
+                <div><span class="status-dot planning"></span><b>Needs Planning</b><p>The task was split into child tasks. Review the children, then requeue, close or park the parent.</p></div>
+                <div><span class="status-dot review"></span><b>Review</b><p>The worker finished and left a commit and report. Inspect the diff and tests, then approve or return to Ready.</p></div>
+                <div><span class="status-dot blocked"></span><b>Blocked</b><p>The task waits for a person or an external decision: question, dependency or conflict. The queue ignores it.</p></div>
+                <div><span class="status-dot done"></span><b>Done</b><p>The result is accepted. The task branch can be merged into the working tree.</p></div>
+              </div>
+              <footer>
+                <span><b>Complexity</b> selects the worker tier.</span>
+                <span><b>Priority</b> controls queue order.</span>
+                <span>The queue claims only <b>Ready</b> tasks.</span>
+              </footer>
+            </aside>
+          </div>
           <div class="lane-controls" v-if="canScrollLeft || canScrollRight">
             <button class="icon-btn" aria-label="Previous column" :disabled="!canScrollLeft" @click="shiftLanes(-1)"><ChevronLeft/></button>
             <button class="icon-btn" aria-label="Next column" :disabled="!canScrollRight" @click="shiftLanes(1)"><ChevronRight/></button>
           </div>
         </div>
         <div class="board-stats">
-          {{ stats.done }} of {{ stats.total }} completed
+          <template v-if="searchActive">
+            <span><b>{{ stats.searchMatches }}</b> of {{ stats.total }} matching</span>
+          </template>
+          <template v-else>
+            <span><b>{{ stats.done }}</b> of {{ stats.total }} completed</span>
+            <span v-if="stats.ready" class="ready"><b>{{ stats.ready }}</b> ready</span>
+            <span v-if="stats.active" class="active"><b>{{ stats.active }}</b> active</span>
+            <span v-if="stats.review" class="review"><b>{{ stats.review }}</b> review</span>
+            <span v-if="stats.blocked" class="blocked"><b>{{ stats.blocked }}</b> blocked</span>
+          </template>
           <progress v-if="stats.total" :max="stats.total" :value="stats.done" aria-label="Completed tasks"/>
         </div>
       </div>
       <div class="board-actions">
-        <button class="info-btn" title="How statuses work" aria-label="How statuses work" @mouseenter="infoHover = true" @mouseleave="infoHover = false" @click="infoPinned = !infoPinned">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"></circle>
-            <path d="M12 11v5"></path>
-            <path d="M12 7.8h.01"></path>
-          </svg>
+        <div class="board-search">
+          <Search/>
+          <input v-model="search" class="search" aria-label="Search tasks" placeholder="Search tasks…" @keydown.esc.stop="clearSearch" />
+          <button v-if="search" class="search-clear" aria-label="Clear search" @click="clearSearch"><X/></button>
+        </div>
+        <button class="btn ghost queue-btn" :class="{ running: store.board.queue?.running }" :disabled="queueBusy" @click="queue(store.board.queue?.running ? 'pause' : 'start')">
+          <component :is="store.board.queue?.running ? Pause : Play"/>
+          {{ store.board.queue?.running ? 'Pause queue' : (store.conclave?.run?.phase === 'paused' ? 'Resume run' : 'Start queue') }}
         </button>
-        <input v-model="search" class="search" placeholder="Search tasks…" />
-        <button class="btn ghost" @click="queue(store.board.queue?.running ? 'pause' : 'start')">
-          {{ store.board.queue?.running ? '⏸ Pause queue' : (store.conclave?.run?.phase === 'paused' ? '▶ Resume run' : '▶ Start queue') }}
-        </button>
-        <button class="btn ghost" @click="openNew('backlog')">+ Backlog</button>
-        <button class="btn primary" @click="openNew('ready')">+ Ready for AI</button>
+        <button class="btn ghost" @click="openNew('backlog')"><Plus/> Backlog</button>
+        <button class="btn primary" @click="openNew('ready')"><Plus/> Ready for AI</button>
       </div>
     </header>
-
-    <aside v-if="showInfo" class="status-help" @mouseenter="infoHover = true" @mouseleave="infoHover = false">
-      <header>
-        <b>How task statuses work</b>
-        <button @click="infoPinned = false; infoHover = false">×</button>
-      </header>
-      <div class="status-help-list">
-        <div><span class="status-dot backlog"></span><b>Backlog</b><p>Идея или задача, созданная вручную. Нейросеть её не видит и не берёт в работу.</p></div>
-        <div><span class="status-dot ready"></span><b>Ready</b><p>Задача разрешена к исполнению. Очередь может забрать её, если совпадают complexity, labels и есть свободный worker slot.</p></div>
-        <div><span class="status-dot active"></span><b>In Progress</b><p>Воркер уже забрал задачу (claimed) или работает над ней в отдельном git worktree. Здесь видны branch и commit.</p></div>
-        <div><span class="status-dot review"></span><b>Review</b><p>Воркер закончил, сделал commit и оставил отчёт. Нужно проверить diff и тесты: принять в Done или вернуть в Ready.</p></div>
-        <div><span class="status-dot blocked"></span><b>Blocked</b><p>Задача ждёт человека или внешнего решения: вопрос, зависимость, конфликт. Очередь её не трогает.</p></div>
-        <div><span class="status-dot done"></span><b>Done</b><p>Результат принят. Ветку задачи можно применить/смержить в рабочее дерево.</p></div>
-      </div>
-      <footer>
-        <span><b>Complexity</b> выбирает класс модели.</span>
-        <span><b>Priority</b> задаёт порядок в очереди.</span>
-        <span>Очередь забирает только <b>Ready</b>.</span>
-      </footer>
-    </aside>
 
     <div v-for="run in otherRuns" :key="run.id" class="plan-approval-banner">
       <div><b>Team · {{ run.title }}</b><p>{{ run.phase.replaceAll('_', ' ') }}</p></div>
@@ -371,18 +531,43 @@ const stats = computed(() => {
       <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Coordinator is finishing…' : 'Approve & start' }}</button>
     </div>
 
-    <div ref="lanes" class="board-columns" @scroll="measureLanes">
-      <div v-for="[key, label] in columns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key }]" @dragover="dragOver(key, $event)" @dragleave="dragOverStatus = ''" @drop="drop(key, $event)">
-        <div class="column-head">
-          <span>{{ label }}</span><span class="count">{{ tasksFor(key).length }}</span>
+    <div v-if="!store.board.project" class="board-empty board-loading" role="status">
+      <span class="spinner"></span>
+      <p>Loading board…</p>
+    </div>
+
+    <div v-else-if="!stats.total" class="board-empty">
+      <div class="empty-mark"><Kanban/></div>
+      <h3>No tasks yet</h3>
+      <p>Capture work in Backlog for later, or add a Ready task for the AI queue.</p>
+      <div class="board-empty-actions">
+        <button class="btn" @click="openNew('backlog')"><Plus/> Add to Backlog</button>
+        <button class="btn primary" @click="openNew('ready')"><Plus/> Add Ready for AI</button>
+      </div>
+    </div>
+
+    <div v-else-if="searchActive && !stats.searchMatches" class="board-empty">
+      <div class="empty-mark"><SearchX/></div>
+      <h3>No tasks match “{{ searchQuery }}”</h3>
+      <p>Try another title, ID, component, worker or label.</p>
+      <button class="btn" @click="clearSearch"><X/> Clear search</button>
+    </div>
+
+    <div v-else ref="lanes" class="board-columns" :class="{ dragging: !!draggedTask }" @scroll="measureLanes" @pointerdown="suppressClick = false">
+      <div v-for="[key, label, hint] in columns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key, 'drop-target': draggedTask && canDrop(draggedTask, key), 'drop-blocked': draggedTask && !canDrop(draggedTask, key) }]" @dragover="dragOver(key, $event)" @dragleave.self="dragOverStatus = ''" @drop="drop(key, $event)">
+        <div class="column-head" :title="hint">
+          <span>{{ label }}</span>
+          <span v-if="draggedTask && canDrop(draggedTask, key)" class="drop-hint">Drop</span>
+          <span class="count">{{ tasksFor(key).length }}</span>
         </div>
         <div class="column-body">
-          <article v-for="task in tasksFor(key)" :key="task.id" tabindex="0" @keydown.enter.self="openDetail(task)" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
+          <article v-for="task in tasksFor(key)" :key="task.id" tabindex="0" role="button" :aria-label="task.id + ': ' + task.title" @keydown.enter.self="openDetail(task)" @keydown.space.self.prevent="openDetail(task)" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
             <div class="task-top">
               <span class="task-id">{{ task.id }}</span>
-              <span class="chip p">P{{ task.priority }}</span>
-              <span class="chip c">C{{ task.complexity }}</span>
+              <span class="chip p" :title="'Priority ' + task.priority">P{{ task.priority }}</span>
+              <span class="chip c" :title="'Complexity ' + task.complexity">C{{ task.complexity }}</span>
               <span v-if="task.kind === 'research'" class="chip research">research</span>
+              <span v-if="task.status === 'claimed'" class="chip claimed">claimed</span>
               <span v-if="task.failure_at || task.failure_reason" class="task-failed-badge">FAILED</span>
             </div>
             <h3>{{ task.title }}</h3>
@@ -391,41 +576,43 @@ const stats = computed(() => {
                 Blocked by {{ b.kind === 'question' ? 'question' : b.ref_id }}
               </button>
             </div>
-            <div class="task-meta">
+            <div v-if="task.component || task.labels?.length" class="task-meta">
               <span v-if="task.component" class="tag">{{ task.component }}</span>
               <span v-for="l in task.labels" :key="l" class="tag">{{ l }}</span>
             </div>
             <div class="task-bottom">
-              <span>{{ task.assignee || task.created_by }}</span>
-              <span v-if="task.branch" class="branch">branch</span>
+              <span class="task-owner" :title="task.assignee ? 'Assigned to ' + task.assignee : 'Created by ' + task.created_by"><UserRound/><span>{{ task.assignee || task.created_by }}</span></span>
+              <span v-if="task.branch" class="branch" :title="task.branch"><GitBranch/><span>{{ shortBranch(task.branch) }}</span></span>
             </div>
           </article>
-          <button v-if="!search && ['backlog','ready'].includes(key)" class="column-empty" @click="openNew(key)">
+          <button v-if="!searchActive && ['backlog','ready'].includes(key)" class="column-empty" @click="openNew(key)">
             <span>＋</span><span>Add task</span>
           </button>
-          <div v-else-if="!tasksFor(key).length" class="column-placeholder">{{ search ? 'No matches' : 'No tasks' }}</div>
+          <div v-else-if="!tasksFor(key).length" class="column-placeholder">{{ searchActive ? 'No matches' : 'No tasks' }}</div>
         </div>
       </div>
     </div>
 
 
     <div v-if="formOpen" class="modal-backdrop" @click.self="formOpen = false">
-      <div class="modal wide task-modal">
+      <div class="modal wide task-modal" role="dialog" aria-modal="true" aria-labelledby="task-form-title">
         <header class="modal-head">
           <div>
             <span class="modal-eyebrow">Board task</span>
-            <h3>{{ editing ? 'Edit ' + editing.id : 'New task' }}</h3>
+            <h3 id="task-form-title">{{ editing ? 'Edit ' + editing.id : 'New task' }}</h3>
             <p>{{ editing ? 'Update task details and scope.' : 'Create a work item for the board or the AI queue.' }}</p>
           </div>
-          <button class="modal-close" @click="formOpen = false">×</button>
+          <button class="modal-close" aria-label="Close task form" @click="formOpen = false">×</button>
         </header>
 
         <div class="task-form">
+          <div class="form-column">
           <section class="form-section">
             <h4>Basics</h4>
             <label class="field full">
               <span>Title <em>*</em></span>
-              <input v-model="form.title" autofocus placeholder="Short, actionable task title" />
+              <input ref="titleInput" v-model="form.title" :class="{ invalid: formError }" :aria-invalid="!!formError" autofocus placeholder="Short, actionable task title" @input="formError = ''" />
+              <small v-if="formError" class="field-error">{{ formError }}</small>
             </label>
             <label class="field full">
               <span>Description</span>
@@ -448,7 +635,9 @@ const stats = computed(() => {
               <textarea v-model="form.verification" rows="2" placeholder="Commands or checks, one per line"></textarea>
             </label>
           </section>
+          </div>
 
+          <div class="form-column">
           <section class="form-section">
             <h4>Execution</h4>
             <div class="form-row">
@@ -478,9 +667,13 @@ const stats = computed(() => {
               </label>
             </div>
             <div class="form-row">
-              <div class="field">
+              <div v-if="!editing" class="field">
                 <span>Status</span>
                 <AppSelect v-model="form.status" :options="taskStatusOptions" aria-label="Task status" />
+              </div>
+              <div v-else class="field">
+                <span>Status</span>
+                <span :class="['status-pill', form.status]">{{ statusLabel(form.status) }}</span>
               </div>
               <div class="field">
                 <span>Kind</span>
@@ -523,52 +716,62 @@ const stats = computed(() => {
               <textarea v-model="form.complexity_reason" rows="2" placeholder="Why is this C4/C5? What makes it risky or cross-cutting?"></textarea>
             </label>
           </section>
+          </div>
         </div>
 
         <footer class="modal-footer">
           <span class="form-tip">
-            {{ form.status === 'ready' ? 'Task will be available to the AI queue immediately.' : 'Task will wait in Backlog until moved to Ready.' }}
+            {{ editing ? 'Status changes use the task actions or drag-and-drop on the board.' : (form.status === 'ready' ? 'Task will be available to the AI queue immediately.' : 'Task will wait in Backlog until moved to Ready.') }}
           </span>
           <div>
-            <button class="btn ghost" @click="formOpen = false">Cancel</button>
-            <button class="btn primary" @click="save">{{ editing ? 'Save changes' : 'Create task' }}</button>
+            <button class="btn ghost" :disabled="savingTask" @click="formOpen = false">Cancel</button>
+            <button class="btn primary" :disabled="savingTask" @click="save">{{ savingTask ? 'Saving…' : (editing ? 'Save changes' : 'Create task') }}</button>
           </div>
         </footer>
       </div>
     </div>
 
     <div v-if="detailTask" class="modal-backdrop task-detail-backdrop" @click.self="closeDetail">
-      <div class="modal task-detail-modal">
+      <div class="modal task-detail-modal" role="dialog" aria-modal="true" aria-labelledby="task-detail-title">
         <header class="task-detail-head">
           <div class="task-title-wrap">
-            <div class="task-title-top"><span class="task-id">{{ detailTask.id }}</span><span class="chip p">P{{ detailTask.priority }}</span><span class="chip c">C{{ detailTask.complexity }}</span><span class="status-pill">{{ detailTask.status.replace('_',' ') }}</span></div>
-            <h2>{{ detailTask.title }}</h2>
-            <p v-if="detailTask.component || detailTask.epic">{{ detailTask.component }}<span v-if="detailTask.epic"> · {{ detailTask.epic }}</span></p>
+            <div class="task-title-top">
+              <span class="task-id">{{ detailTask.id }}</span>
+              <span class="chip p" :title="'Priority ' + detailTask.priority">P{{ detailTask.priority }}</span>
+              <span class="chip c" :title="'Complexity ' + detailTask.complexity">C{{ detailTask.complexity }}</span>
+              <span :class="['status-pill', detailTask.status]">{{ statusLabel(detailTask.status) }}</span>
+              <span v-if="detailTask.kind === 'research'" class="chip research">research</span>
+            </div>
+            <h2 id="task-detail-title">{{ detailTask.title }}</h2>
+            <p v-if="detailTask.component || detailTask.epic">
+              <span v-if="detailTask.component">{{ detailTask.component }}</span>
+              <span v-if="detailTask.epic"> · {{ detailTask.epic }}</span>
+            </p>
           </div>
-          <button class="modal-close" @click="closeDetail">×</button>
+          <button class="modal-close" aria-label="Close task details" @click="closeDetail">×</button>
         </header>
 
-        <div class="task-detail-tabs">
-          <button :class="{ active: detailTab === 'overview' }" @click="setDetailTab('overview')">Overview</button>
-          <button :class="{ active: detailTab === 'result' }" @click="setDetailTab('result')">Result <span v-if="results.length">{{ results.length }}</span></button>
-          <button :class="{ active: detailTab === 'logs' }" @click="setDetailTab('logs')">Execution logs <span v-if="detail.attempts?.length">{{ detail.attempts.length }}</span></button>
-          <button :class="{ active: detailTab === 'comments' }" @click="setDetailTab('comments')">Comments & activity <span v-if="detail.comments?.length">{{ detail.comments.length }}</span></button>
+        <div class="task-detail-tabs" role="tablist" aria-label="Task details">
+          <button role="tab" :aria-selected="detailTab === 'overview'" :class="{ active: detailTab === 'overview' }" @click="setDetailTab('overview')">Overview</button>
+          <button role="tab" :aria-selected="detailTab === 'result'" :class="{ active: detailTab === 'result' }" @click="setDetailTab('result')">Result <span v-if="results.length">{{ results.length }}</span></button>
+          <button role="tab" :aria-selected="detailTab === 'logs'" :class="{ active: detailTab === 'logs' }" @click="setDetailTab('logs')">Execution logs <span v-if="detail.attempts?.length">{{ detail.attempts.length }}</span></button>
+          <button role="tab" :aria-selected="detailTab === 'comments'" :class="{ active: detailTab === 'comments' }" @click="setDetailTab('comments')">Comments & activity <span v-if="detail.comments?.length">{{ detail.comments.length }}</span></button>
         </div>
 
         <div class="task-detail-body">
           <aside class="task-side">
             <div class="side-block">
               <span class="side-label">Status</span>
-              <b class="status-value">{{ detailTask.status.replace('_',' ') }}</b>
+              <span :class="['status-pill', detailTask.status]">{{ statusLabel(detailTask.status) }}</span>
             </div>
             <div class="side-block">
               <span class="side-label">Priority / Complexity</span>
-              <div class="side-chips"><span class="chip p">P{{ detailTask.priority }}</span><span class="chip c">C{{ detailTask.complexity }}</span></div>
+              <div class="side-chips"><span class="chip p" :title="'Priority ' + detailTask.priority">P{{ detailTask.priority }}</span><span class="chip c" :title="'Complexity ' + detailTask.complexity">C{{ detailTask.complexity }}</span></div>
             </div>
             <div class="side-block">
               <span class="side-label">Worker</span>
-              <b>{{ detailTask.assignee || detailTask.created_by }}</b>
-              <small>{{ detailTask.attempts }} attempt(s)</small>
+              <b>{{ detailTask.assignee || 'Unassigned' }}</b>
+              <small>Created by {{ detailTask.created_by }} · {{ attemptLabel(detailTask.attempts) }}</small>
             </div>
             <div v-if="detailTask.blockers?.length" class="side-block">
               <span class="side-label">Blocked by</span>
@@ -584,8 +787,8 @@ const stats = computed(() => {
             </div>
             <div v-if="detailTask.branch || detailTask.commit" class="side-block">
               <span class="side-label">Execution</span>
-              <code v-if="detailTask.branch">{{ detailTask.branch }}</code>
-              <code v-if="detailTask.commit">{{ detailTask.commit.slice(0,12) }}</code>
+              <code v-if="detailTask.branch" :title="detailTask.branch">{{ detailTask.branch }}</code>
+              <code v-if="detailTask.commit" :title="detailTask.commit">{{ detailTask.commit.slice(0,12) }}</code>
             </div>
             <div class="side-block" v-if="detailTask.labels?.length">
               <span class="side-label">Labels</span>
@@ -593,11 +796,8 @@ const stats = computed(() => {
             </div>
             <div class="side-actions">
               <button class="btn ghost" @click="openEdit(detailTask)">Edit task</button>
-              <button v-if="detailTask.status === 'backlog'" class="btn" @click="move(detailTask, 'ready')">Move to Ready</button>
-              <button v-if="detailTask.status === 'review'" class="btn" @click="move(detailTask, 'done')">Approve result</button>
-              <button v-if="detailTask.status === 'review'" class="btn ghost" @click="move(detailTask, 'ready')">Reject result</button>
-              <button v-if="detailTask.status === 'blocked' || detailTask.failure_at" class="btn ghost" @click="move(detailTask, 'ready')">Retry</button>
-              <button class="btn ghost danger delete-task-btn" :disabled="detailTask.status === 'in_progress' || detailTask.status === 'claimed'" @click="removeTask(detailTask)">
+              <button v-for="action in statusActions" :key="action.target" :class="['btn', action.primary ? 'primary' : 'ghost']" @click="move(detailTask, action.target)">{{ action.label }}</button>
+              <button class="btn ghost danger delete-task-btn" :disabled="isActiveStatus" :title="isActiveStatus ? 'Pause or stop running work before deleting' : ''" @click="removeTask(detailTask)">
                 {{ deleteTaskArmed ? 'Confirm delete' : 'Delete task' }}
               </button>
             </div>
@@ -605,6 +805,10 @@ const stats = computed(() => {
 
           <main class="task-main">
             <div v-if="detailTab === 'overview'" class="overview-pane">
+              <div v-if="detailTask.failure_reason" class="task-alert">
+                <TriangleAlert/>
+                <div><b>Last attempt failed</b><p>{{ detailTask.failure_reason }}</p></div>
+              </div>
               <section>
                 <h4>Description</h4>
                 <p class="task-description">{{ detailTask.description || 'No description.' }}</p>
@@ -632,9 +836,16 @@ const stats = computed(() => {
               <section v-if="detailTask.complexity_reason">
                 <h4>Complexity reason · C{{ detailTask.complexity }}</h4><p class="pre">{{ detailTask.complexity_reason }}</p>
               </section>
-              <section v-if="detailTask.depends_on?.length || detailTask.write_scope?.length">
+              <section v-if="detailTask.parent_id || detailTask.depends_on?.length || detailTask.write_scope?.length">
                 <h4>Scope & dependencies</h4>
-                <div v-if="detailTask.depends_on?.length" class="kv"><span>Depends on</span><b>{{ detailTask.depends_on.join(', ') }}</b></div>
+                <div v-if="detailTask.parent_id" class="kv">
+                  <span>Parent</span>
+                  <div class="task-links"><button class="task-link" @click="openRelatedTask(detailTask.parent_id)">{{ detailTask.parent_id }}</button></div>
+                </div>
+                <div v-if="detailTask.depends_on?.length" class="kv">
+                  <span>Depends on</span>
+                  <div class="task-links"><button v-for="dep in detailTask.depends_on" :key="dep" class="task-link" @click="openRelatedTask(dep)">{{ dep }}</button></div>
+                </div>
                 <div v-if="detailTask.write_scope?.length" class="kv"><span>Write scope</span><b>{{ detailTask.write_scope.join(', ') }}</b></div>
               </section>
             </div>
@@ -651,14 +862,14 @@ const stats = computed(() => {
                     <b>Result v{{ results.length - idx }}</b>
                     <span>Attempt #{{ r.attempt_no }}</span>
                     <span :class="['result-verdict', r.verdict]">{{ r.verdict }}</span>
-                    <time>{{ new Date(r.created_at).toLocaleString() }}</time>
+                    <time>{{ formatTime(r.created_at) }}</time>
                   </header>
                   <pre>{{ r.content }}</pre>
                   <div v-if="r.feedback" :class="['result-feedback', r.verdict]">
                     <b>Review feedback</b>
                     <p>{{ r.feedback }}</p>
                   </div>
-                  <small v-if="r.decided_at">Decided {{ new Date(r.decided_at).toLocaleString() }}<template v-if="r.decided_by"> by {{ r.decided_by }}</template></small>
+                  <small v-if="r.decided_at">Decided {{ formatTime(r.decided_at) }}<template v-if="r.decided_by"> by {{ r.decided_by }}</template></small>
                 </article>
               </div>
             </div>
@@ -667,7 +878,7 @@ const stats = computed(() => {
               <div class="log-toolbar">
                 <AppSelect v-model="selectedAttempt" :options="attemptOptions" aria-label="Execution attempt" @change="loadLogs" />
                 <span class="log-count">{{ logs.length }} entries</span>
-                <button class="btn small ghost" @click="loadLogs">Refresh</button>
+                <span class="log-live"><i></i>Live</span>
               </div>
               <div v-if="!detail.attempts?.length" class="empty-log">No attempts yet. Start the queue to see execution logs.</div>
               <div v-else-if="!logs.length" class="empty-log">No log entries yet.</div>
@@ -679,14 +890,14 @@ const stats = computed(() => {
                       <b>{{ g.name }}</b>
                       <code v-if="g.args" :title="g.args">{{ g.args }}</code>
                       <span class="log-tool-status">{{ g.result ? (g.result.level === 'error' ? 'failed' : 'done') : 'running' }}</span>
-                      <span class="log-tool-time">{{ new Date(g.call.created_at).toLocaleTimeString() }}</span>
+                      <span class="log-tool-time">{{ formatClock(g.call.created_at) }}</span>
                     </div>
                     <div v-if="g.result" class="log-tool-result">
                       <pre><code class="hljs" v-html="highlight(g.result.content, g.lang)"></code></pre>
                     </div>
                   </div>
                   <div v-else :class="['log-entry', g.log.level, g.log.kind]">
-                    <div class="log-head"><span>{{ new Date(g.log.created_at).toLocaleTimeString() }}</span><b>{{ g.log.kind.replace('_',' ') }}</b></div>
+                    <div class="log-head"><span>{{ formatClock(g.log.created_at) }}</span><b>{{ g.log.kind.replace('_',' ') }}</b></div>
                     <pre><code class="hljs" v-html="highlight(g.log.content, detectLanguage('', '', g.log.content))"></code></pre>
                   </div>
                 </template>
@@ -697,18 +908,24 @@ const stats = computed(() => {
               <section>
                 <h4>Comments</h4>
                 <div class="comments">
-                  <div v-for="c in detail.comments" :key="c.id" class="comment"><b>{{ c.author }}</b><p>{{ c.body }}</p></div>
+                  <div v-for="c in detail.comments || []" :key="c.id" class="comment">
+                    <div class="comment-head"><b>{{ c.author }}</b><time>{{ formatTime(c.created_at) }}</time></div>
+                    <p>{{ c.body }}</p>
+                  </div>
                   <div v-if="!detail.comments?.length" class="muted">No comments yet.</div>
                 </div>
                 <div class="comment-box">
                   <textarea v-model="comment" rows="2" placeholder="Write a comment…"></textarea>
-                  <button class="btn" @click="sendComment">Comment</button>
+                  <button class="btn" :disabled="commentBusy || !comment.trim()" @click="sendComment">{{ commentBusy ? 'Sending…' : 'Comment' }}</button>
                 </div>
               </section>
               <section>
                 <h4>Activity</h4>
                 <div class="activity">
-                  <div v-for="e in detail.events" :key="e.id"><span>{{ e.actor }}</span> {{ e.type }} <em>{{ e.data }}</em></div>
+                  <div v-for="e in detail.events || []" :key="e.id" class="activity-row">
+                    <time>{{ formatClock(e.created_at) }}</time>
+                    <span>{{ e.actor }}</span> {{ e.type }} <em v-if="e.data">{{ e.data }}</em>
+                  </div>
                   <div v-if="!detail.events?.length" class="muted">No activity yet.</div>
                 </div>
               </section>

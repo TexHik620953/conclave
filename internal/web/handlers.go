@@ -1089,10 +1089,32 @@ func (s *Server) boardTaskDetail(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusNotFound)
 		return
 	}
-	comments, _ := ws.App.Tracker().Comments(r.Context(), task.ID)
-	events, _ := ws.App.Tracker().Events(r.Context(), task.ID)
-	attempts, _ := ws.App.Tracker().Attempts(r.Context(), task.ID)
-	results, _ := ws.App.Tracker().Results(r.Context(), task.ID)
+	comments, err := ws.App.Tracker().Comments(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	events, err := ws.App.Tracker().Events(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	attempts, err := ws.App.Tracker().Attempts(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	results, err := ws.App.Tracker().Results(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if comments == nil {
+		comments = []tracker.Comment{}
+	}
+	if events == nil {
+		events = []tracker.Event{}
+	}
 	if attempts == nil {
 		attempts = []tracker.Attempt{}
 	}
@@ -1108,7 +1130,12 @@ func (s *Server) boardTaskLogs(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
-	logs, err := ws.App.Tracker().Logs(r.Context(), r.URL.Query().Get("task"), r.URL.Query().Get("attempt"))
+	taskID := strings.TrimSpace(r.URL.Query().Get("task"))
+	if taskID == "" {
+		httpError(w, fmt.Errorf("task is required"), http.StatusBadRequest)
+		return
+	}
+	logs, err := ws.App.Tracker().Logs(r.Context(), taskID, r.URL.Query().Get("attempt"))
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -1138,6 +1165,9 @@ func (s *Server) boardQueue(w http.ResponseWriter, r *http.Request) {
 		}
 	case "pause":
 		ws.App.PauseQueue()
+	default:
+		httpError(w, fmt.Errorf("unknown queue action %q", req.Action), http.StatusBadRequest)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queue": ws.App.Queue().Status()})
 }

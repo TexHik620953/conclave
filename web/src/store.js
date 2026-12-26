@@ -33,6 +33,7 @@ export const store = reactive({
   globalDisconnect: null,
   workspaceNames: {},
   usageRevision: 0,
+  questionsRevision: 0,
   _watchdog: null,
   _disconnect: null,
 })
@@ -164,6 +165,7 @@ export function closeWorkspace() {
   store.phase = ''
   store.connected = false
   store.usageRevision = 0
+  store.questionsRevision = 0
 }
 
 export async function refreshState(resetChat = false) {
@@ -226,6 +228,7 @@ function handleEvent(ev) {
   if (['usage.updated', 'workspace.finished', 'task.finished', 'queue.changed', 'board.changed', 'run.phase_changed'].includes(ev.type)) {
     store.usageRevision++
   }
+  if (ev.type?.startsWith('question.')) store.questionsRevision++
   if (ev.session_id && ev.session_id !== store.state?.session?.id &&
       /^(assistant\.|tool[s]?\.|agent\.|usage\.updated|session\.error)/.test(ev.type)) return
   if (!ev.agent_id && ev.type?.startsWith('assistant.')) ev.agent_id = 'main'

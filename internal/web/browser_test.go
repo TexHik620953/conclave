@@ -17,6 +17,7 @@ import (
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/questions"
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
@@ -246,6 +247,203 @@ profiles:
 		t.Fatal(err)
 	}
 	runBrowser(t, env, "usage", project)
+}
+
+func TestAgentsBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Agents Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "agents", project)
+}
+
+func TestQuestionsBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Questions Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tr, err := tracker.New(st.DB(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := tr.Create(ctx, tracker.CreateInput{Title: "Implement feature", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker"}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := questions.New(st.DB(), tr, event.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Create(ctx, questions.Set{
+		TaskID: task.ID, AgentID: "worker", Title: "Choose the API shape", Category: "decision",
+		TaskContext: "Task context text", AgentContext: "Agent context text",
+		Questions: []questions.Question{
+			{ID: "shape", Text: "Which API shape?", Type: "single", Required: true, Options: []questions.Option{
+				{ID: "rest", Label: "REST", Description: "Simple HTTP endpoints"},
+				{ID: "grpc", Label: "gRPC", Recommended: true, Description: "Typed RPC"},
+			}},
+			{ID: "why", Text: "Why this choice?", Type: "text"},
+		},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Create(ctx, questions.Set{
+		TaskID: task.ID, AgentID: "worker", Title: "Select logging", Category: "clarification",
+		Questions: []questions.Question{{ID: "logs", Text: "Log format?", Type: "multiple", Required: true, Options: []questions.Option{
+			{ID: "pretty", Label: "Pretty"}, {ID: "json", Label: "JSON"},
+		}}},
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	answered, err := q.Create(ctx, questions.Set{
+		TaskID: task.ID, AgentID: "worker", Title: "Already answered", Category: "clarification",
+		Questions: []questions.Question{{ID: "ok", Text: "Proceed?", Type: "single", Required: true, Options: []questions.Option{{ID: "yes", Label: "Yes"}}}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Answer(ctx, answered.ID, map[string]questions.Question{"ok": {ID: "ok", Selected: []string{"yes"}}}, "ai"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "questions", project)
+}
+
+func TestBoardBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Board Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	tr, err := tracker.New(st.DB(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := tr.Create(ctx, tracker.CreateInput{
+		Title: "Implement API", Description: "Build endpoints", Context: "Backend context",
+		Complexity: 3, Priority: 5, Status: tracker.StatusReady, Component: "backend",
+		Labels: []string{"go", "api"}, Acceptance: []string{"tests pass"}, CreatedBy: "user",
+	}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := tr.ClaimNext(ctx, "coder", []tracker.WorkerSlot{{ID: "coder", Complexities: []int{3}}}, time.Minute)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %#v %v", claimed, err)
+	}
+	if err := tr.StartTask(ctx, task.ID, "coder"); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := tr.StartAttempt(ctx, task.ID, 1, "agent_worker", "coder", "fake/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Log(ctx, task.ID, attempt.ID, "info", "assistant", "Implementing API")
+	tr.Log(ctx, task.ID, attempt.ID, "info", "tool_call", `shell {"command":"go test ./..."}`)
+	tr.Log(ctx, task.ID, attempt.ID, "info", "tool_result", "ok")
+	if err := tr.SetExecution(ctx, task.ID, "feature/api", "abcdef1234567890", "run_1"); err != nil {
+		t.Fatal(err)
+	}
+	tr.FinishAttempt(ctx, attempt.ID, "review", "feature/api", "abcdef1234567890")
+	if _, err := tr.Transition(ctx, task.ID, tracker.StatusReview, "coder"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.SaveResult(ctx, task.ID, attempt.ID, 1, "Implemented API successfully"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.AddComment(ctx, task.ID, "user", "Looks good"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Create(ctx, tracker.CreateInput{
+		Title: "Write docs", Description: "Document API", Complexity: 2, Priority: 2,
+		Status: tracker.StatusBacklog, Component: "docs", Labels: []string{"docs"}, CreatedBy: "user",
+	}, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "board", project)
 }
 
 func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {

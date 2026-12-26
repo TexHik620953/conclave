@@ -94,9 +94,120 @@ CREATE TABLE IF NOT EXISTS task_blockers (
 	return nil
 }
 
+func validateQuestions(questions []Question) error {
+	if len(questions) == 0 {
+		return fmt.Errorf("question set is empty")
+	}
+	seenIDs := map[string]bool{}
+	for i := range questions {
+		q := &questions[i]
+		q.Text = strings.TrimSpace(q.Text)
+		if q.Text == "" {
+			return fmt.Errorf("question %d has no text", i+1)
+		}
+		if q.ID == "" {
+			q.ID = fmt.Sprintf("q%d", i+1)
+		}
+		if seenIDs[q.ID] {
+			return fmt.Errorf("duplicate question id %q", q.ID)
+		}
+		seenIDs[q.ID] = true
+		if q.Type == "" {
+			q.Type = "text"
+		}
+		switch q.Type {
+		case "text":
+			if len(q.Options) > 0 {
+				return fmt.Errorf("text question %q cannot have options", q.ID)
+			}
+		case "single", "multiple":
+			if len(q.Options) == 0 {
+				return fmt.Errorf("%s question %q needs at least one option", q.Type, q.ID)
+			}
+		default:
+			return fmt.Errorf("question %q has unknown type %q", q.ID, q.Type)
+		}
+		seenOptions := map[string]bool{}
+		for j := range q.Options {
+			opt := &q.Options[j]
+			if opt.ID == "" {
+				opt.ID = fmt.Sprintf("o%d", j+1)
+			}
+			if seenOptions[opt.ID] {
+				return fmt.Errorf("question %q has duplicate option id %q", q.ID, opt.ID)
+			}
+			seenOptions[opt.ID] = true
+			opt.Label = strings.TrimSpace(opt.Label)
+			if opt.Label == "" {
+				return fmt.Errorf("question %q option %q has no label", q.ID, opt.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func validateAnswers(set *Set, answers map[string]Question) error {
+	known := make(map[string]bool, len(set.Questions))
+	for _, q := range set.Questions {
+		known[q.ID] = true
+	}
+	for id := range answers {
+		if !known[id] {
+			return fmt.Errorf("unknown question %q", id)
+		}
+	}
+	for i := range set.Questions {
+		q := &set.Questions[i]
+		a := answers[q.ID]
+		q.Selected = nil
+		q.CustomText = strings.TrimSpace(a.CustomText)
+		if q.Type == "text" {
+			if q.CustomText == "" && len(a.Selected) > 0 {
+				// Accept older clients that sent free text in selected.
+				q.CustomText = strings.TrimSpace(a.Selected[0])
+			}
+			if q.Required && q.CustomText == "" {
+				return fmt.Errorf("question %q is required", q.ID)
+			}
+			continue
+		}
+		optionIDs := map[string]bool{}
+		for _, opt := range q.Options {
+			optionIDs[opt.ID] = true
+		}
+		seen := map[string]bool{}
+		for _, id := range a.Selected {
+			if !optionIDs[id] {
+				return fmt.Errorf("question %q has unknown option %q", q.ID, id)
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			q.Selected = append(q.Selected, id)
+		}
+		switch q.Type {
+		case "single":
+			if len(q.Selected) > 1 {
+				return fmt.Errorf("question %q allows only one option", q.ID)
+			}
+		case "multiple":
+		default:
+			return fmt.Errorf("question %q has unknown type %q", q.ID, q.Type)
+		}
+		if q.CustomText != "" && !q.AllowCustom {
+			return fmt.Errorf("question %q does not allow a custom answer", q.ID)
+		}
+		if q.Required && len(q.Selected) == 0 && q.CustomText == "" {
+			return fmt.Errorf("question %q is required", q.ID)
+		}
+	}
+	return nil
+}
+
 func (s *Service) Create(ctx context.Context, set Set, autonomous bool) (*Set, error) {
-	if len(set.Questions) == 0 {
-		return nil, fmt.Errorf("question set is empty")
+	if err := validateQuestions(set.Questions); err != nil {
+		return nil, err
 	}
 	if set.ID == "" {
 		set.ID = domain.NewID("q")
@@ -172,14 +283,11 @@ func (s *Service) Answer(ctx context.Context, setID string, answers map[string]Q
 	if err != nil {
 		return nil, err
 	}
-	for i := range set.Questions {
-		if a, ok := answers[set.Questions[i].ID]; ok {
-			set.Questions[i].Selected = a.Selected
-			set.Questions[i].CustomText = a.CustomText
-		}
-		if set.Questions[i].Required && len(set.Questions[i].Selected) == 0 && strings.TrimSpace(set.Questions[i].CustomText) == "" {
-			return nil, fmt.Errorf("question %q is required", set.Questions[i].ID)
-		}
+	if set.Status == "answered" {
+		return nil, fmt.Errorf("question set is already answered")
+	}
+	if err := validateAnswers(set, answers); err != nil {
+		return nil, err
 	}
 	now := time.Now()
 	set.Status = "answered"
@@ -215,22 +323,30 @@ func (s *Service) unblocked(ctx context.Context, taskID string) bool {
 	return n == 0
 }
 
-func (s *Service) Get(ctx context.Context, id string) (*Set, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSet(row rowScanner) (*Set, error) {
 	var set Set
 	var data, created string
 	var answered sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT id,session_id,task_id,attempt_id,agent_id,title,category,status,task_context,agent_context,data,created_at,answered_at,answered_by FROM question_sets WHERE id=?`, id).
-		Scan(&set.ID, &set.SessionID, &set.TaskID, &set.AttemptID, &set.AgentID, &set.Title, &set.Category, &set.Status, &set.TaskContext, &set.AgentContext, &data, &created, &answered, &set.AnsweredBy)
-	if err != nil {
+	if err := row.Scan(&set.ID, &set.SessionID, &set.TaskID, &set.AttemptID, &set.AgentID, &set.Title, &set.Category, &set.Status, &set.TaskContext, &set.AgentContext, &data, &created, &answered, &set.AnsweredBy); err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(data), &set.Questions)
+	if err := json.Unmarshal([]byte(data), &set.Questions); err != nil {
+		return nil, err
+	}
 	set.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	if answered.Valid {
 		t, _ := time.Parse(time.RFC3339Nano, answered.String)
 		set.AnsweredAt = &t
 	}
 	return &set, nil
+}
+
+func (s *Service) Get(ctx context.Context, id string) (*Set, error) {
+	return scanSet(s.db.QueryRowContext(ctx, `SELECT id,session_id,task_id,attempt_id,agent_id,title,category,status,task_context,agent_context,data,created_at,answered_at,answered_by FROM question_sets WHERE id=?`, id))
 }
 
 // List returns every question set, including in-chat clarifications.
@@ -245,7 +361,7 @@ func (s *Service) ListAutonomous(ctx context.Context, status string) ([]Set, err
 }
 
 func (s *Service) list(ctx context.Context, status string, autonomousOnly bool) ([]Set, error) {
-	q := `SELECT id FROM question_sets`
+	q := `SELECT id,session_id,task_id,attempt_id,agent_id,title,category,status,task_context,agent_context,data,created_at,answered_at,answered_by FROM question_sets`
 	conditions := []string{}
 	args := []any{}
 	if autonomousOnly {
@@ -266,12 +382,11 @@ func (s *Service) list(ctx context.Context, status string, autonomousOnly bool) 
 	defer rows.Close()
 	var out []Set
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			if set, err := s.Get(ctx, id); err == nil {
-				out = append(out, *set)
-			}
+		set, err := scanSet(rows)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, *set)
 	}
 	return out, rows.Err()
 }
