@@ -20,6 +20,7 @@ const input = computed({
 })
 const editor = ref(null)
 const revertDialog = ref(null)
+const compactDialog = ref(null)
 const confirmRevert = ref(null)
 const confirmRevertText = ref('')
 const team = computed(() => store.state?.session?.mode === 'conclave')
@@ -29,6 +30,10 @@ const contextLimit = computed(() => store.state?.context_limit || 0)
 const contextUsed = computed(() => store.state?.session?.context_tokens || 0)
 const percent = computed(() => Math.min(100, Math.round(100 * contextUsed.value / (contextLimit.value || 1))))
 const canCompact = computed(() => (store.state?.session?.messages?.length || 0) >= 4)
+function requestCompact() {
+  if (!canCompact.value) return toast('Compaction requires at least 4 messages.', 'error')
+  if (!store.busy && !store.compacting) compactDialog.value.showModal()
+}
 const number = new Intl.NumberFormat('en-US')
 const copied = ref(-1)
 let copyTimer
@@ -76,7 +81,7 @@ watch(() => store.busy, (busy) => {
 function focusComposer() { editor.value?.focus() }
 async function confirmRevertToInput() {
   const index = confirmRevert.value
-  const text = confirmRevertText.value
+  const text = [confirmRevertText.value, input.value].filter(Boolean).join('\n\n')
   revertDialog.value?.close()
   if (!await revertTo(index, text)) return
   await nextTick()
@@ -107,13 +112,14 @@ const liveInAssistant = computed(() => {
 })
 const menuIndex = ref(0)
 const menuClosedFor = ref('')
-const showCommands = computed(() => input.value.startsWith('/') && !input.value.includes('\n') && menuClosedFor.value !== input.value)
+const showCommands = computed(() => /^\/[a-z]*$/i.test(input.value) && menuClosedFor.value !== input.value)
 const commands = [
   ['/models', team.value ? 'Open team settings' : 'Choose provider and model', Cpu],
   ['/board', 'Open project board', Kanban],
   ['/usage', 'Token usage by model', ChartNoAxesColumn],
   ['/new', team.value ? 'Start a new team session' : 'Start a new chat', Plus],
   ['/compact', 'Compact context', Minimize2],
+  ['/help', 'Keyboard shortcuts', CircleHelp],
 ]
 const filtered = computed(() => {
   const q = input.value.slice(1).split(/\s/)[0].toLowerCase()
@@ -137,14 +143,19 @@ watch(menuIndex, scrollCommandIntoView)
 async function submit(value) {
   const text = (typeof value === 'string' ? value : input.value).trim()
   if (!text || store.busy || store.compacting || switching.value) return
-  if (text.startsWith('/')) {
+  if (commands.some(([name]) => name === text) && !(team.value && text === '/compact')) {
     input.value = ''
+    if (text === '/compact') return requestCompact()
     window.dispatchEvent(new CustomEvent('conclave-command', { detail: text }))
     return
   }
+  const key = draftKey.value
   input.value = ''
-  const sessionId = store.state.session.id
-  if (await sendMessage(text) === false && !input.value && sessionId === store.state?.session?.id) input.value = text
+  jumpBottom(false)
+  if (await sendMessage(text) === false) {
+    const next = chatDrafts.get(key)
+    chatDrafts.set(key, next ? `${text}\n\n${next}` : text)
+  }
 }
 
 function moveCommand(step) {
@@ -153,6 +164,7 @@ function moveCommand(step) {
   scrollCommandIntoView()
 }
 function onKey(e) {
+  if (e.isComposing || e.keyCode === 229) return
   if (showCommands.value && filtered.value.length) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveCommand(1); return }
     if (e.key === 'ArrowUp') { e.preventDefault(); moveCommand(-1); return }
@@ -341,12 +353,15 @@ const turns = computed(() => {
 function isLastTurn(t) { return t === turns.value.length - 1 }
 
 const conclave = computed(() => team.value ? store.conclave : null)
+const lastMessage = computed(() => (team.value ? store.state?.session?.conclave_messages : store.state?.session?.messages)?.at(-1))
+const stopped = computed(() => !team.value && store.state?.session?.cancelled)
+const forkPrompt = computed(() => !team.value && store.state?.session?.truncated && lastMessage.value?.role === 'user')
 const interrupted = computed(() => {
   const session = store.state?.session
   if (!session || store.busy) return false
-  const messages = session.mode === 'conclave' ? (session.conclave_messages || []) : (session.messages || [])
+  if (stopped.value || forkPrompt.value) return true
   if (session.cancelled || session.truncated) return false
-  const last = messages[messages.length - 1]
+  const last = lastMessage.value
   return !!last && (last.role !== 'assistant' || last.interrupted || !last.content?.trim())
 })
 const plan = computed(() => store.conclave?.pending_plan)
@@ -453,9 +468,9 @@ const plan = computed(() => store.conclave?.pending_plan)
             <button @click="copyText(turn.answer.item.content, turn.answer.index)">
               <Check v-if="copied === turn.answer.index"/><Copy v-else/>{{ copied === turn.answer.index ? 'Copied' : 'Copy' }}
             </button>
-            <button :disabled="store.busy" title="Start a new chat from this answer" @click.stop="forkAt(turn.answer.item.messageIndex)"><GitFork/>Fork</button>
+            <button :disabled="store.busy || store.compacting || turn.answer.item.messageIndex === undefined" title="Start a new chat from this answer" @click.stop="forkAt(turn.answer.item.messageIndex)"><GitFork/>Fork</button>
             <button v-if="!team" :disabled="store.busy" title="Copy this answer into an editable team draft" @click="sendToTeam(turn.answer.item.content)"><Users/>Send to Team</button>
-            <button v-if="isLastTurn(t) && turn.answer.item.messageIndex !== undefined" :disabled="store.busy" @click.stop="regenerate(turn.answer.item.messageIndex)"><RefreshCw/>Regenerate</button>
+            <button v-if="isLastTurn(t) && turn.answer.item.messageIndex > 0 && lastMessage?.role === 'assistant' && !interrupted && !store.lastError" :disabled="store.busy || store.compacting" @click.stop="regenerate(turn.answer.item.messageIndex)"><RefreshCw/>Regenerate</button>
           </div>
         </article>
       </template>
@@ -490,20 +505,24 @@ const plan = computed(() => store.conclave?.pending_plan)
           </div>
         </div>
         <div class="panel-actions">
-          <button class="btn" @click="continueChat">Continue</button>
-          <button class="btn" @click="regenerate()">Retry</button>
+          <button v-if="lastMessage && lastMessage.role !== 'user'" class="btn" @click="continueChat">Continue</button>
+          <button v-if="lastMessage" class="btn" @click="regenerate()">Retry</button>
           <button class="btn ghost" @click="openLogs">Logs</button>
           <button class="btn ghost" @click="store.lastError = ''">Dismiss</button>
         </div>
       </div>
-      <div v-else-if="interrupted" class="error-panel recovery-panel">
+      <div v-else-if="interrupted" class="error-panel recovery-panel" role="status">
         <div class="panel-copy">
           <span class="panel-icon"><RotateCcw/></span>
-          <div><b>Last run was interrupted</b><p>The previous request did not finish. Continue from the saved progress, or retry the last turn from scratch.</p></div>
+          <div v-if="forkPrompt"><b>Prompt ready</b><p>Generate a reply here or add more context below.</p></div>
+          <div v-else>
+            <b>{{ stopped ? 'Response stopped' : 'Last run was interrupted' }}</b>
+            <p>{{ lastMessage?.role === 'user' ? 'Retry your prompt or write a new message.' : 'Continue from here or retry the last response.' }}</p>
+          </div>
         </div>
         <div class="panel-actions">
-          <button class="btn" @click="continueChat">Continue</button>
-          <button class="btn ghost" @click="regenerate()">Retry last turn</button>
+          <button v-if="lastMessage?.role !== 'user'" class="btn" @click="continueChat">Continue</button>
+          <button class="btn ghost" @click="regenerate()">{{ forkPrompt ? 'Generate reply' : 'Retry last turn' }}</button>
         </div>
       </div>
 
@@ -543,6 +562,21 @@ const plan = computed(() => store.conclave?.pending_plan)
       </div>
     </div>
 
+    <dialog ref="compactDialog" class="history-dialog revert-dialog" aria-label="Compact conversation">
+      <div>
+        <header>
+          <span class="dialog-icon"><Minimize2/></span>
+          <div class="dialog-heading">
+            <h2>Replace this conversation with a summary?</h2>
+            <p>The original messages will be removed from this chat. Fork the last answer first to keep a separate copy.</p>
+          </div>
+        </header>
+        <footer>
+          <button class="btn" autofocus @click="compactDialog.close()">Cancel</button>
+          <button class="btn primary" :disabled="store.busy || store.compacting" @click="compactDialog.close(); compactSession()">Replace with summary</button>
+        </footer>
+      </div>
+    </dialog>
     <dialog ref="revertDialog" class="history-dialog revert-dialog" aria-label="Revert chat" @click.self="revertDialog.close()" @cancel.prevent="revertDialog.close()">
       <div>
         <header>
@@ -550,6 +584,7 @@ const plan = computed(() => store.conclave?.pending_plan)
           <div class="dialog-heading">
             <h2>Revert to this prompt?</h2>
             <p>This prompt and all messages after it will be removed. Its text will be returned to the input field. File changes will stay in place.</p>
+            <p v-if="input">Your current draft will follow the restored prompt.</p>
           </div>
         </header>
         <footer>
@@ -603,7 +638,7 @@ const plan = computed(() => store.conclave?.pending_plan)
         <div class="composer-tools">
           <slot/>
           <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !input.trim()" @click="submit()" title="Send (Enter)" aria-label="Send"><ArrowUp/></button>
-          <button v-else class="send-btn stop-btn" @click="cancelRequest" title="Stop request" aria-label="Stop request">
+          <button v-else class="send-btn stop-btn" :disabled="store.phase === 'Stopping…'" @click="cancelRequest" title="Stop request" aria-label="Stop request">
             <span class="stop-glyph"></span>
           </button>
         </div>
@@ -614,8 +649,8 @@ const plan = computed(() => store.conclave?.pending_plan)
           <meter :value="contextUsed" :max="contextLimit" aria-label="Context used"/>
           {{ number.format(contextUsed) }} / {{ number.format(contextLimit) }} context
         </span>
-        <button v-if="!team && contextLimit && contextUsed > 0" class="compact-btn" :class="{ busy: store.compacting }" :aria-busy="store.compacting" :disabled="store.busy || switching || store.compacting || !canCompact"
-          :title="store.compacting ? 'Compacting context…' : !canCompact ? 'Compaction becomes available after at least 4 messages' : 'Compact context'" aria-label="Compact context" @click="compactSession">
+        <button v-if="!team && (canCompact || contextUsed > 0)" class="compact-btn" :class="{ busy: store.compacting }" :aria-busy="store.compacting" :disabled="store.busy || switching || store.compacting || !canCompact"
+          :title="store.compacting ? 'Compacting context…' : !canCompact ? 'Compaction becomes available after at least 4 messages' : 'Compact context'" aria-label="Compact context" @click="requestCompact">
           <span v-if="store.compacting" class="spinner compact-spinner"></span><Minimize2 v-else/><span>{{ store.compacting ? 'Compacting…' : 'Compact' }}</span>
         </button>
       </div>

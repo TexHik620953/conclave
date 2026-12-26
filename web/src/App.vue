@@ -1,14 +1,15 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowUp, ArrowUpRight, Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Cpu, Folder, FolderOpen, History, House, Kanban, Menu, MessageSquare, Plus, Search, Settings2, SquareTerminal, Users, X } from '@lucide/vue'
+import { Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Cpu, Folder, FolderOpen, History, Kanban, Menu, MessageSquare, Plus, Search, Settings2, SquareTerminal, Users, X } from '@lucide/vue'
 import { readRoute, routePath } from './routes'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
+import WorkspaceHome from './components/WorkspaceHome.vue'
 import Mark from './components/Mark.vue'
 import ModelStatus from './components/ModelStatus.vue'
 import { api, connectGlobalEvents } from './api'
 import {
-  applyPayload, closeWorkspace, compactSession, newSession, openSession, openWorkspace,
+  closeWorkspace, newSession, openSession, openWorkspace, switchModel,
   openLogs, refreshBoard, store, switchEffort, toast,
 } from './store'
 
@@ -19,17 +20,14 @@ const QuestionsView = defineAsyncComponent(() => import('./components/QuestionsV
 const AgentsView = defineAsyncComponent(() => import('./components/AgentsView.vue'))
 const UsageView = defineAsyncComponent(() => import('./components/UsageView.vue'))
 
-const pathInput = ref('')
-const browser = ref({ path: '', parent: '', dirs: [] })
 const historyPanel = ref(null)
 const workspaceRecords = ref([])
-const booting = ref(false)
+const recentError = ref('')
+const recentLoading = ref(false)
 const modelPicker = ref(null)
 const modelSearchEl = ref(null)
 const modelSearch = ref('')
-const forgetArmed = ref('')
 const globalConfigOpen = ref(false)
-const foldersOpen = ref(false)
 const pages = [
   ['chat', modeLabel('build'), MessageSquare], ['conclave', modeLabel('conclave'), Users], ['board', 'Board', Kanban],
   ['questions', 'Questions', CircleHelp], ['agents', 'Agents', Bot],
@@ -44,11 +42,64 @@ const groups = [
 const menuOpen = ref(false)
 const menuButton = ref(null)
 const menuClose = ref(null)
+const workspaceMenuOpen = ref(false)
+const projectPill = ref(null)
+const workspaceMenu = ref(null)
 const narrow = window.matchMedia('(max-width: 1000px)')
 function closeMenu() {
   if (!menuOpen.value) return
   menuOpen.value = false
   requestAnimationFrame(() => menuButton.value?.focus())
+}
+function closeWorkspaceMenu(restore = false) {
+  if (!workspaceMenuOpen.value) return
+  workspaceMenuOpen.value = false
+  if (restore) nextTick(() => projectPill.value?.focus())
+}
+async function toggleWorkspaceMenu() {
+  if (workspaceMenuOpen.value) {
+    workspaceMenuOpen.value = false
+    return
+  }
+  workspaceMenuOpen.value = true
+  loadRecent()
+  await nextTick()
+  workspaceMenu.value?.querySelector('.project-option.active, .project-option')?.focus()
+}
+function onWorkspaceMenuFocusOut(event) {
+  if (!event.currentTarget.contains(event.relatedTarget)) closeWorkspaceMenu()
+}
+function onWorkspaceMenuKeydown(event) {
+  if (event.key === 'Escape' && workspaceMenuOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeWorkspaceMenu(true)
+    return
+  }
+  if (!workspaceMenuOpen.value) return
+  const options = [...(workspaceMenu.value?.querySelectorAll('.project-option') || [])]
+  if (!options.length) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const index = options.indexOf(document.activeElement)
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    options[(index + step + options.length) % options.length]?.focus()
+  }
+}
+async function switchRecentWorkspace(event, ws) {
+  if (event?.metaKey || event?.ctrlKey || event?.shiftKey || event?.altKey) return
+  event?.preventDefault()
+  const current = ws.id === store.workspace?.id || ws.path === store.workspace?.path
+  closeWorkspaceMenu(current)
+  closeMenu()
+  if (current) return
+  try { await openWorkspace(ws.path, false) }
+  catch (e) { toast(`${ws.name}: ${e.message}`, 'error') }
+}
+function openAllWorkspaces() {
+  closeWorkspaceMenu()
+  closeMenu()
+  switchWorkspace()
 }
 watch(menuOpen, open => {
   if (open) menuClose.value?.focus()
@@ -61,7 +112,7 @@ const changingPage = ref(false)
 const restoring = ref(false)
 const ready = ref(false)
 const slowLoad = ref(false)
-const pendingShell = computed(() => !ready.value || (booting.value && !store.workspace))
+const pendingShell = computed(() => !ready.value)
 let slowTimer
 let fontsPromise
 async function fontsReady() {
@@ -113,7 +164,6 @@ const groupedModels = computed(() => {
 
 onMounted(() => {
   narrow.addEventListener('change', closeMenu)
-  try { localStorage.removeItem('conclave.recent') } catch {}
   window.addEventListener('conclave-command', onCommand)
   window.addEventListener('conclave-config-warning', onConfigWarning)
   window.addEventListener('popstate', restoreRoute)
@@ -132,17 +182,18 @@ async function restoreRoute() {
   store.logsOpen = false
   historyPanel.value?.close()
   closeMenu()
+  closeWorkspaceMenu()
   try {
     globalConfigOpen.value = route.global
     store.configTab = route.tab
     if (!route.workspace && !route.legacy) {
       closeWorkspace()
-      await Promise.all([loadRecent(), loadDir('')])
+      if (!route.global) await loadRecent()
       return
     }
     const field = route.byId ? 'id' : 'slug'
     if (route.legacy || store.workspace?.[field] !== route.workspace) {
-      await loadRecent()
+      if (!route.legacy && !await loadRecent()) throw new Error(recentError.value)
       const path = route.legacy || workspaceRecords.value.find(ws => ws[field] === route.workspace)?.path
       if (!path) throw new Error('Workspace not found. Open its folder to reconnect.')
       await openWorkspace(path, false)
@@ -152,14 +203,16 @@ async function restoreRoute() {
       if (!await openSession(route.session, mode)) return
     }
     store.view = route.view
+    store.openTaskId = route.task
+    store.openQuestionId = route.question
   } catch (e) {
     toast(e.message, 'error')
     closeWorkspace()
-    await loadDir('')
+    if (route.legacy) await loadRecent()
   } finally {
+    if (!ready.value) await fontsReady()
     navigating = false
     restoring.value = false
-    if (!ready.value) await fontsReady()
     ready.value = true
     if (restorePending) {
       restorePending = false
@@ -169,6 +222,7 @@ async function restoreRoute() {
 }
 onBeforeUnmount(() => {
   clearTimeout(slowTimer)
+  clearTimeout(recentTimer)
   narrow.removeEventListener('change', closeMenu)
   window.removeEventListener('popstate', restoreRoute)
   window.removeEventListener('conclave-command', onCommand)
@@ -177,13 +231,27 @@ onBeforeUnmount(() => {
   closeWorkspace()
 })
 
+watch(() => store.view, v => {
+  if (v !== 'board') store.openTaskId = ''
+  if (v !== 'questions') store.openQuestionId = ''
+}, { flush: 'sync' })
 watch([() => store.view, () => store.workspace?.id], ([v, id]) => {
   if (v === 'board' && id) refreshBoard().catch(e => toast(e.message, 'error'))
 })
-watch(() => routePath(store, globalConfigOpen.value), () => {
+watch(() => routePath(store, globalConfigOpen.value), (path, previous) => {
   closeMenu()
-  if (!navigating) syncRoute()
+  closeWorkspaceMenu()
+  if (!navigating) {
+    const closing = /\/(board|questions)$/.test(path) && previous.startsWith(path + '/')
+    if (closing && history.state?.parent === path) history.back()
+    else syncRoute(closing)
+  }
 })
+watch([activePage, () => store.workspace?.project?.name, globalConfigOpen, sessionTitle], ([page, project, global, title]) => {
+  const section = pageMap[page]?.[1] || 'Settings'
+  const label = global ? 'Settings' : !project ? 'Workspaces' : `${store.view === 'chat' ? title + ' · ' : ''}${section} · ${project}`
+  document.title = `${label} — Conclave`
+}, { immediate: true })
 
 function onConfigWarning(event) {
   for (const warning of event.detail || []) {
@@ -195,19 +263,17 @@ function syncRoute(replace = false) {
   const path = routePath(store, globalConfigOpen.value)
   if (path === location.pathname + location.search + location.hash) return
   if (replace) history.replaceState(null, '', path)
-  else history.pushState(null, '', path)
+  else {
+    const parent = location.pathname
+    const detail = /\/(board|questions)$/.test(parent) && path.startsWith(parent + '/')
+    history.pushState(detail ? { parent } : null, '', path)
+  }
 }
 function switchWorkspace() {
+  closeWorkspaceMenu()
+  globalConfigOpen.value = false
   closeWorkspace()
   loadRecent()
-  if (!browser.value.path) loadDir('')
-}
-async function forgetWorkspace(id) {
-  try {
-    await api.clearWorkspace(id, 'forget')
-    toast('Workspace removed from recent projects')
-    await loadRecent()
-  } catch (e) { toast(e.message, 'error') }
 }
 
 function handleGlobalEvent(ev) {
@@ -218,47 +284,39 @@ function handleGlobalEvent(ev) {
   if (ev.type === 'question.created' || ev.type === 'question.escalated') notify('new question: ' + (ev.text || 'agent needs input'))
   else if (ev.type === 'board.changed' || ev.type === 'task.finished') notify(ev.text || 'task updated')
   else if (ev.type === 'run.phase_changed') { const p = ev.payload?.phase; if (p === 'completed' || p === 'failed') notify('run ' + p) }
-  if (!store.workspace) loadRecent()
+  if (!store.workspace && !globalConfigOpen.value && !navigating && !recentTimer) {
+    recentTimer = setTimeout(() => {
+      recentTimer = null
+      if (!store.workspace && !globalConfigOpen.value && !navigating) loadRecent()
+    }, 500)
+  }
 }
 
+let recentTimer
+let recentVersion = 0
 async function loadRecent() {
+  const version = ++recentVersion
+  recentLoading.value = true
   try {
     const data = await api.workspaces()
+    if (version !== recentVersion) return false
+    recentError.value = ''
     workspaceRecords.value = data.workspaces || []
     store.workspaceNames = Object.fromEntries(workspaceRecords.value.map(w => [w.id || w.path, w.name]))
-  } catch (e) { toast(e.message, 'error') }
-}
-
-async function loadDir(path) {
-  try {
-    browser.value = await api.fs(path)
-    pathInput.value = browser.value.path
-  } catch (e) { toast(e.message, 'error') }
-}
-
-async function enterDir(name) {
-  const p = browser.value.path.endsWith('/') ? browser.value.path + name : browser.value.path + '/' + name
-  await loadDir(p)
-}
-
-async function open(path, create) {
-  if (booting.value) return
-  if (!path.trim()) { toast('workspace path is required', 'error'); return }
-  booting.value = true
-  try {
-    await openWorkspace(path, create)
-  } catch (e) { toast(e.message, 'error') }
-  finally { booting.value = false }
+    return true
+  } catch (e) {
+    if (version === recentVersion) recentError.value = e.message
+    return false
+  } finally { if (version === recentVersion) recentLoading.value = false }
 }
 
 function onCommand(ev) {
   const text = (ev.detail || '').trim()
-  if (text.startsWith('/models')) openModels()
-  else if (text.startsWith('/board')) store.view = 'board'
-  else if (text.startsWith('/usage')) store.view = 'usage'
-  else if (text.startsWith('/new')) newSession()
-  else if (text.startsWith('/compact')) compactSession()
-  else if (text.startsWith('/help')) toast('Enter sends · Shift+Enter adds a new line · type / for commands')
+  if (text === '/models') openModels()
+  else if (text === '/board') store.view = 'board'
+  else if (text === '/usage') store.view = 'usage'
+  else if (text === '/new') newSession()
+  else if (text === '/help') toast('Enter sends · Shift+Enter adds a new line · type / for commands')
   else toast('Unknown command. Try /models, /board, /usage, /new, /compact')
 }
 
@@ -274,10 +332,7 @@ function openModels() {
 }
 async function chooseModel(model) {
   modelPicker.value.close()
-  try {
-    const payload = await api.setModel(store.workspace.id, model)
-    applyPayload(payload, false)
-  } catch (e) { toast(e.message, 'error') }
+  await switchModel(model)
 }
 const efforts = ['low', 'medium', 'high', 'ultra']
 const effortOpen = ref(false)
@@ -332,90 +387,50 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
 
 <template>
   <div v-if="slowLoad" class="app-splash" :class="{ leave: !pendingShell }" role="status" :aria-hidden="!pendingShell" :aria-busy="pendingShell">
-    <Mark/><span v-if="pendingShell">Loading workspace?</span>
+    <Mark/><span v-if="pendingShell">Loading workspace…</span>
   </div>
 
-  <template v-if="ready && !booting">
+  <template v-if="ready">
   <div v-if="globalConfigOpen" class="global-config-page">
     <header class="global-config-head">
-      <button class="workspace-back" @click="globalConfigOpen = false">← Workspaces</button>
-      <span>Global configuration</span>
+      <div class="global-config-inner">
+        <button class="global-config-back" @click="switchWorkspace">← Workspaces</button>
+        <span class="global-config-sep">/</span>
+        <span class="global-config-title"><Settings2/> Settings</span>
+      </div>
     </header>
     <ConfigView />
   </div>
 
-  <div v-else-if="!store.workspace" class="workspace-screen">
-    <div class="workspace-glow"></div>
-    <main class="workspace-card">
-      <div class="ws-hero">
-        <div class="landing-bar">
-          <div class="brand big"><Mark/>Conclave</div>
-          <button class="btn ghost" @click="globalConfigOpen = true"><Settings2/> Settings</button>
-        </div>
-        <h1>Workspaces</h1>
-        <p class="lead">Open a local project to work with your coding agents.</p>
-      </div>
-
-      <div class="path-panel">
-        <div class="workspace-path-label"><label for="workspace-path"><FolderOpen/> Project folder</label>
-          <div class="path-row">
-            <input id="workspace-path" v-model="pathInput" placeholder="/path/to/workspace" spellcheck="false" @keyup.enter="open(pathInput, false)" />
-            <button class="btn primary" :aria-busy="booting" @click="open(pathInput, false)">Open path <ArrowUpRight/></button>
-            <button class="btn" :aria-busy="booting" @click="open(pathInput, true)"><Plus/> Create workspace</button>
-          </div>
-        </div>
-        <button class="browse-toggle" :aria-expanded="foldersOpen" aria-controls="folders" @click="foldersOpen = !foldersOpen">Browse folders <ChevronDown/></button>
-        <div v-show="foldersOpen" id="folders" class="browser">
-          <div class="browser-head">
-            <button class="icon-btn" aria-label="Parent folder" @click="loadDir(browser.parent)"><ArrowUp/></button>
-            <span>{{ browser.path }}</span>
-            <button class="icon-btn" aria-label="Home folder" @click="loadDir('')"><House/></button>
-          </div>
-          <div class="dir-list">
-            <button v-for="d in browser.dirs" :key="d" class="dir-row" @click="enterDir(d)">
-              <Folder/><span>{{ d }}</span>
-            </button>
-            <div v-if="!browser.dirs?.length" class="muted">No subdirectories</div>
-          </div>
-        </div>
-      </div>
-
-      <section class="workspaces-section">
-        <div class="section-head">
-          <h3>Recent workspaces</h3>
-          <span>{{ workspaceRecords.length }}</span>
-        </div>
-        <div v-if="workspaceRecords.length" class="workspace-grid">
-          <div v-for="ws in workspaceRecords" :key="ws.path" :class="['workspace-card-item', { active: ws.active }]" @click="open(ws.path, false)">
-            <div class="ws-card-top"><Folder/><span class="ws-key">{{ ws.key }}</span><span :class="['ws-state', ws.state]">{{ ws.state }}</span></div>
-            <button class="ws-name" @click.stop="open(ws.path, false)">{{ ws.name }}</button>
-            <small>{{ ws.path }}</small>
-            <div v-if="ws.active || ws.pending_questions || ws.open_tasks" class="ws-counters">
-              <span v-if="ws.running_agents">{{ ws.running_agents }} agents</span>
-              <span v-if="ws.open_tasks">{{ ws.open_tasks }} tasks</span>
-              <span v-if="ws.pending_questions">{{ ws.pending_questions }} questions</span>
-            </div>
-            <span class="ws-date">{{ new Date(ws.last_opened).toLocaleString() }}</span>
-            <button class="ws-forget" @click.stop="forgetArmed === ws.path ? forgetWorkspace(ws.id) : forgetArmed = ws.path">{{ forgetArmed === ws.path ? 'Confirm removal' : 'Remove from recent' }}</button>
-          </div>
-        </div>
-        <div v-else class="workspace-empty">
-          <Folder/>
-          <b>No workspaces yet</b>
-          <p>Choose a folder above and create your first workspace.</p>
-        </div>
-      </section>
-    </main>
-  </div>
+  <WorkspaceHome v-else-if="!store.workspace" :records="workspaceRecords" :loading="recentLoading" :error="recentError"
+    @refresh="loadRecent" @settings="store.configTab = 'profiles'; globalConfigOpen = true"/>
 
   <div v-else class="app-shell" :data-mode="session?.mode || 'build'" :data-view="activePage" @keydown.esc="closeMenu">
     <div v-if="menuOpen" class="menu-shade" @click="closeMenu"></div>
     <aside id="workspace-menu" class="sidebar" :class="{ expanded: menuOpen }">
       <button ref="menuClose" class="menu-close icon-btn" aria-label="Close navigation" @click="closeMenu"><X/></button>
-      <div class="brand"><Mark/>Conclave</div>
-      <button class="project-pill" :title="store.workspace.path" @click="switchWorkspace">
-        <Folder/><b>{{ store.workspace.project?.name }}</b><ChevronsUpDown/>
-      </button>
+      <button class="brand brand-home" type="button" title="All workspaces" aria-label="All workspaces"
+        @click="closeMenu(); switchWorkspace()"><Mark/>Conclave</button>
+      <div class="project-switcher" @focusout="onWorkspaceMenuFocusOut" @keydown="onWorkspaceMenuKeydown">
+        <button ref="projectPill" class="project-pill" type="button" :title="store.workspace.path"
+          aria-haspopup="menu" :aria-expanded="workspaceMenuOpen" aria-label="Switch workspace" @click="toggleWorkspaceMenu">
+          <Folder/><b>{{ store.workspace.project?.name }}</b><ChevronsUpDown/>
+        </button>
+        <div v-if="workspaceMenuOpen" ref="workspaceMenu" class="project-menu" role="menu" aria-label="Workspaces">
+          <span class="project-menu-head">Workspaces</span>
+          <button v-for="ws in workspaceRecords" :key="ws.id || ws.path" type="button" role="menuitem"
+            :class="['project-option', { active: ws.id === store.workspace?.id || ws.path === store.workspace?.path }]"
+            @click="switchRecentWorkspace($event, ws)">
+            <Folder/><span><b>{{ ws.name }}</b><small>{{ ws.path }}</small></span>
+            <Check v-if="ws.id === store.workspace?.id || ws.path === store.workspace?.path"/>
+          </button>
+          <div class="project-menu-foot">
+            <button type="button" role="menuitem" class="project-option" @click="openAllWorkspaces">
+              <FolderOpen/><span><b>All workspaces</b><small>Open the workspace picker</small></span>
+            </button>
+          </div>
+        </div>
+      </div>
 
       <nav class="nav" @click="closeMenu">
         <template v-for="[group, keys] in groups" :key="group">
@@ -440,7 +455,7 @@ watch(() => store.busy, busy => { if (busy) closeEffort() })
         <div class="topbar-title">
           <div class="topbar-crumb">
             <button ref="menuButton" class="menu-open icon-btn" aria-controls="workspace-menu" :aria-expanded="menuOpen" aria-label="Open navigation" @click="menuOpen = true"><Menu/></button>
-            <button class="workspace-back" :title="store.workspace.path" @click="switchWorkspace">{{ store.workspace.project?.name }}</button>
+            <span class="workspace-name" :title="store.workspace.path">{{ store.workspace.project?.name }}</span>
             <ChevronRight class="slash"/>
           </div>
           <div class="title-line" :class="{ 'has-session': store.view === 'chat' && session }">

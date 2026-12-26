@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"time"
+
+	"github.com/texhik/conclave/internal/domain"
 )
 
 type Record struct {
@@ -83,13 +85,23 @@ CREATE INDEX IF NOT EXISTS usage_records_task ON usage_records(task_id);
 }
 
 func (s *Service) Add(ctx context.Context, r Record) error {
+	return insert(ctx, s.db, r)
+}
+
+func (s *Service) AddTx(ctx context.Context, tx *sql.Tx, r Record) error {
+	return insert(ctx, tx, r)
+}
+
+func insert(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, r Record) error {
 	if r.ID == "" {
-		r.ID = time.Now().UTC().Format("20060102150405.000000000") + "-" + r.SessionID + "-" + r.Model
+		r.ID = domain.NewID("usage")
 	}
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO usage_records(id,session_id,task_id,attempt_id,agent_id,provider,model,source,input_tokens,output_tokens,cached_tokens,reasoning_tokens,requests,last_context,context_window,created_at)
+	_, err := db.ExecContext(ctx, `INSERT INTO usage_records(id,session_id,task_id,attempt_id,agent_id,provider,model,source,input_tokens,output_tokens,cached_tokens,reasoning_tokens,requests,last_context,context_window,created_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.SessionID, r.TaskID, r.AttemptID, r.AgentID, r.Provider, r.Model, r.Source,
 		r.InputTokens, r.OutputTokens, r.CachedTokens, r.ReasoningTokens, r.Requests,

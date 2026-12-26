@@ -2,13 +2,43 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+func validateBaseURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("enter an http(s) URL")
+	}
+	return nil
+}
+
+func cleanStringMap(in map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range in {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 // UpsertProvider writes a provider definition into the project config without
 // touching the global config or other project settings.
@@ -175,6 +205,13 @@ func UpsertGlobalProvider(name string, p Provider) error {
 	if name == "" {
 		return fmt.Errorf("provider name is required")
 	}
+	if strings.ContainsAny(name, "/ \t\r\n") {
+		return fmt.Errorf("provider name cannot contain spaces or slashes")
+	}
+	if err := validateBaseURL(p.BaseURL); err != nil {
+		return fmt.Errorf("provider base URL: %w", err)
+	}
+	p.BaseURL = strings.TrimSpace(p.BaseURL)
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
@@ -212,9 +249,9 @@ func UpsertGlobalModel(provider, model string, m Model) error {
 		return err
 	}
 	providers := ensureMap(doc, "providers")
-	entry := map[string]any{}
-	if old, ok := providers[provider].(map[string]any); ok {
-		entry = old
+	entry, ok := providers[provider].(map[string]any)
+	if !ok {
+		return fmt.Errorf("provider %q not found", provider)
 	}
 	models := ensureMap(entry, "models")
 	models[model] = map[string]any{
@@ -358,8 +395,9 @@ func DeleteGlobalModel(provider, model string) error {
 	return writeGlobalDoc(doc, path)
 }
 
-// LoadGlobalOnly loads just ~/.config/conclave/config.yaml.
-func LoadGlobalOnly() (*Config, error) {
+// LoadGlobalRaw loads the global config without expanding environment
+// placeholders, so editing settings never writes expanded secrets back.
+func LoadGlobalRaw() (*Config, error) {
 	cfg := Default()
 	b, err := os.ReadFile(GlobalPath())
 	if err != nil {
@@ -372,8 +410,17 @@ func LoadGlobalOnly() (*Config, error) {
 		return nil, err
 	}
 	cfg.Path = GlobalPath()
-	cfg.expandEnv()
 	return &cfg, nil
+}
+
+// LoadGlobalOnly loads just ~/.config/conclave/config.yaml.
+func LoadGlobalOnly() (*Config, error) {
+	cfg, err := LoadGlobalRaw()
+	if err != nil {
+		return nil, err
+	}
+	cfg.expandEnv()
+	return cfg, nil
 }
 
 func MaskKey(key string) string {
@@ -501,6 +548,22 @@ func UpsertGlobalProfile(name string, profile Profile) error {
 }
 
 func DeleteGlobalProfile(name string) error {
+	// The default profile is the fallback when a workspace profile is missing.
+	// Keep it in place so deleting another profile cannot break workspaces.
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("profile name is required")
+	}
+	cfg, err := LoadGlobalOnly()
+	if err != nil {
+		return err
+	}
+	if _, ok := cfg.Profiles[name]; !ok {
+		return fmt.Errorf("profile %q not found", name)
+	}
+	if name == cfg.DefaultProfile {
+		return fmt.Errorf("profile %q is the default and cannot be deleted; set another default profile first", name)
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
@@ -515,33 +578,51 @@ func UpsertGlobalMCP(name string, srv MCPServer) error {
 	if name == "" {
 		return fmt.Errorf("MCP server name is required")
 	}
+	typ := strings.ToLower(strings.TrimSpace(srv.Type))
+	switch typ {
+	case "", "stdio", "local":
+		typ = "stdio"
+	case "http", "remote", "sse":
+		typ = "http"
+	default:
+		return fmt.Errorf("MCP transport %q must be stdio or http", srv.Type)
+	}
+	// Rebuild the entry instead of editing the old map so switching transports
+	// or clearing headers/environment removes stale fields.
+	entry := map[string]any{"type": typ}
+	switch typ {
+	case "stdio":
+		command := make([]string, 0, len(srv.Command))
+		for _, arg := range srv.Command {
+			if strings.TrimSpace(arg) != "" {
+				command = append(command, arg)
+			}
+		}
+		if len(command) == 0 {
+			return fmt.Errorf("command is required for a stdio MCP server")
+		}
+		entry["command"] = command
+	case "http":
+		rawURL := strings.TrimSpace(srv.URL)
+		if err := validateBaseURL(rawURL); err != nil {
+			return fmt.Errorf("MCP server URL: %w", err)
+		}
+		entry["url"] = rawURL
+	}
+	if headers := cleanStringMap(srv.Headers); len(headers) > 0 {
+		entry["headers"] = headers
+	}
+	if env := cleanStringMap(srv.Env); len(env) > 0 {
+		entry["environment"] = env
+	}
+	if srv.Enabled != nil {
+		entry["enabled"] = *srv.Enabled
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
 	}
 	servers := ensureMap(doc, "mcp")
-	entry := map[string]any{}
-	if old, ok := servers[name].(map[string]any); ok {
-		entry = old
-	}
-	if srv.Type != "" {
-		entry["type"] = srv.Type
-	}
-	if len(srv.Command) > 0 {
-		entry["command"] = srv.Command
-	}
-	if srv.URL != "" {
-		entry["url"] = srv.URL
-	}
-	if len(srv.Headers) > 0 {
-		entry["headers"] = srv.Headers
-	}
-	if len(srv.Env) > 0 {
-		entry["environment"] = srv.Env
-	}
-	if srv.Enabled != nil {
-		entry["enabled"] = *srv.Enabled
-	}
 	servers[name] = entry
 	return writeGlobalDoc(doc, path)
 }
@@ -557,23 +638,52 @@ func DeleteGlobalMCP(name string) error {
 }
 
 func SetGlobalSearch(s SearchConfig) error {
+	provider := strings.ToLower(strings.TrimSpace(s.Provider))
+	switch provider {
+	case "tavily", "brave", "searxng", "exa":
+	case "":
+		return fmt.Errorf("search provider is required")
+	default:
+		return fmt.Errorf("unknown search provider %q", s.Provider)
+	}
+	baseURL := strings.TrimSpace(s.BaseURL)
+	if provider == "searxng" {
+		if err := validateBaseURL(baseURL); err != nil {
+			return fmt.Errorf("SearXNG base URL: %w", err)
+		}
+	}
+	maxResults := s.MaxResults
+	if maxResults <= 0 {
+		maxResults = 5
+	}
+	if maxResults > 20 {
+		return fmt.Errorf("max results must be between 1 and 20")
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
 	}
 	entry := ensureMap(doc, "search")
-	if s.Provider != "" {
-		entry["provider"] = s.Provider
+	entry["provider"] = provider
+	if strings.TrimSpace(s.APIKey) != "" {
+		entry["api_key"] = strings.TrimSpace(s.APIKey)
 	}
-	if s.APIKey != "" {
-		entry["api_key"] = s.APIKey
+	if provider == "searxng" {
+		entry["base_url"] = baseURL
+	} else {
+		delete(entry, "base_url")
 	}
-	if s.BaseURL != "" {
-		entry["base_url"] = s.BaseURL
+	entry["max_results"] = maxResults
+	return writeGlobalDoc(doc, path)
+}
+
+func ClearGlobalSearchKey() error {
+	doc, path, err := readGlobalDoc()
+	if err != nil {
+		return err
 	}
-	if s.MaxResults > 0 {
-		entry["max_results"] = s.MaxResults
-	}
+	entry := ensureMap(doc, "search")
+	delete(entry, "api_key")
 	return writeGlobalDoc(doc, path)
 }
 
@@ -617,6 +727,14 @@ func SetGlobalServerAddress(address string) error {
 	address = strings.TrimSpace(address)
 	if address == "" {
 		return fmt.Errorf("listen address is required")
+	}
+	_, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("listen address must be HOST:PORT, for example 127.0.0.1:8787")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("listen port must be between 1 and 65535")
 	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {

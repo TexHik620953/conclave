@@ -2,11 +2,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -151,6 +152,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 			CreatedAt: time.Now(), UpdatedAt: time.Now(),
 		}
 	}
+	original := *sess
 	if sess.Mode == domain.ModePlan {
 		sess.Mode = domain.ModeBuild
 		sess.PlanOnly = true
@@ -172,9 +174,12 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 	repairSession(sess)
 	// The team service loads its initial transcript from storage. Save repaired
 	// messages before creating it, while leaving empty startup drafts unsaved.
-	if err := a.persist(ctx); err != nil {
-		st.Close()
-		return nil, err
+	if original.Mode != sess.Mode || original.Model != sess.Model || original.Effort != sess.Effort ||
+		len(original.Messages) != len(sess.Messages) || len(original.ConclaveMessages) != len(sess.ConclaveMessages) {
+		if err := a.persist(ctx); err != nil {
+			st.Close()
+			return nil, err
+		}
 	}
 	a.ensureConclave()
 	_ = tr.RefreshAllDependencyBlockers(context.Background())
@@ -418,21 +423,25 @@ func (a *App) RenameSession(ctx context.Context, id, title string) error {
 	if title == "" {
 		return fmt.Errorf("session title is required")
 	}
-	if len(title) > 120 {
-		title = title[:120]
+	if chars := []rune(title); len(chars) > 120 {
+		title = string(chars[:120])
 	}
 	a.mu.Lock()
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		a.mu.Unlock()
 		return fmt.Errorf("cannot rename a session while an agent or Conclave run is active")
 	}
+	defer a.mu.Unlock()
 	if a.session != nil && a.session.ID == id {
+		previous := a.session.Title
 		a.session.Title = title
-		defer a.mu.Unlock()
 		// A draft is not written to the store until it has messages.
-		return a.persist(ctx)
+		if err := a.persist(ctx); err != nil {
+			a.session.Title = previous
+			return err
+		}
+		return nil
 	}
-	a.mu.Unlock()
 	sess, err := a.store.LoadSession(ctx, id)
 	if err != nil {
 		return err
@@ -578,35 +587,69 @@ func (a *App) Send(ctx context.Context, text string) error {
 }
 
 func (a *App) SendTo(ctx context.Context, text, id string, mode domain.Mode) error {
-	return a.send(ctx, text, true, id, mode)
+	return a.send(ctx, text, ConversationRef{ID: id, Mode: mode}, nil)
 }
 
-func (a *App) send(ctx context.Context, text string, appendUser bool, id string, mode domain.Mode) error {
+// ConversationRef guards actions issued from a tab that may no longer own
+// the active conversation. An empty reference targets the current one.
+type ConversationRef struct {
+	ID          string
+	Mode        domain.Mode
+	PlanOnly    *bool
+	LastMessage *string
+}
+
+func (ref ConversationRef) Check(s *domain.Session) error {
+	if (ref.ID != "" && s.ID != ref.ID) || (ref.Mode != "" && s.Mode != ref.Mode) {
+		return fmt.Errorf("active conversation changed; reopen your conversation before continuing")
+	}
+	if ref.PlanOnly != nil && s.PlanOnly != *ref.PlanOnly {
+		return fmt.Errorf("Plan/Act setting changed; check the current mode before continuing")
+	}
+	if ref.LastMessage != nil && s.Mode == domain.ModeBuild {
+		last := ""
+		if n := len(s.Messages); n != 0 {
+			last = s.Messages[n-1].ID
+		}
+		if last != *ref.LastMessage {
+			return fmt.Errorf("conversation was updated elsewhere; reload before continuing")
+		}
+	}
+	return nil
+}
+
+func (a *App) CheckConversation(ref ConversationRef) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return ref.Check(a.session)
+}
+
+func (a *App) SendFor(ctx context.Context, text string, ref ConversationRef) error {
+	return a.send(ctx, text, ref, nil)
+}
+
+func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry *int) error {
 	text = strings.TrimSpace(text)
-	if appendUser && text == "" {
+	if retry == nil && text == "" {
 		return nil
 	}
 	a.mu.Lock()
-	if (id != "" && a.session.ID != id) || (mode != "" && a.session.Mode != mode) {
+	if err := ref.Check(a.session); err != nil {
 		a.mu.Unlock()
-		return fmt.Errorf("active conversation changed; reopen your conversation before sending")
+		return err
 	}
 	if a.busy {
 		a.mu.Unlock()
 		return fmt.Errorf("agent is busy")
 	}
 	if a.session.Mode == domain.ModeConclave {
-		if !appendUser {
-			a.mu.Unlock()
-			return fmt.Errorf("team history regeneration requires an index")
-		}
 		a.ensureConclave()
 		svc := a.concl
 		if svc.Busy() {
 			a.mu.Unlock()
 			return fmt.Errorf("team is busy")
 		}
-		if a.session.Title == "" || a.session.Title == "New session" {
+		if retry == nil && (a.session.Title == "" || a.session.Title == "New session") {
 			a.session.Title = shortTitle(text)
 		}
 		a.busy = true
@@ -615,7 +658,12 @@ func (a *App) send(ctx context.Context, text string, appendUser bool, id string,
 			draft = cloneSession(a.session)
 		}
 		a.mu.Unlock()
-		err := svc.SendWithDraft(ctx, text, draft)
+		var err error
+		if retry != nil {
+			err = svc.RegenerateAt(ctx, *retry)
+		} else {
+			err = svc.SendWithDraft(ctx, text, draft)
+		}
 		msgs := svc.Messages()
 		a.mu.Lock()
 		a.session.ConclaveMessages = msgs
@@ -624,11 +672,22 @@ func (a *App) send(ctx context.Context, text string, appendUser bool, id string,
 		a.mu.Unlock()
 		return err
 	}
-	a.busy = true
-	sess := a.session
+	// Regeneration is speculative. Keep the saved answer until a complete
+	// replacement is available, even if the request is cancelled midway.
+	sess := cloneSession(a.session)
+	replacing := false
+	if retry != nil {
+		keep, err := retryPrefix(sess.Messages, *retry)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		replacing = keep < len(sess.Messages)
+		sess.Messages = sess.Messages[:keep]
+	}
 	sess.Cancelled = false
 	sess.Truncated = false
-	if appendUser {
+	if retry == nil {
 		sess.Messages = append(sess.Messages, domain.Message{
 			ID: domain.NewID("msg"), Role: domain.RoleUser, Content: text, CreatedAt: time.Now(),
 		})
@@ -636,21 +695,27 @@ func (a *App) send(ctx context.Context, text string, appendUser bool, id string,
 			sess.Title = shortTitle(text)
 		}
 	}
-	history := append([]domain.Message(nil), sess.Messages...)
-	mode = sess.Mode
+	sess.UpdatedAt = time.Now()
+	a.busy = true
+	if !replacing {
+		a.session = cloneSession(sess)
+	}
+	mode := sess.Mode
 	planOnly := sess.PlanOnly
 	modelRef := sess.Model
 	effort := sess.Effort
 	a.mu.Unlock()
-	if appendUser {
-		_ = a.store.SaveSession(context.Background(), sess)
-	}
 	defer func() {
 		a.mu.Lock()
 		a.busy = false
 		a.mu.Unlock()
 	}()
 
+	if !replacing {
+		if err := a.store.SaveSession(context.Background(), sess); err != nil {
+			return fmt.Errorf("prompt not saved; fix storage and retry before leaving this chat: %w", err)
+		}
+	}
 	client, model, err := a.clientUnlocked(modelRef)
 	if err != nil {
 		return err
@@ -679,34 +744,47 @@ func (a *App) send(ctx context.Context, text string, appendUser bool, id string,
 		reg.Add(questions.AskTool{Svc: a.questions})
 	}
 	system := prompt.Build(a.cfg, a.profile, agentMode, a.cwd, extraPrompt)
-	rt := agent.New(agent.Config{
+	cfg := agent.Config{
 		AgentID: "main", SessionID: sess.ID, Model: model, Client: client,
-		System: system, Effort: effort, Cwd: a.cwd, Mode: mode, Tools: reg,
+		System: system, Effort: effort, Cwd: a.cwd, Mode: agentMode, Tools: reg,
 		Events:      a.bus,
-		Permissions: tools.Env{Cwd: a.cwd, Mode: mode, Permissions: a.cfg.Permissions},
-	})
-	res, err := rt.Run(ctx, history)
-	a.mu.Lock()
-	sess.Messages = append(sess.Messages, res.Messages...)
-	sess.Usage.Add(res.Usage)
-	for _, rec := range res.Records {
-		sess.Ledger.Add(rec)
-		if a.usage != nil {
-			_ = a.usage.Add(context.Background(), usage.Record{
-				SessionID: sess.ID, AgentID: rec.AgentID, Provider: rec.Provider, Model: rec.Model,
-				Source: "chat", InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
-				CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
-				Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
-			})
+		Permissions: tools.Env{Cwd: a.cwd, Mode: agentMode, Permissions: a.cfg.Permissions},
+	}
+	if !replacing {
+		// Commit complete tool batches, never individual deltas or half a
+		// call/result pair. A restart can then resume after completed work.
+		cfg.AfterTools = func(added []domain.Message) error {
+			checkpoint := *sess
+			checkpoint.Messages = append(slices.Clip(sess.Messages), added...)
+			checkpoint.UpdatedAt = time.Now()
+			if err := a.store.SaveSession(context.Background(), &checkpoint); err != nil {
+				return fmt.Errorf("save tool results: %w", err)
+			}
+			a.mu.Lock()
+			a.session = cloneSession(&checkpoint)
+			a.mu.Unlock()
+			return nil
 		}
 	}
+	rt := agent.New(cfg)
+	res, err := rt.Run(ctx, sess.Messages)
+	if err == nil && (len(res.Messages) == 0 || strings.TrimSpace(res.Messages[len(res.Messages)-1].Content) == "") {
+		err = fmt.Errorf("model returned an empty answer")
+	}
+	if replacing && err != nil {
+		a.mu.Lock()
+		sess = cloneSession(a.session)
+		a.mu.Unlock()
+	} else {
+		sess.Messages = append(sess.Messages, res.Messages...)
+		sess.Cancelled = errors.Is(err, context.Canceled)
+	}
+	sess.Usage.Add(res.Usage)
 	if res.LastPromptTokens > 0 {
 		sess.ContextTokens = res.LastPromptTokens
 	}
 	sess.UpdatedAt = time.Now()
-	a.mu.Unlock()
 	if errors.Is(err, context.Canceled) {
-		sess.Cancelled = true
 		if a.questions != nil {
 			// Interactive question sets belong to this turn; a cancelled turn leaves nobody to answer them.
 			if sets, listErr := a.questions.List(context.Background(), ""); listErr == nil {
@@ -718,14 +796,51 @@ func (a *App) send(ctx context.Context, text string, appendUser bool, id string,
 			}
 		}
 	}
-	if saveErr := a.store.SaveSession(context.Background(), sess); saveErr != nil && err == nil {
-		err = fmt.Errorf("save response: %w", saveErr)
+	saveErr := a.saveChatResult(sess, "chat", res.Records)
+	if saveErr == nil || !replacing {
+		a.mu.Lock()
+		a.session = sess
+		a.mu.Unlock()
+	}
+	if saveErr != nil {
+		err = errors.Join(err, fmt.Errorf("save response: %w", saveErr))
 	}
 	if err != nil {
 		a.bus.Publish(domain.Event{SessionID: sess.ID, Type: "session.error", Text: err.Error(), Time: time.Now()})
 		return err
 	}
 	return nil
+}
+
+// Persist the transcript, its ledger and the usage report together, even
+// when the request context was cancelled after receiving a partial answer.
+func (a *App) saveChatResult(sess *domain.Session, source string, records []domain.UsageRecord) error {
+	ctx := context.Background()
+	for _, rec := range records {
+		sess.Ledger.Add(rec)
+	}
+	if len(records) == 0 || a.usage == nil {
+		return a.store.SaveSession(ctx, sess)
+	}
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.store.SaveSessionTx(ctx, tx, sess); err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if err := a.usage.AddTx(ctx, tx, usage.Record{
+			SessionID: sess.ID, AgentID: rec.AgentID, Provider: rec.Provider, Model: rec.Model,
+			Source: source, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
+			CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
+			Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
+		}); err != nil {
+			return fmt.Errorf("save usage: %w", err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *App) SetMode(mode domain.Mode) error {
@@ -751,32 +866,60 @@ func (a *App) SetMode(mode domain.Mode) error {
 }
 
 func (a *App) SetPlanOnly(v bool) error {
+	return a.SetPlanOnlyFor(v, ConversationRef{})
+}
+
+func (a *App) SetPlanOnlyFor(v bool, ref ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ref.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy {
 		return fmt.Errorf("cannot change plan mode while the agent is running")
 	}
 	if a.session.Mode == domain.ModeConclave {
 		return fmt.Errorf("the team coordinator is already read-only")
 	}
+	old := a.session.PlanOnly
 	a.session.PlanOnly = v
-	return a.persist(context.Background())
+	if err := a.persist(context.Background()); err != nil {
+		a.session.PlanOnly = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) SetModel(ref string) error {
+	return a.SetModelFor(ref, ConversationRef{})
+}
+
+func (a *App) SetModelFor(ref string, target ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := target.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		return fmt.Errorf("cannot change model while the agent is running")
 	}
 	if _, err := a.cfg.ResolveModel(ref); err != nil {
 		return err
 	}
+	old := a.session.Model
 	a.session.Model = ref
-	return a.persist(context.Background())
+	if err := a.persist(context.Background()); err != nil {
+		a.session.Model = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) SetEffort(effort string) error {
+	return a.SetEffortFor(effort, ConversationRef{})
+}
+
+func (a *App) SetEffortFor(effort string, target ConversationRef) error {
 	switch effort {
 	case "low", "medium", "high", "ultra":
 	default:
@@ -784,11 +927,19 @@ func (a *App) SetEffort(effort string) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := target.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		return fmt.Errorf("cannot change effort while the agent is running")
 	}
+	old := a.session.Effort
 	a.session.Effort = effort
-	return a.persist(context.Background())
+	if err := a.persist(context.Background()); err != nil {
+		a.session.Effort = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) Chdir(path string) error {
@@ -908,7 +1059,15 @@ func (a *App) persist(ctx context.Context) error {
 }
 
 func (a *App) Revert(ctx context.Context, keep int) error {
+	return a.RevertFor(ctx, keep, ConversationRef{})
+}
+
+func (a *App) RevertFor(ctx context.Context, keep int, ref ConversationRef) error {
 	a.mu.Lock()
+	if err := ref.Check(a.session); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	if a.busy {
 		a.mu.Unlock()
 		return fmt.Errorf("cannot revert while the agent is running")
@@ -922,39 +1081,48 @@ func (a *App) Revert(ctx context.Context, keep int) error {
 		return concl.Revert(keep)
 	}
 	defer a.mu.Unlock()
-	if keep < 0 {
-		keep = 0
+	if keep < 0 || keep > len(a.session.Messages) {
+		return fmt.Errorf("invalid message index")
 	}
-	if keep > len(a.session.Messages) {
-		keep = len(a.session.Messages)
-	}
-	a.session.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
-	a.conclKey = ""
-	a.ensureConclave()
-	if len(a.session.Messages) == 0 && len(a.session.ConclaveMessages) == 0 {
+	next := *a.session
+	next.Messages = slices.Clone(next.Messages[:keep])
+	next.Cancelled = false
+	next.ContextTokens = 0
+	next.UpdatedAt = time.Now()
+	if len(next.Messages) == 0 && len(next.ConclaveMessages) == 0 {
 		// Reverting the first prompt leaves an unsaved draft again.
-		a.session.Title = "New session"
-		a.session.Truncated = false
-		a.session.Cancelled = false
-		a.session.Usage = domain.Usage{}
-		a.session.Ledger = domain.UsageLedger{}
-		a.session.ContextTokens = 0
-		a.session.UpdatedAt = time.Now()
-		return a.store.DeleteSession(ctx, a.session.ID)
+		next.Title = "New session"
+		next.Truncated = false
+		next.Usage = domain.Usage{}
+		next.Ledger = domain.UsageLedger{}
+		if err := a.store.DeleteSession(ctx, next.ID); err != nil {
+			return err
+		}
+	} else {
+		next.Truncated = true
+		if err := a.store.SaveSession(ctx, &next); err != nil {
+			return err
+		}
 	}
-	a.session.Truncated = true
-	a.session.UpdatedAt = time.Now()
-	return a.store.SaveSession(ctx, a.session)
+	a.session = &next
+	return nil
 }
 
 func (a *App) Fork(ctx context.Context, keep int) error {
+	return a.ForkFor(ctx, keep, ConversationRef{})
+}
+
+func (a *App) ForkFor(ctx context.Context, keep int, ref ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ref.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		return fmt.Errorf("cannot fork while an agent is running")
 	}
-	if keep < 0 {
-		keep = 0
+	if keep <= 0 {
+		return fmt.Errorf("select a message to fork")
 	}
 	now := time.Now()
 	fork := &domain.Session{
@@ -971,7 +1139,11 @@ func (a *App) Fork(ctx context.Context, keep int) error {
 		fork.ConclaveMessages = append([]domain.Message(nil), a.session.ConclaveMessages[:keep]...)
 	} else {
 		if keep > len(a.session.Messages) {
-			keep = len(a.session.Messages)
+			return fmt.Errorf("invalid message index")
+		}
+		// If a visible answer also called tools, include their paired results.
+		for keep < len(a.session.Messages) && a.session.Messages[keep].Role == domain.RoleTool {
+			keep++
 		}
 		fork.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
 	}
@@ -985,7 +1157,11 @@ func (a *App) Fork(ctx context.Context, keep int) error {
 }
 
 func (a *App) Continue(ctx context.Context) error {
-	return a.Send(ctx, "Continue from where you left off. Do not restart or repeat completed work. Inspect current progress and proceed with the remaining work.")
+	return a.ContinueFor(ctx, ConversationRef{})
+}
+
+func (a *App) ContinueFor(ctx context.Context, ref ConversationRef) error {
+	return a.send(ctx, "Continue from where you left off. Do not restart or repeat completed work. Inspect current progress and proceed with the remaining work.", ref, nil)
 }
 
 func (a *App) Regenerate(ctx context.Context) error {
@@ -993,58 +1169,37 @@ func (a *App) Regenerate(ctx context.Context) error {
 }
 
 func (a *App) RegenerateAt(ctx context.Context, index int) error {
-	a.mu.Lock()
-	if a.busy {
-		a.mu.Unlock()
-		return fmt.Errorf("agent is busy")
-	}
-	if a.session.Mode == domain.ModeConclave {
-		a.mu.Unlock()
-		return a.Conclave().RegenerateAt(ctx, index)
-	}
-	msgs := a.session.Messages
+	return a.RegenerateFor(ctx, index, ConversationRef{})
+}
+
+func (a *App) RegenerateFor(ctx context.Context, index int, ref ConversationRef) error {
+	return a.send(ctx, "", ref, &index)
+}
+
+func retryPrefix(msgs []domain.Message, index int) (int, error) {
 	if index < 0 {
-		// Retry the current turn. If the assistant response was lost in a
-		// crash, keep the user message and run the model again from there.
-		lastUser := -1
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == domain.RoleUser {
-				lastUser = i
-				break
-			}
-		}
-		if lastUser >= 0 {
-			for i := len(msgs) - 1; i > lastUser; i-- {
-				if msgs[i].Role == domain.RoleAssistant {
-					index = i
-					break
-				}
-			}
-			if index < 0 {
-				index = len(msgs)
-			}
-		} else {
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Role == domain.RoleAssistant {
-					index = i
-					break
-				}
-			}
+		// A completed tool batch must not be executed again on retry.
+		index = len(msgs)
+		if index > 0 && msgs[index-1].Role == domain.RoleAssistant {
+			index--
 		}
 	}
-	if index < 0 || index > len(msgs) || (index < len(msgs) && msgs[index].Role != domain.RoleAssistant) {
-		a.mu.Unlock()
-		return fmt.Errorf("no assistant message to regenerate")
+	if index <= 0 || index > len(msgs) || (index < len(msgs) && (msgs[index].Role != domain.RoleAssistant || len(msgs[index].ToolCalls) != 0)) {
+		return 0, fmt.Errorf("no assistant message to regenerate")
 	}
-	a.session.Messages = append([]domain.Message(nil), msgs[:index]...)
-	a.session.UpdatedAt = time.Now()
-	_ = a.store.SaveSession(ctx, a.session)
-	a.mu.Unlock()
-	return a.send(ctx, "", false, "", "")
+	return index, nil
 }
 
 func (a *App) Compact(ctx context.Context) error {
+	return a.CompactFor(ctx, ConversationRef{})
+}
+
+func (a *App) CompactFor(ctx context.Context, ref ConversationRef) error {
 	a.mu.Lock()
+	if err := ref.Check(a.session); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		a.mu.Unlock()
 		return fmt.Errorf("cannot compact while the agent or Conclave run is active")
@@ -1058,8 +1213,8 @@ func (a *App) Compact(ctx context.Context) error {
 		return fmt.Errorf("not enough conversation to compact (need at least 4 messages)")
 	}
 	modelRef := a.session.Model
-	history := append([]domain.Message(nil), a.session.Messages...)
-	sess := a.session
+	sess := cloneSession(a.session)
+	history := sess.Messages
 	a.busy = true
 	a.mu.Unlock()
 	defer func() {
@@ -1077,26 +1232,22 @@ func (a *App) Compact(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(res.Content) == "" {
+		return fmt.Errorf("empty summary; conversation left unchanged")
+	}
 	summary := domain.Message{
 		ID: domain.NewID("msg"), Role: domain.RoleAssistant, CreatedAt: time.Now(),
 		Content: "Conversation summary:\n\n" + res.Content,
 	}
-	a.mu.Lock()
 	sess.Messages = []domain.Message{summary}
+	sess.UpdatedAt = time.Now()
+	sess.Truncated, sess.Cancelled = false, false
 	sess.Usage.Add(res.Usage)
-	sess.Ledger.Add(domain.UsageRecord{
+	record := domain.UsageRecord{
 		Provider: model.Provider, Model: model.ID, AgentID: "compact",
 		InputTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
 		CachedTokens: res.Usage.CachedTokens, ReasoningTokens: res.Usage.ReasoningTokens,
 		Requests: res.Usage.Requests, LastContext: res.Usage.PromptTokens, ContextWindow: model.Context,
-	})
-	if a.usage != nil {
-		_ = a.usage.Add(context.Background(), usage.Record{
-			SessionID: sess.ID, AgentID: "compact", Provider: model.Provider, Model: model.ID, Source: "compact",
-			InputTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
-			CachedTokens: res.Usage.CachedTokens, ReasoningTokens: res.Usage.ReasoningTokens,
-			Requests: res.Usage.Requests, LastContext: res.Usage.PromptTokens, ContextWindow: model.Context,
-		})
 	}
 	// The meter reflects the new history size, not the size of the
 	// summarisation prompt (or the model's hidden reasoning tokens).
@@ -1105,8 +1256,13 @@ func (a *App) Compact(ctx context.Context) error {
 		contextTokens = 1
 	}
 	sess.ContextTokens = contextTokens
+	if err := a.saveChatResult(sess, "compact", []domain.UsageRecord{record}); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.session = sess
 	a.mu.Unlock()
-	return a.store.SaveSession(context.Background(), sess)
+	return nil
 }
 
 func (a *App) Queue() *board.Runner {
@@ -1313,8 +1469,18 @@ func cloneSession(s *domain.Session) *domain.Session {
 	if s == nil {
 		return nil
 	}
-	b, _ := json.Marshal(s)
-	var out domain.Session
-	_ = json.Unmarshal(b, &out)
+	out := *s
+	out.Messages = cloneMessages(s.Messages)
+	out.ConclaveMessages = cloneMessages(s.ConclaveMessages)
+	out.Ledger.ByModel = maps.Clone(s.Ledger.ByModel)
+	out.Ledger.ByAgent = maps.Clone(s.Ledger.ByAgent)
 	return &out
+}
+
+func cloneMessages(messages []domain.Message) []domain.Message {
+	out := slices.Clone(messages)
+	for i := range out {
+		out[i].ToolCalls = slices.Clone(out[i].ToolCalls)
+	}
+	return out
 }

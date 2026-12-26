@@ -14,7 +14,7 @@ export const store = reactive({
   board: { tasks: [], project: null, queue: { running: false, active: 0 } },
   conclave: null,
   view: 'chat',
-  configTab: 'providers',
+  configTab: 'profiles',
   openTaskId: '',
   openQuestionId: '',
   chat: [],
@@ -101,6 +101,8 @@ export function applyPayload(payload, resetChat = true) {
     store.pendingQuestion = null
     resetChat = true
   }
+  if (!payload.state?.busy && payload.state?.session?.mode === 'build' &&
+      store.state?.session?.messages?.at(-1)?.id !== payload.state.session.messages?.at(-1)?.id) resetChat = true
   store.workspace = payload.workspace
   store.state = payload.state
   store.models = payload.models || []
@@ -120,12 +122,13 @@ export function applyPayload(payload, resetChat = true) {
   if (store.busy && !store.requestStartedAt) store.requestStartedAt = Date.now()
 }
 
-export async function openWorkspace(path, create) {
+export async function openWorkspace(path, create, view = 'chat') {
   const version = ++workspaceVersion
   const payload = await api.openWorkspace(path, create)
   if (version !== workspaceVersion) return
   closeWorkspace()
   store.workspace = payload.workspace
+  store.view = view
   applyPayload(payload, true)
   let opened = false
   store._disconnect = connectEvents(store.workspace.id, handleEvent, connected => {
@@ -178,7 +181,8 @@ export async function refreshBoard() {
 }
 
 export async function sendMessage(text) {
-  if (!text.trim() || store.busy || store.compacting) return false
+  if (!store.workspace || !text.trim() || store.busy || store.compacting) return false
+  stateVersion++
   store.busy = true
   store.phase = 'waiting for model…'
   store.lastError = ''
@@ -188,12 +192,13 @@ export async function sendMessage(text) {
   const pending = { kind: 'user', content: text }
   store.chat.push(pending)
   const version = workspaceVersion
-  try { await api.send(store.workspace.id, text, store.state?.session) }
+  try { await api.send(store.workspace.id, text, store.state?.session); return true }
   catch (e) {
-    if (version !== workspaceVersion) return
+    if (version !== workspaceVersion) return false
     const index = store.chat.indexOf(pending)
     if (index >= 0) store.chat.splice(index, 1)
-    clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message
+    clearWatchdog(); store.busy = false; store.phase = ''
+    toast(e.message, 'error')
     await refreshState(true).catch(() => {})
     return false
   }
@@ -216,6 +221,8 @@ function isCancellation(text = '') {
 }
 
 function handleEvent(ev) {
+  if (ev.session_id && ev.session_id !== store.state?.session?.id &&
+      /^(assistant\.|tool[s]?\.|agent\.|usage\.updated|session\.error)/.test(ev.type)) return
   if (!ev.agent_id && ev.type?.startsWith('assistant.')) ev.agent_id = 'main'
   store.lastEventAt = Date.now()
   if (store.busy) armWatchdog()
@@ -290,8 +297,9 @@ function handleEvent(ev) {
       if (ev.agent_id === 'master' || ev.agent_id === 'master-review') refreshState(true).catch(() => {})
       break
     case 'workspace.finished':
+      if (ev.session_id && ev.session_id !== store.state?.session?.id) break
       store.pendingQuestion = null
-      if (ev.text && !isCancellation(ev.text)) store.lastError = ev.text
+      if (ev.text && (!isCancellation(ev.text) || ev.text.includes('save response:'))) store.lastError = ev.text
       refreshState(true).catch(() => { if (store.busy) armWatchdog() })
       break
     case 'agent.error':
@@ -360,39 +368,64 @@ export async function answerQuestion(id, answers) {
 }
 
 export async function cancelRequest() {
-  if (!store.workspace) return
+  if (!store.workspace || !store.busy || store.phase === 'Stopping…') return
+  const version = workspaceVersion
+  const previous = store.phase
   store.phase = 'Stopping…'
-  try { await api.cancel(store.workspace.id) } catch (e) { toast(e.message, 'error'); return }
-  await refreshState(true).catch(() => {})
+  try { await api.cancel(store.workspace.id, store.state.session) }
+  catch (e) {
+    if (version === workspaceVersion) {
+      if (store.busy) store.phase = previous
+      toast(e.message, 'error')
+    }
+    return
+  }
+  if (version === workspaceVersion) await refreshState(false).catch(() => {})
 }
 
 export async function continueChat() {
-  if (!store.workspace || store.busy) return
-  store.busy = true; store.phase = 'continuing…'; store.lastError = ''; store.requestStartedAt = Date.now(); armWatchdog()
-  try { await api.continueChat(store.workspace.id) }
-  catch (e) { clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message; toast(e.message, 'error') }
+  return resumeTurn(null)
 }
 
 export async function regenerate(index = -1) {
-  if (!store.workspace || store.busy) return
-  if (index < 0) {
-    let lastUser = -1
-    let lastAssistant = -1
-    store.chat.forEach((e, i) => { if (e.kind === 'user') lastUser = i; if (e.kind === 'assistant') lastAssistant = i })
-    if (lastAssistant > lastUser) store.chat = store.chat.slice(0, lastAssistant)
-  } else {
-    const i = store.chat.findIndex(e => e.messageIndex === index)
-    if (i >= 0) store.chat = store.chat.slice(0, i)
+  return resumeTurn(index)
+}
+
+async function resumeTurn(index) {
+  if (!store.workspace || store.busy || store.compacting) return
+  const version = workspaceVersion
+  const session = store.state.session
+  const previous = store.chat
+  stateVersion++
+  if (index !== null && previous.at(-1)?.kind === 'assistant') {
+    store.chat = previous.slice(0, -1)
   }
-  store.busy = true; store.phase = 'waiting for model…'; store.lastError = ''; store.requestStartedAt = Date.now(); armWatchdog()
-  try { await api.regenerate(store.workspace.id, index) }
-  catch (e) { clearWatchdog(); store.busy = false; store.phase = ''; store.lastError = e.message; toast(e.message, 'error') }
+  store.busy = true
+  store.phase = index === null ? 'continuing…' : 'waiting for model…'
+  store.lastError = ''
+  store.requestStartedAt = Date.now()
+  armWatchdog()
+  try {
+    if (index === null) await api.continueChat(store.workspace.id, session)
+    else await api.regenerate(store.workspace.id, index, session)
+  } catch (e) {
+    if (version !== workspaceVersion || store.state?.session?.id !== session.id) return
+    clearWatchdog()
+    store.chat = previous
+    store.busy = false
+    store.phase = ''
+    store.lastError = e.message
+    await refreshState(true).catch(() => {})
+  }
 }
 
 export async function revertTo(index, text = '') {
-  if (!store.workspace) return false
+  if (!store.workspace || store.busy || store.compacting) return false
+  const version = workspaceVersion
   try {
-    const payload = await api.revert(store.workspace.id, index)
+    const payload = await api.revert(store.workspace.id, index, store.state.session)
+    if (version !== workspaceVersion) return false
+    store.lastError = ''
     applyPayload(payload, true)
     const session = payload.state?.session
     if (session?.id && text) chatDrafts.set(`${store.workspace.id}:${session.id}:${session.mode}`, text)
@@ -404,21 +437,35 @@ export async function revertTo(index, text = '') {
   }
 }
 export async function forkAt(index) {
-  try { applyPayload(await api.fork(store.workspace.id, index + 1), true); toast('forked') } catch (e) { toast(e.message, 'error') }
+  if (!store.workspace || store.busy || store.compacting || !Number.isInteger(index)) return
+  const version = workspaceVersion
+  try {
+    const payload = await api.fork(store.workspace.id, index + 1, store.state.session)
+    if (version !== workspaceVersion) return
+    applyPayload(payload, true)
+    toast('Conversation forked')
+  } catch (e) { toast(e.message, 'error') }
 }
 
-export async function switchModel(model) {
-  try { applyPayload(await api.setModel(store.workspace.id, model), false); toast('model: ' + model) } catch (e) { toast(e.message, 'error') }
+async function updateChatSetting(action, value) {
+  const version = workspaceVersion
+  const session = store.state?.session
+  if (!session || store.busy || store.compacting) return false
+  try {
+    const payload = await action(store.workspace.id, value, session)
+    if (version !== workspaceVersion || store.state?.session?.id !== session.id || store.state.session.mode !== session.mode) return false
+    applyPayload(payload, false)
+    return true
+  } catch (e) {
+    if (version === workspaceVersion) toast(e.message, 'error')
+    return false
+  }
 }
+export const switchModel = model => updateChatSetting(api.setModel, model)
+export const switchEffort = effort => updateChatSetting(api.setEffort, effort)
+export const switchPlanOnly = value => updateChatSetting(api.setPlanOnly, value)
 export async function switchProfile(profile) {
   try { applyPayload(await api.setProfile(store.workspace.id, profile), false); toast('profile: ' + profile); return true } catch (e) { toast(e.message, 'error'); return false }
-}
-export async function switchEffort(effort) {
-  try { applyPayload(await api.setEffort(store.workspace.id, effort), false) } catch (e) { toast(e.message, 'error') }
-}
-export async function switchPlanOnly(value) {
-  try { applyPayload(await api.setPlanOnly(store.workspace.id, value), false); return true }
-  catch (e) { toast(e.message, 'error'); return false }
 }
 export async function newSession(mode = store.state?.session?.mode) {
   const session = store.state?.session
@@ -497,8 +544,9 @@ export async function compactSession() {
   const version = workspaceVersion
   store.compacting = true
   try {
-    const payload = await api.compact(store.workspace.id)
+    const payload = await api.compact(store.workspace.id, store.state.session)
     if (version !== workspaceVersion) return
+    store.lastError = ''
     applyPayload(payload, true)
     toast('Context compacted')
   } catch (e) {

@@ -65,3 +65,46 @@ func TestProfileTimeoutConfig(t *testing.T) {
 		t.Fatalf("timeouts = %s, %s", first, idle)
 	}
 }
+
+func TestValidateProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if _, err := Seed(dir); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := cfg.Profiles["default"]
+	if err := cfg.ValidateProfile("default", valid); err != nil {
+		t.Fatalf("seed profile rejected: %v", err)
+	}
+	missingAgent := valid
+	missingAgent.Agent.Model = ""
+	if err := cfg.ValidateProfile("x", missingAgent); err == nil {
+		t.Fatal("profile without agent model accepted")
+	}
+	missingModel := valid
+	missingModel.Agent.Model = "missing/model"
+	if err := cfg.ValidateProfile("x", missingModel); err == nil {
+		t.Fatal("profile with unknown model accepted")
+	}
+	badDuration := valid
+	badDuration.Timeouts.FirstToken = "soon"
+	if err := cfg.ValidateProfile("x", badDuration); err == nil {
+		t.Fatal("profile with invalid timeout accepted")
+	}
+	duplicate := valid
+	duplicate.Workers = append([]WorkerConfig{}, valid.Workers...)
+	duplicate.Workers[1].ID = duplicate.Workers[0].ID
+	if err := cfg.ValidateProfile("x", duplicate); err == nil {
+		t.Fatal("profile with duplicate workers accepted")
+	}
+	badComplexity := valid
+	badComplexity.Workers = append([]WorkerConfig{}, valid.Workers...)
+	badComplexity.Workers[0].Complexity = []int{0, 9}
+	if err := cfg.ValidateProfile("x", badComplexity); err == nil {
+		t.Fatal("profile with out-of-range complexity accepted")
+	}
+}

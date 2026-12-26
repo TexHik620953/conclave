@@ -26,30 +26,32 @@ import (
 )
 
 type postReq struct {
-	Title     string          `json:"title"`
-	ID        string          `json:"id"`
-	Text      string          `json:"text"`
-	Value     string          `json:"value"`
-	Mode      string          `json:"mode"`
-	Model     string          `json:"model"`
-	Effort    string          `json:"effort"`
-	TaskID    string          `json:"task_id"`
-	Status    string          `json:"status"`
-	Body      string          `json:"body"`
-	Action    string          `json:"action"`
-	Path      string          `json:"path"`
-	Create    bool            `json:"create"`
-	Provider  string          `json:"provider"`
-	Profile   string          `json:"profile"`
-	BaseURL   string          `json:"base_url"`
-	APIKey    string          `json:"api_key"`
-	Task      taskInput       `json:"task"`
-	PlanOnly  bool            `json:"plan_only"`
-	SessionID string          `json:"session_id"`
-	RunID     string          `json:"run_id"`
-	Index     int             `json:"index"`
-	SetID     string          `json:"set_id"`
-	Answers   json.RawMessage `json:"answers"`
+	LastMessage  *string         `json:"last_message_id"`
+	Title        string          `json:"title"`
+	ID           string          `json:"id"`
+	Text         string          `json:"text"`
+	Value        string          `json:"value"`
+	Mode         string          `json:"mode"`
+	Model        string          `json:"model"`
+	Effort       string          `json:"effort"`
+	TaskID       string          `json:"task_id"`
+	Status       string          `json:"status"`
+	Body         string          `json:"body"`
+	Action       string          `json:"action"`
+	Path         string          `json:"path"`
+	Create       bool            `json:"create"`
+	Provider     string          `json:"provider"`
+	Profile      string          `json:"profile"`
+	BaseURL      string          `json:"base_url"`
+	APIKey       string          `json:"api_key"`
+	Task         taskInput       `json:"task"`
+	PlanOnly     bool            `json:"plan_only"`
+	ExpectedPlan *bool           `json:"expected_plan"`
+	SessionID    string          `json:"session_id"`
+	RunID        string          `json:"run_id"`
+	Index        int             `json:"index"`
+	SetID        string          `json:"set_id"`
+	Answers      json.RawMessage `json:"answers"`
 }
 
 type taskInput struct {
@@ -80,19 +82,28 @@ func (s *Server) openWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Create bool   `json:"create"`
+		Path    string `json:"path"`
+		Create  bool   `json:"create"`
+		NewOnly bool   `json:"new_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
-	path, err := filepath.Abs(strings.TrimSpace(req.Path))
+	path, err := filepath.Abs(expandHome(strings.TrimSpace(req.Path)))
 	if err != nil || strings.TrimSpace(req.Path) == "" {
 		httpError(w, fmt.Errorf("workspace path is required"), http.StatusBadRequest)
 		return
 	}
-	if req.Create {
+	if req.Create && req.NewOnly {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			if os.IsExist(err) {
+				err = fmt.Errorf("this folder already exists; choose a different name or open it instead")
+			}
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+	} else if req.Create {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
@@ -123,6 +134,8 @@ func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 	for _, ws := range s.workspaces {
 		if ws.Path == path {
 			s.mu.Unlock()
+			p := ws.App.Tracker().Project()
+			s.registry.register(path, p.Name, p.Key)
 			return ws, nil
 		}
 	}
@@ -219,7 +232,19 @@ func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspa
 	return ws, req, true
 }
 
-func (s *Server) runWorkspaceTask(w http.ResponseWriter, ws *workspace, fn func(context.Context) error) {
+func (s *Server) postChat(w http.ResponseWriter, r *http.Request) (*workspace, postReq, app.ConversationRef, bool) {
+	ws, req, ok := s.postWorkspace(w, r)
+	ref := app.ConversationRef{ID: req.SessionID, Mode: domain.Mode(req.Mode), PlanOnly: req.ExpectedPlan, LastMessage: req.LastMessage}
+	if ok {
+		if err := ws.App.CheckConversation(ref); err != nil {
+			httpError(w, err, http.StatusConflict)
+			return nil, req, ref, false
+		}
+	}
+	return ws, req, ref, ok
+}
+
+func (s *Server) runWorkspaceTask(w http.ResponseWriter, ws *workspace, ref app.ConversationRef, fn func(context.Context) error) {
 	ws.mu.Lock()
 	if ws.cancel != nil {
 		ws.mu.Unlock()
@@ -239,7 +264,7 @@ func (s *Server) runWorkspaceTask(w http.ResponseWriter, ws *workspace, fn func(
 		}
 		ws.mu.Lock()
 		ws.cancel = nil
-		ws.App.Bus().Publish(domain.Event{Type: "workspace.finished", Text: failure, Time: time.Now()})
+		ws.App.Bus().Publish(domain.Event{Type: "workspace.finished", SessionID: ref.ID, Text: failure, Time: time.Now()})
 		ws.mu.Unlock()
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
@@ -250,7 +275,7 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -259,7 +284,7 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := ws.App.State()
-	if req.SessionID != "" && (req.SessionID != st.Session.ID || (req.Mode != "" && req.Mode != string(st.Session.Mode))) {
+	if ref.Check(st.Session) != nil {
 		httpError(w, fmt.Errorf("active conversation changed; reopen your conversation before sending"), http.StatusConflict)
 		return
 	}
@@ -268,15 +293,16 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logf("message start: workspace=%s session=%s model=%s chars=%d", ws.Path, st.Session.ID, st.Session.Model, len(req.Text))
-	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.SendTo(ctx, req.Text, st.Session.ID, st.Session.Mode) })
+	ref.ID, ref.Mode = st.Session.ID, st.Session.Mode
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.SendFor(ctx, req.Text, ref) })
 }
 
 func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.Revert(r.Context(), req.Index); err != nil {
+	if err := ws.App.RevertFor(r.Context(), req.Index, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -284,11 +310,11 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fork(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.Fork(r.Context(), req.Index); err != nil {
+	if err := ws.App.ForkFor(r.Context(), req.Index, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -296,7 +322,7 @@ func (s *Server) fork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) regenerate(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -304,11 +330,11 @@ func (s *Server) regenerate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.RegenerateAt(ctx, req.Index) })
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.RegenerateFor(ctx, req.Index, ref) })
 }
 
 func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -316,11 +342,11 @@ func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(w, ws, func(ctx context.Context) error { return ws.App.Continue(ctx) })
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.ContinueFor(ctx, ref) })
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, _, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -369,7 +395,7 @@ func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) model(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, target, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -381,7 +407,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 		}
 		ref = req.Provider + "/" + req.Value
 	}
-	if err := ws.App.SetModel(ref); err != nil {
+	if err := ws.App.SetModelFor(ref, target); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -389,11 +415,11 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) effort(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, target, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.SetEffort(req.Effort); err != nil {
+	if err := ws.App.SetEffortFor(req.Effort, target); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -401,11 +427,11 @@ func (s *Server) effort(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) planOnly(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.SetPlanOnly(req.PlanOnly); err != nil {
+	if err := ws.App.SetPlanOnlyFor(req.PlanOnly, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -474,13 +500,13 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	if err := ws.App.Compact(ctx); err != nil {
+	if err := ws.App.CompactFor(ctx, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -576,7 +602,7 @@ func (s *Server) providerModel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
-	cfg, err := config.LoadGlobalOnly()
+	cfg, err := config.LoadGlobalRaw()
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -587,7 +613,8 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 		for id, m := range p.Models {
 			models[id] = map[string]any{"context": m.Context, "max_output": m.MaxOutput, "tools": m.Capabilities.Tools, "reasoning": m.Capabilities.Reasoning, "effort": m.Capabilities.Effort}
 		}
-		providers[name] = map[string]any{"name": name, "base_url": p.BaseURL, "max_parallel": p.MaxParallel, "has_key": p.APIKey != "", "masked_key": config.MaskKey(p.APIKey), "models": models}
+		expandedKey := os.ExpandEnv(p.APIKey)
+		providers[name] = map[string]any{"name": name, "base_url": p.BaseURL, "max_parallel": p.MaxParallel, "has_key": expandedKey != "", "masked_key": config.MaskKey(expandedKey), "models": models}
 	}
 	profiles := map[string]config.Profile{}
 	for name := range cfg.Profiles {
@@ -601,18 +628,26 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 		if srv.Enabled != nil {
 			enabled = *srv.Enabled
 		}
+		typ := strings.ToLower(strings.TrimSpace(srv.Type))
+		switch typ {
+		case "http", "remote", "sse":
+			typ = "http"
+		default:
+			typ = "stdio"
+		}
 		mcpServers[name] = map[string]any{
-			"name": name, "type": srv.Type, "url": srv.URL, "command": srv.Command,
+			"name": name, "type": typ, "url": srv.URL, "command": srv.Command,
 			"headers": srv.Headers, "environment": srv.Env, "enabled": enabled,
 		}
 	}
+	searchKey := os.ExpandEnv(cfg.Search.APIKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers, "default_profile": cfg.DefaultProfile, "profiles": profiles,
 		"mcp": mcpServers,
 		"search": map[string]any{
 			"provider": cfg.Search.Provider, "base_url": cfg.Search.BaseURL,
-			"max_results": cfg.Search.MaxResults, "has_key": cfg.Search.APIKey != "",
-			"masked_key": config.MaskKey(cfg.Search.APIKey),
+			"max_results": cfg.Search.MaxResults, "has_key": searchKey != "",
+			"masked_key": config.MaskKey(searchKey),
 		},
 		"server": map[string]any{"address": cfg.Server.Address},
 	})
@@ -645,7 +680,7 @@ func (s *Server) configServer(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": []string{"listen address changes require restarting conclave serve"}})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) configMCP(w http.ResponseWriter, r *http.Request) {
@@ -680,6 +715,14 @@ func (s *Server) configMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) configSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		if err := config.ClearGlobalSearchKey(); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.reloadResult())
+		return
+	}
 	var req struct {
 		Provider   string `json:"provider"`
 		APIKey     string `json:"api_key"`
@@ -801,17 +844,9 @@ func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	refs := []string{req.Profile.Agent.Model, req.Profile.Master.Model}
-	for _, w := range req.Profile.Workers {
-		refs = append(refs, w.Model)
-	}
-	for _, ref := range refs {
-		if ref != "" {
-			if _, err := cfg.ResolveModel(ref); err != nil {
-				httpError(w, fmt.Errorf("unknown model %q in profile", ref), http.StatusBadRequest)
-				return
-			}
-		}
+	if err := cfg.ValidateProfile(req.Name, req.Profile); err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
 	}
 	if err := config.UpsertGlobalProfile(req.Name, req.Profile); err != nil {
 		httpError(w, err, http.StatusBadRequest)

@@ -16,6 +16,14 @@ async function request(path, options = {}) {
   return data
 }
 
+function chatAction(path, id, session, fields = {}) {
+  const last = session?.mode === 'build' && path !== 'cancel' ? session.messages?.at(-1)?.id || '' : undefined
+  return request('/api/' + path, {
+    method: 'POST',
+    body: JSON.stringify({ id, session_id: session?.id, mode: session?.mode, expected_plan: session?.plan_only, last_message_id: last, ...fields }),
+  })
+}
+
 export const api = {
   health: () => request('/api/health'),
   logs: () => request('/api/logs'),
@@ -35,6 +43,7 @@ export const api = {
   saveMCP: (payload) => request('/api/config/mcp', { method: 'POST', body: JSON.stringify(payload) }),
   deleteMCP: (name) => request('/api/config/mcp?name=' + encodeURIComponent(name), { method: 'DELETE' }),
   saveSearch: (payload) => request('/api/config/search', { method: 'POST', body: JSON.stringify(payload) }),
+  clearSearchKey: () => request('/api/config/search', { method: 'DELETE' }),
   saveServer: (payload) => request('/api/config/server', { method: 'POST', body: JSON.stringify(payload) }),
   deleteModel: (provider, model) => request('/api/config/model?provider=' + encodeURIComponent(provider) + '&model=' + encodeURIComponent(model), { method: 'DELETE' }),
   testProvider: (provider) => request('/api/config/test', { method: 'POST', body: JSON.stringify({ provider }) }),
@@ -42,26 +51,26 @@ export const api = {
   workspaces: () => request('/api/workspaces'),
   clearWorkspace: (id, mode) => request('/api/workspace?id=' + encodeURIComponent(id) + '&mode=' + mode, { method: 'DELETE' }),
   openWorkspace: (path, create = false) => request('/api/workspace/open', {
-    method: 'POST', body: JSON.stringify({ path, create }),
+    method: 'POST', body: JSON.stringify({ path, create, new_only: create }),
   }),
   state: (id) => request('/api/state?id=' + encodeURIComponent(id)),
-  send: (id, text, session) => request('/api/message', { method: 'POST', body: JSON.stringify({ id, text, session_id: session?.id, mode: session?.mode }) }),
-  cancel: (id) => request('/api/cancel', { method: 'POST', body: JSON.stringify({ id }) }),
-  revert: (id, index) => request('/api/chat/revert', { method: 'POST', body: JSON.stringify({ id, index }) }),
-  fork: (id, index) => request('/api/chat/fork', { method: 'POST', body: JSON.stringify({ id, index }) }),
-  regenerate: (id, index) => request('/api/chat/regenerate', { method: 'POST', body: JSON.stringify({ id, index }) }),
-  continueChat: (id) => request('/api/chat/continue', { method: 'POST', body: JSON.stringify({ id }) }),
+  send: (id, text, session) => chatAction('message', id, session, { text }),
+  cancel: (id, session) => chatAction('cancel', id, session),
+  revert: (id, index, session) => chatAction('chat/revert', id, session, { index }),
+  fork: (id, index, session) => chatAction('chat/fork', id, session, { index }),
+  regenerate: (id, index, session) => chatAction('chat/regenerate', id, session, { index }),
+  continueChat: (id, session) => chatAction('chat/continue', id, session),
   setMode: (id, mode) => request('/api/mode', { method: 'POST', body: JSON.stringify({ id, mode }) }),
-  setModel: (id, model) => request('/api/model', { method: 'POST', body: JSON.stringify({ id, model }) }),
+  setModel: (id, model, session) => chatAction('model', id, session, { model }),
   setProfile: (id, profile) => request('/api/profile', { method: 'POST', body: JSON.stringify({ id, profile }) }),
   setModelRef: (id, provider, value) => request('/api/model', { method: 'POST', body: JSON.stringify({ id, provider, value }) }),
-  setEffort: (id, effort) => request('/api/effort', { method: 'POST', body: JSON.stringify({ id, effort }) }),
-  setPlanOnly: (id, value) => request('/api/plan-only', { method: 'POST', body: JSON.stringify({ id, plan_only: value }) }),
+  setEffort: (id, effort, session) => chatAction('effort', id, session, { effort }),
+  setPlanOnly: (id, value, session) => chatAction('plan-only', id, session, { plan_only: value }),
   newSession: (id, mode, session_id) => request('/api/session/new', { method: 'POST', body: JSON.stringify({ id, mode, session_id }) }),
   openSession: (id, sessionId, mode) => request('/api/sessions/open', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId, mode }) }),
   deleteSession: (id, sessionId) => request('/api/session/delete', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId }) }),
   renameSession: (id, sessionId, title) => request('/api/session/rename', { method: 'POST', body: JSON.stringify({ id, session_id: sessionId, title }) }),
-  compact: (id) => request('/api/compact', { method: 'POST', body: JSON.stringify({ id }) }),
+  compact: (id, session) => chatAction('compact', id, session),
   providers: (id) => request('/api/providers?id=' + encodeURIComponent(id)),
   addProvider: (id, payload) => request('/api/providers', { method: 'POST', body: JSON.stringify({ id, ...payload }) }),
   providerModels: (id, provider) => request('/api/providers/models', { method: 'POST', body: JSON.stringify({ id, provider }) }),

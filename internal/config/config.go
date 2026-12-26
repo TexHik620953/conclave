@@ -404,6 +404,87 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func validEffort(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "low", "medium", "high", "ultra":
+		return true
+	}
+	return false
+}
+
+// ValidateProfile checks a profile before it is written through the web UI so
+// an invalid profile cannot leave workspaces unable to load their config.
+func (c *Config) ValidateProfile(name string, p Profile) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("profile name is required")
+	}
+	if strings.TrimSpace(p.Agent.Model) == "" {
+		return fmt.Errorf("profile %q: default chat model is required", name)
+	}
+	if _, err := c.ResolveModel(p.Agent.Model); err != nil {
+		return fmt.Errorf("profile %q: default chat model: %w", name, err)
+	}
+	if p.Master.Model != "" {
+		if _, err := c.ResolveModel(p.Master.Model); err != nil {
+			return fmt.Errorf("profile %q: coordinator model: %w", name, err)
+		}
+	}
+	if !validEffort(p.Agent.Effort) {
+		return fmt.Errorf("profile %q: agent effort must be low, medium, high or ultra", name)
+	}
+	if !validEffort(p.Master.Effort) {
+		return fmt.Errorf("profile %q: coordinator effort must be low, medium, high or ultra", name)
+	}
+	if p.Limits.MaxParallel < 0 || p.Limits.MaxIterations < 0 {
+		return fmt.Errorf("profile %q: limits cannot be negative", name)
+	}
+	if p.Agent.MaxSteps < 0 || p.Master.MaxSteps < 0 {
+		return fmt.Errorf("profile %q: max steps cannot be negative", name)
+	}
+	for label, value := range map[string]string{"first token timeout": p.Timeouts.FirstToken, "stream idle timeout": p.Timeouts.Idle} {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		d, err := time.ParseDuration(strings.TrimSpace(value))
+		if err != nil || d <= 0 {
+			return fmt.Errorf("profile %q: %s must be a positive duration such as 180s", name, label)
+		}
+	}
+	seen := map[string]bool{}
+	for i, w := range p.Workers {
+		id := strings.TrimSpace(w.ID)
+		if id == "" {
+			return fmt.Errorf("profile %q: worker %d needs a role", name, i+1)
+		}
+		if seen[id] {
+			return fmt.Errorf("profile %q: worker role %q is duplicated", name, id)
+		}
+		seen[id] = true
+		if strings.TrimSpace(w.Model) == "" {
+			return fmt.Errorf("profile %q: worker %q needs a model", name, id)
+		}
+		if _, err := c.ResolveModel(w.Model); err != nil {
+			return fmt.Errorf("profile %q: worker %q: %w", name, id, err)
+		}
+		if !validEffort(w.Effort) {
+			return fmt.Errorf("profile %q: worker %q effort must be low, medium, high or ultra", name, id)
+		}
+		if w.Instances < 0 {
+			return fmt.Errorf("profile %q: worker %q instances cannot be negative", name, id)
+		}
+		if w.MaxSteps < 0 {
+			return fmt.Errorf("profile %q: worker %q max steps cannot be negative", name, id)
+		}
+		for _, level := range w.Complexity {
+			if level < 1 || level > 5 {
+				return fmt.Errorf("profile %q: worker %q complexity must be between 1 and 5", name, id)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) Profile(name string) (Profile, error) {
 	if name == "" {
 		name = c.DefaultProfile

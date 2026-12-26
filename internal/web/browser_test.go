@@ -1,0 +1,199 @@
+package web
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/config"
+	"github.com/texhik/conclave/internal/questions"
+	"github.com/texhik/conclave/internal/tracker"
+)
+
+var browser = flag.Bool("browser", false, "run Chrome against the embedded web UI")
+
+func browserRoot(t *testing.T) (string, []string) {
+	t.Helper()
+	if !*browser {
+		t.Skip("run npm run test:browser in web")
+	}
+	root := t.TempDir()
+	browserEnv := os.Environ()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	return root, browserEnv
+}
+
+func TestWorkspaceBrowser(t *testing.T) {
+	root, browserEnv := browserRoot(t)
+	project := filepath.Join(root, "First Project")
+	if _, err := config.EnsureSeed(project); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a real blocked task without starting a model or registering a recent project.
+	a, err := app.New(t.Context(), project, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := a.Tracker().Create(t.Context(), tracker.CreateInput{
+		Title: "Check workspace links", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker",
+	}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, err := a.Questions().Create(t.Context(), questions.Set{
+		TaskID: task.ID, Title: "Choose a name",
+		Questions: []questions.Question{{ID: "name", Text: "Name?", Type: "text"}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, browserEnv, "workspaces", root, task.ID, question.ID)
+}
+
+func TestChatBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []struct{ Content string } }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) == 0 {
+			http.Error(w, "missing messages", 400)
+			return
+		}
+		n := calls.Add(1)
+		if n == 2 {
+			http.Error(w, "test provider rejected regeneration", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 4 && req.Messages[len(req.Messages)-1].Content == "stop this request" {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Partial response\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+				t.Error("stop did not cancel the provider request")
+			}
+			return
+		}
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Answer %d\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", n)
+	}))
+	defer provider.Close()
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: %s/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true, effort: true}
+      second:
+        context: 4096
+        max_output: 512
+        capabilities: {tools: true, effort: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`, provider.URL)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "chat", root)
+}
+
+func TestSettingsBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/models") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"model","context_length":8192,"top_provider":{"max_completion_tokens":1024}},{"id":"extra","context_length":4096}]}`)
+	}))
+	defer provider.Close()
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: %s/v1
+    api_key: saved-key
+    max_parallel: 4
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+    workers:
+      - id: coder
+        model: fake/model
+        effort: medium
+        complexity: [1, 2, 3]
+        instances: 2
+    limits: {max_parallel: 8, max_iterations: 6}
+mcp:
+  local:
+    type: stdio
+    command: [npx, -y, pkg]
+    environment:
+      TOKEN: ${SOME_MCP_TOKEN}
+search:
+  provider: tavily
+  api_key: search-key
+  max_results: 5
+server:
+  address: 127.0.0.1:8787
+`, provider.URL)
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "settings", root)
+}
+
+func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {
+	t.Helper()
+	s := NewServer()
+	defer func() {
+		for _, ws := range s.workspaces {
+			_ = ws.App.Close()
+		}
+		s.global.Close()
+	}()
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	cmd := exec.CommandContext(t.Context(), "node", append([]string{"../../web/e2e/" + script + ".mjs", srv.URL}, args...)...)
+	cmd.Env = browserEnv
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}

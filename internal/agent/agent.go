@@ -34,6 +34,7 @@ type Config struct {
 	Events      *event.Bus
 	OnEvent     func(domain.Event)
 	OnMessage   func(domain.Message)
+	AfterTools  func([]domain.Message) error
 }
 
 type Result struct {
@@ -166,6 +167,11 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			added = append(added, toolMsg)
 			if r.cfg.OnMessage != nil {
 				r.cfg.OnMessage(toolMsg)
+			}
+		}
+		if r.cfg.AfterTools != nil {
+			if err := r.cfg.AfterTools(added); err != nil {
+				return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
 			}
 		}
 	}

@@ -1,10 +1,46 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { api } from '../src/api.js'
-import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, newSession, openSession, refreshBoard, refreshState, revertTo, sendToTeam, store } from '../src/store.js'
+import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, newSession, openSession, refreshBoard, refreshState, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
 import { transcripts, titleOf } from '../src/conversations.js'
 
 const workspace = { id: 'ws_1' }
+test('a rejected retry restores the previous response even when refresh fails', async t => {
+  store.workspace = workspace
+  const saved = payload('build')
+  saved.state.session.messages.push({role: 'assistant', content: 'original', id: 'm2'})
+  applyPayload(saved)
+  t.mock.method(api, 'regenerate', async () => { throw Error('rejected') })
+  t.mock.method(api, 'state', async () => { throw Error('offline') })
+  await regenerate(1)
+  assert.equal(store.busy, false)
+  assert.equal(store.lastError, 'rejected')
+  assert.equal(store.chat.at(-1).content, 'original')
+  closeWorkspace()
+})
+
+test('an earlier state refresh cannot unlock a pending send', async t => {
+  store.workspace = workspace
+  applyPayload(payload('build'))
+  t.mock.method(api, 'state', async () => payload('build'))
+  t.mock.method(api, 'send', async () => {})
+  const refresh = refreshState(true)
+  await sendMessage('in flight')
+  await refresh
+  assert.equal(store.busy, true)
+  assert.equal(store.chat.at(-1).content, 'in flight')
+  closeWorkspace()
+})
+
+test('an idle refresh picks up a newer answer in the same session', () => {
+  store.workspace = workspace
+  applyPayload(payload('build'))
+  const saved = payload('build')
+  saved.state.session.messages.push({role:'assistant', content:'recovered', id:'m2'})
+  applyPayload(saved, false)
+  assert.equal(store.chat.at(-1).content, 'recovered')
+  closeWorkspace()
+})
 test('legacy history exposes both transcripts and uses type-specific draft titles', () => {
   const rows = transcripts({ id: 's1', mode: 'build', has_chat: true, has_team: true })
   assert.deepEqual(rows.map(titleOf), ['Untitled chat', 'Untitled team session'])

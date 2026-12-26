@@ -91,6 +91,147 @@ func TestMigrationRemovesProjectProviders(t *testing.T) {
 	}
 }
 
+func TestGlobalMCPStoresOnlyTransportFields(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	enabled := true
+	if err := UpsertGlobalMCP("local", MCPServer{
+		Type: "stdio", Command: []string{"npx", "-y", "@playwright/mcp@latest"},
+		Env: map[string]string{"TOKEN": "${MCP_TOKEN}"}, Enabled: &enabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadGlobalRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv := cfg.MCP["local"]; srv.Type != "stdio" || len(srv.Command) != 3 || srv.Env["TOKEN"] != "${MCP_TOKEN}" {
+		t.Fatalf("stdio server = %#v", srv)
+	}
+	if err := UpsertGlobalMCP("local", MCPServer{Type: "http", URL: "https://example.com/mcp", Enabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadGlobalRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := cfg.MCP["local"]
+	if srv.Type != "http" || srv.URL != "https://example.com/mcp" || len(srv.Command) != 0 || len(srv.Env) != 0 {
+		t.Fatalf("http server kept stale fields: %#v", srv)
+	}
+	if err := UpsertGlobalMCP("local", MCPServer{Type: "stdio", Command: []string{"node", "server.js"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = LoadGlobalRaw()
+	if srv := cfg.MCP["local"]; srv.Type != "stdio" || srv.URL != "" || len(srv.Command) != 2 {
+		t.Fatalf("stdio server kept stale url: %#v", srv)
+	}
+	if err := UpsertGlobalMCP("bad", MCPServer{Type: "stdio"}); err == nil {
+		t.Fatal("missing stdio command was accepted")
+	}
+	if err := UpsertGlobalMCP("bad", MCPServer{Type: "http", URL: "not-a-url"}); err == nil {
+		t.Fatal("invalid HTTP url was accepted")
+	}
+	if err := UpsertGlobalMCP("bad", MCPServer{Type: "socket"}); err == nil {
+		t.Fatal("unknown transport was accepted")
+	}
+	if err := DeleteGlobalMCP("local"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = LoadGlobalRaw()
+	if _, ok := cfg.MCP["local"]; ok {
+		t.Fatal("deleted MCP server still present")
+	}
+}
+
+func TestDeleteGlobalProfileGuardsDefault(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := UpsertGlobalProfile("default", Profile{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertGlobalProfile("alt", Profile{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGlobalDefaultProfile("default"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteGlobalProfile("default"); err == nil {
+		t.Fatal("default profile was deleted")
+	}
+	if err := DeleteGlobalProfile("alt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteGlobalProfile("missing"); err == nil {
+		t.Fatal("missing profile delete succeeded")
+	}
+	cfg, err := LoadGlobalOnly()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Profiles["default"]; !ok {
+		t.Fatal("default profile disappeared")
+	}
+	if _, ok := cfg.Profiles["alt"]; ok {
+		t.Fatal("alt profile still present")
+	}
+}
+
+func TestGlobalSearchAndServerValidation(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := SetGlobalSearch(SearchConfig{Provider: "tavily", APIKey: "secret", MaxResults: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "tavily", MaxResults: 7}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadGlobalRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Search.APIKey != "secret" || cfg.Search.MaxResults != 7 {
+		t.Fatalf("search = %#v", cfg.Search)
+	}
+	if err := ClearGlobalSearchKey(); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = LoadGlobalRaw()
+	if cfg.Search.APIKey != "" {
+		t.Fatalf("search key not cleared: %#v", cfg.Search)
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "searxng", MaxResults: 5}); err == nil {
+		t.Fatal("searxng without base URL was accepted")
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "searxng", BaseURL: "http://127.0.0.1:8080", MaxResults: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "brave", BaseURL: "http://ignored.example", MaxResults: 5}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = LoadGlobalRaw()
+	if cfg.Search.BaseURL != "" {
+		t.Fatalf("non-searxng provider kept base_url: %#v", cfg.Search)
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "unknown"}); err == nil {
+		t.Fatal("unknown search provider was accepted")
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "tavily", MaxResults: 21}); err == nil {
+		t.Fatal("too many results were accepted")
+	}
+	for _, invalid := range []string{"", "localhost", "localhost:abc", "localhost:99999", "::1:8787"} {
+		if err := SetGlobalServerAddress(invalid); err == nil {
+			t.Fatalf("invalid listen address %q was accepted", invalid)
+		}
+	}
+	for _, valid := range []string{"127.0.0.1:8787", ":8811", "[::1]:8765"} {
+		if err := SetGlobalServerAddress(valid); err != nil {
+			t.Fatalf("%q rejected: %v", valid, err)
+		}
+	}
+	cfg, _ = LoadGlobalRaw()
+	if cfg.Server.Address != "[::1]:8765" {
+		t.Fatalf("server address = %q", cfg.Server.Address)
+	}
+}
+
 func TestDeleteLastProviderReassignsProfiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

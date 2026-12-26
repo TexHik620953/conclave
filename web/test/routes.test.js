@@ -35,7 +35,7 @@ test('settings and home work without a project', () => {
     assert.equal(route.global, true)
     assert.equal(route.tab, configTab)
   }
-  assert.equal(parse('/settings/unknown').tab, 'providers')
+  assert.equal(parse('/settings/unknown').tab, 'profiles')
 })
 
 test('existing bookmarks still resolve', () => {
@@ -46,6 +46,33 @@ test('existing bookmarks still resolve', () => {
   assert.equal(legacy.legacy, workspace.path)
   assert.equal(legacy.session, state.session.id)
   assert.equal(legacy.mode, 'build')
+  assert.equal(parse('/workspaces/studio/conclave/ses_123').mode, 'conclave')
+  assert.equal(parse('/w/ws_123/conclave/ses_456').session, 'ses_456')
+  assert.equal(parse('/?workspace=demo&view=config&tab=profiles').tab, 'profiles')
+})
+
+test('Team has a canonical public address while the API keeps its existing mode', () => {
+  const team = { workspace, view: 'chat', state: { session: { id: 'ses_123', mode: 'conclave' } } }
+  assert.equal(routePath(team), '/workspaces/studio/team/ses_123')
+  assert.deepEqual(parse(routePath(team)), parse('/workspaces/studio/conclave/ses_123'))
+  assert.equal(parse('/workspaces/studio/team').mode, 'conclave')
+  assert.equal(parse('/workspaces/studio/chat').mode, 'build')
+  assert.equal(parse(routePath({ workspace })).mode, '')
+})
+
+test('detail URLs encode only the selected task or question, including reserved characters', () => {
+  const both = { workspace, state, openTaskId: 'А-42 #1', openQuestionId: 'user/a?b' }
+  const board = routePath({ ...both, view: 'board' })
+  const questions = routePath({ ...both, view: 'questions' })
+  assert.equal(board, '/workspaces/studio/board/' + encodeURIComponent(both.openTaskId))
+  assert.equal(questions, '/workspaces/studio/questions/user%2Fa%3Fb')
+  assert.equal(parse(board).task, both.openTaskId)
+  assert.equal(parse(board).question, '')
+  assert.equal(parse(questions).question, both.openQuestionId)
+  assert.equal(parse(questions).session, '')
+  assert.equal(routePath({ ...both, view: 'usage' }), '/workspaces/studio/usage')
+  assert.equal(routePath({ ...both, view: 'config', configTab: 'unknown' }), '/workspaces/studio/settings/profiles')
+  assert.equal(routePath({ ...both, view: 'unknown' }), '/workspaces/studio')
 })
 
 test('workspace names round trip in Unicode and bare links open chat', () => {

@@ -17,6 +17,19 @@ import (
 	"github.com/texhik/conclave/internal/questions"
 )
 
+func BenchmarkChatSnapshot(b *testing.B) {
+	s := &domain.Session{}
+	for i := 0; i < 100; i++ {
+		s.Messages = append(s.Messages, domain.Message{Role: domain.RoleAssistant, Content: strings.Repeat("x", 4096)})
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if len(cloneSession(s).Messages) != 100 {
+			b.Fatal("missing messages")
+		}
+	}
+}
+
 type fakeClient struct {
 	mu     sync.Mutex
 	calls  int
@@ -139,6 +152,192 @@ func TestChatSendPersistsMessageAndTitle(t *testing.T) {
 	}
 	if err := a.SetModel("missing/model"); err == nil {
 		t.Fatal("unknown model accepted")
+	}
+}
+
+func TestChatStorageFailure(t *testing.T) {
+	ctx := t.Context()
+	client := textReply("answer")
+	a := newChatTestApp(t, client)
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := a.store.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TRIGGER reject_prompt BEFORE INSERT ON sessions BEGIN SELECT RAISE(FAIL,'disk full'); END`)
+	if err := a.Send(ctx, "recover me"); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("save failure: %v", err)
+	}
+	if client.count() != 0 || a.State().Busy || len(a.State().Session.Messages) != 1 {
+		t.Fatal("unsaved prompt sent or lost")
+	}
+	exec(`DROP TRIGGER reject_prompt`)
+	if err := a.Regenerate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Send(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+	exec(`CREATE TRIGGER reject_change BEFORE UPDATE ON sessions BEGIN SELECT RAISE(FAIL,'disk full'); END`)
+	exec(`CREATE TRIGGER reject_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(FAIL,'disk full'); END`)
+	for _, action := range []func() error{
+		func() error { return a.Revert(ctx, 0) },
+		func() error { return a.Revert(ctx, 2) },
+		func() error { return a.SetPlanOnly(true) },
+		func() error { return a.RenameSession(ctx, a.ActiveSessionID(), "changed") },
+		func() error { return a.Compact(ctx) },
+		func() error { return a.Regenerate(ctx) },
+	} {
+		if err := action(); err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("write unexpectedly succeeded: %v", err)
+		}
+		s := a.State().Session
+		if len(s.Messages) != 4 || s.Messages[3].Content != "answer-2" || s.Title != "recover me" || s.PlanOnly || a.State().Busy {
+			t.Fatalf("failed change leaked into live chat: %+v", s)
+		}
+	}
+}
+
+func TestChatFailedReplacementSurvivesRestart(t *testing.T) {
+	ctx := t.Context()
+	client := textReply("original")
+	a := newChatTestApp(t, client)
+	if err := a.Send(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Send(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+	id := a.ActiveSessionID()
+	title := strings.Repeat("я🧪", 70)
+	if err := a.RenameSession(ctx, id, title); err != nil {
+		t.Fatal(err)
+	}
+	client.handle = func(_ context.Context, _ int, _ llm.Request, sink func(llm.Event) error) error {
+		_ = sink(llm.Event{Type: llm.EventText, Text: "partial replacement"})
+		return context.Canceled
+	}
+	if err := a.Regenerate(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	client.handle = func(_ context.Context, _ int, _ llm.Request, sink func(llm.Event) error) error {
+		return sink(llm.Event{Type: llm.EventText, Text: "  "})
+	}
+	if a.Compact(ctx) == nil || a.Regenerate(ctx) == nil {
+		t.Fatal("empty replacement accepted")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(ctx, a.cwd, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	s := reopened.State().Session
+	if s.ID != id || s.Title != strings.Repeat("я🧪", 60) || len(s.Messages) != 4 || s.Messages[3].Content != "original-2" || s.Cancelled {
+		t.Fatalf("history changed after restart: %+v", s)
+	}
+}
+
+func TestChatToolCheckpointAndRetry(t *testing.T) {
+	ctx := t.Context()
+	var a *App
+	client := &fakeClient{handle: func(_ context.Context, call int, req llm.Request, sink func(llm.Event) error) error {
+		if call == 1 {
+			for _, tool := range req.Tools {
+				if tool.Name == "write_file" || tool.Name == "edit_file" || tool.Name == "shell" {
+					t.Fatalf("mutating tool in Plan: %s", tool.Name)
+				}
+			}
+			return sink(llm.Event{Type: llm.EventTool, ToolCall: domain.ToolCall{ID: "ls", Name: "list_dir", Arguments: `{"path":"."}`}})
+		}
+		saved, err := a.store.LoadSession(ctx, a.ActiveSessionID())
+		if err != nil || len(saved.Messages) != 3 || saved.Messages[2].ToolCallID != "ls" {
+			t.Fatalf("missing checkpoint: %+v %v", saved, err)
+		}
+		if req.Messages[len(req.Messages)-1].Role != domain.RoleTool {
+			t.Fatal("tool result lost on retry")
+		}
+		if call == 2 {
+			return errors.New("connection lost")
+		}
+		return sink(llm.Event{Type: llm.EventText, Text: "recovered"})
+	}}
+	a = newChatTestApp(t, client)
+	if err := a.SetPlanOnly(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Send(ctx, "inspect"); err == nil {
+		t.Fatal("expected disconnect")
+	}
+	snapshot := a.State().Session
+	snapshot.Messages[1].ToolCalls[0].Name = "changed"
+	if a.State().Session.Messages[1].ToolCalls[0].Name != "list_dir" {
+		t.Fatal("shared tool call")
+	}
+	if err := a.Regenerate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if client.count() != 3 || len(a.State().Session.Messages) != 4 {
+		t.Fatal("duplicate tool calls")
+	}
+}
+
+func TestChatStaleActionRejected(t *testing.T) {
+	ctx := t.Context()
+	client := textReply("answer")
+	a := newChatTestApp(t, client)
+	if err := a.Send(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	plan := true
+	last := "stale"
+	for _, ref := range []ConversationRef{{ID: "other"}, {Mode: domain.ModeConclave}, {PlanOnly: &plan}, {LastMessage: &last}} {
+		for _, action := range []func() error{
+			func() error { return a.SendFor(ctx, "wrong", ref) },
+			func() error { return a.RegenerateFor(ctx, -1, ref) },
+			func() error { return a.ContinueFor(ctx, ref) },
+			func() error { return a.RevertFor(ctx, 0, ref) },
+			func() error { return a.ForkFor(ctx, 1, ref) },
+			func() error { return a.SetPlanOnlyFor(true, ref) },
+		} {
+			if action() == nil {
+				t.Fatal("accepted a stale action")
+			}
+		}
+	}
+	if client.count() != 1 || len(a.State().Session.Messages) != 2 {
+		t.Fatal("changed the active conversation")
+	}
+}
+
+func TestChatUsageAndAnswerCommitTogether(t *testing.T) {
+	ctx := t.Context()
+	a := newChatTestApp(t, textReply("answer"))
+	if err := a.Send(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER reject_usage BEFORE INSERT ON usage_records BEGIN SELECT RAISE(FAIL,'report unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Regenerate(ctx); err == nil || !strings.Contains(err.Error(), "report unavailable") {
+		t.Fatalf("report error: %v", err)
+	}
+	s, err := a.store.LoadSession(ctx, a.ActiveSessionID())
+	if err != nil || s.Messages[1].Content != "answer-1" || s.Usage.Requests != 1 || s.Ledger.ByAgent["main"].Requests != 1 {
+		t.Fatalf("partial commit: %+v %v", s, err)
+	}
+	if _, err := a.store.DB().Exec(`DROP TRIGGER reject_usage`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Regenerate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	report, err := a.usage.BySession(ctx)
+	if err != nil || len(report) != 1 || report[0].Requests != 2 || a.State().Session.Usage.Requests != 2 {
+		t.Fatalf("usage mismatch: %+v %v", report, err)
 	}
 }
 

@@ -1,13 +1,13 @@
 <script setup>
 import { CircleCheck } from '@lucide/vue'
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { openSession, store, toast } from '../store'
 import { modeLabel, titleOf } from '../conversations'
 
 const sets = ref([])
 const loading = ref(false)
-const open = ref('')
+const open = computed(() => store.openQuestionId)
 const answers = reactive({})
 const deleteArmed = ref('')
 
@@ -18,22 +18,37 @@ const columns = [
   { key: 'answered_ai', label: 'Answered by AI', hint: 'resolved automatically' },
 ]
 
-onMounted(async () => { await load(); focusRequested() })
+let request = 0
+onMounted(load)
+onBeforeUnmount(() => { request++ })
 watch(() => store.counters.questions, load)
 watch(() => store.openQuestionId, focusRequested)
 function focusRequested() {
   const id = store.openQuestionId
   if (!id) return
-  store.openQuestionId = ''
-  if (!sets.value.some(s => s.id === id)) return
-  if (open.value !== id) toggleSet(id)
+  const set = sets.value.find(s => s.id === id)
+  if (!set) {
+    if (loading.value) return
+    store.openQuestionId = ''
+    toast('Question not found.', 'error')
+    return
+  }
+  for (const q of set.questions || []) answers[q.id] ??= { selected: [], custom_text: '' }
+  nextTick(() => document.getElementById(`question-${id}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
 }
 
 async function load() {
+  const version = ++request
   loading.value = true
-  try { sets.value = (await api.questions(store.workspace.id)).questions || [] }
-  catch (e) { toast(e.message, 'error') }
-  finally { loading.value = false }
+  try {
+    const data = await api.questions(store.workspace.id)
+    if (version !== request) return
+    sets.value = data.questions || []
+    loading.value = false
+    focusRequested()
+  } catch (e) {
+    if (version === request) { loading.value = false; toast(e.message, 'error') }
+  }
 }
 
 function sourceSession(set) {
@@ -72,13 +87,7 @@ function answeredLabel(set) {
   return answeredByAI(set) ? 'Answered by AI' : 'Answered by me'
 }
 function toggleSet(id) {
-  open.value = open.value === id ? '' : id
-  if (open.value === id) {
-    const s = sets.value.find(x => x.id === id)
-    for (const q of s?.questions || []) {
-      if (!answers[q.id]) answers[q.id] = { selected: [], custom_text: '' }
-    }
-  }
+  store.openQuestionId = open.value === id ? '' : id
 }
 function choose(q, opt, checked) {
   const a = answers[q.id] || (answers[q.id] = { selected: [], custom_text: '' })
@@ -95,7 +104,12 @@ async function removeSet(set) {
     return
   }
   deleteArmed.value = ''
-  try { await api.deleteQuestion(store.workspace.id, set.id); await load(); toast('question deleted') }
+  try {
+    await api.deleteQuestion(store.workspace.id, set.id)
+    if (open.value === set.id) store.openQuestionId = ''
+    await load()
+    toast('question deleted')
+  }
   catch (e) { toast(e.message, 'error') }
 }
 async function submit(set) {
@@ -107,7 +121,7 @@ async function submit(set) {
   try {
     await api.answerQuestions(store.workspace.id, set.id, payload)
     toast('answers submitted')
-    open.value = ''
+    store.openQuestionId = ''
     await load()
   } catch (e) { toast(e.message, 'error') }
 }
@@ -145,8 +159,8 @@ const total = computed(() => sets.value.length)
           <em>{{ setsFor(col.key).length }}</em>
         </header>
         <div class="question-column-body">
-          <article v-for="s in setsFor(col.key)" :key="s.id" class="question-card" :class="{ open: open === s.id }">
-            <div class="question-head" role="button" tabindex="0" @click="toggleSet(s.id)" @keydown.enter="toggleSet(s.id)">
+          <article v-for="s in setsFor(col.key)" :key="s.id" :id="`question-${s.id}`" class="question-card" :class="{ open: open === s.id }">
+            <div class="question-head" role="button" tabindex="0" :aria-expanded="open === s.id" @click="toggleSet(s.id)" @keydown.enter.self="toggleSet(s.id)" @keydown.space.self.prevent="toggleSet(s.id)">
               <span class="question-status" :class="s.status">{{ answeredLabel(s) }}</span>
               <span class="question-title"><b>{{ s.title }}</b><small>{{ s.id }} · {{ s.category }}<template v-if="s.task_id"> · task {{ s.task_id }}</template></small></span>
               <span class="question-chev">{{ open === s.id ? '▾' : '▸' }}</span>

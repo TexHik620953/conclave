@@ -5,6 +5,7 @@ import { api } from '../api'
 import { highlight } from '../highlight'
 import { store, toast, refreshBoard, refreshState, conclaveAction, openSession } from '../store'
 import { modeLabel, titleOf } from '../conversations'
+import AppSelect from './AppSelect.vue'
 
 const columns = [
   ['backlog', 'Backlog'],
@@ -42,6 +43,19 @@ const detail = ref(null)
 const detailTab = ref('overview')
 const logs = ref([])
 const selectedAttempt = ref('')
+const taskStatusOptions = [
+  { value: 'backlog', label: 'Backlog — triage later' },
+  { value: 'ready', label: 'Ready — available to AI queue' },
+]
+const taskKindOptions = [
+  { value: 'work', label: 'Work — implementation' },
+  { value: 'research', label: 'Research — read-only analysis' },
+  { value: 'epic', label: 'Epic — container' },
+]
+const attemptOptions = computed(() => (detail.value?.attempts || []).map(a => ({
+  value: a.id,
+  label: `Attempt #${a.attempt_no} · ${a.worker} · ${a.status}`,
+})))
 const deleteTaskArmed = ref(false)
 const draggedTask = ref(null)
 const dragOverStatus = ref('')
@@ -62,16 +76,14 @@ function tasksFor(status) {
   }
   return filteredTasks.value.filter(t => t.status === status)
 }
-onMounted(focusRequestedTask)
-watch(() => store.openTaskId, focusRequestedTask)
-async function focusRequestedTask() {
-  const id = store.openTaskId
-  if (!id) return
-  await refreshBoard()
-  const task = (store.board.tasks || []).find(t => t.id === id)
-  store.openTaskId = ''
-  if (task) await openDetail(task)
-}
+let detailVersion = 0
+watch(() => store.openTaskId, id => {
+  stopLogPolling()
+  detail.value = null
+  comment.value = ''
+  deleteTaskArmed.value = false
+  if (id) loadDetail(id)
+}, { immediate: true })
 function openNew(status = 'backlog') {
   editing.value = null
   Object.assign(form, { title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status, requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
@@ -186,15 +198,26 @@ function openBlocker(blocker) {
   store.openTaskId = blocker.ref_id
   store.view = 'board'
 }
-async function openDetail(task) {
+function openDetail(task) {
   if (suppressClick) return
+  if (store.openTaskId === task.id) return loadDetail(task.id)
+  store.openTaskId = task.id
+}
+async function loadDetail(id) {
+  const version = ++detailVersion
   try {
-    detail.value = await api.taskDetail(store.workspace.id, task.id)
+    const data = await api.taskDetail(store.workspace.id, id)
+    if (version !== detailVersion || store.openTaskId !== id) return
+    detail.value = data
     detailTab.value = 'overview'
     logs.value = []
     selectedAttempt.value = detail.value.attempts?.at(-1)?.id || ''
     stopLogPolling()
-  } catch (e) { toast(e.message, 'error') }
+  } catch (e) {
+    if (version !== detailVersion || store.openTaskId !== id) return
+    toast(e.message, 'error')
+    closeDetail()
+  }
 }
 async function loadLogs() {
   if (!detail.value?.task?.id || !selectedAttempt.value) { logs.value = []; return }
@@ -210,8 +233,8 @@ function startLogPolling() {
   logTimer = setInterval(loadLogs, 2000)
 }
 function stopLogPolling() { if (logTimer) { clearInterval(logTimer); logTimer = null } }
-function closeDetail() { stopLogPolling(); detail.value = null }
-onBeforeUnmount(stopLogPolling)
+function closeDetail() { store.openTaskId = '' }
+onBeforeUnmount(() => { detailVersion++; stopLogPolling() })
 async function sendComment() {
   if (!comment.value.trim()) return
   try {
@@ -455,21 +478,14 @@ const stats = computed(() => {
               </label>
             </div>
             <div class="form-row">
-              <label class="field">
+              <div class="field">
                 <span>Status</span>
-                <select v-model="form.status">
-                  <option value="backlog">Backlog — triage later</option>
-                  <option value="ready">Ready — available to AI queue</option>
-                </select>
-              </label>
-              <label class="field">
+                <AppSelect v-model="form.status" :options="taskStatusOptions" aria-label="Task status" />
+              </div>
+              <div class="field">
                 <span>Kind</span>
-                <select v-model="form.kind">
-                  <option value="work">Work — implementation</option>
-                  <option value="research">Research — read-only analysis</option>
-                  <option value="epic">Epic — container</option>
-                </select>
-              </label>
+                <AppSelect v-model="form.kind" :options="taskKindOptions" aria-label="Task kind" />
+              </div>
             </div>
             <div class="form-row">
               <label class="field">
@@ -649,9 +665,7 @@ const stats = computed(() => {
 
             <div v-else-if="detailTab === 'logs'" class="logs-pane">
               <div class="log-toolbar">
-                <select v-model="selectedAttempt" @change="loadLogs">
-                  <option v-for="a in detail.attempts" :key="a.id" :value="a.id">Attempt #{{ a.attempt_no }} · {{ a.worker }} · {{ a.status }}</option>
-                </select>
+                <AppSelect v-model="selectedAttempt" :options="attemptOptions" aria-label="Execution attempt" @change="loadLogs" />
                 <span class="log-count">{{ logs.length }} entries</span>
                 <button class="btn small ghost" @click="loadLogs">Refresh</button>
               </div>

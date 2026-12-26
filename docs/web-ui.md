@@ -11,33 +11,42 @@ authentication layer.
 
 ## Workspace picker
 
-The first screen lets you:
+Use **Open folder** to browse the server's filesystem or paste a path.
+Press Enter to browse the typed path. **Create folder** makes a new directory
+under the selected parent and opens it. An existing name prompts an error.
+The picker reads directories only when you open the dialog.
 
-- browse the filesystem;
-- open an existing workspace;
-- create a workspace directory;
-- choose from recently opened workspaces;
-- see workspace state and counters;
-- forget a workspace.
-
-Workspace state values:
-
-| State | Meaning |
-|---|---|
-| `active` | An agent, queue or team run is active |
-| `waiting` | There are pending questions |
-| `idle` | No active work |
-
-Counters show running agents, open tasks and pending questions. Active
-workspaces are sorted first.
+Press `/` to search by name, project key or path. Sort by last opened or
+name. Pinned projects appear first; pins are stored in the current browser.
+For loaded projects, the counters link directly to pending questions,
+running agents and open tasks.
 
 ### Forget workspace
 
-**Forget** removes the workspace from the registry and closes its runtime
+**Remove from list** removes the workspace from the registry and closes its runtime
 instance. It does **not** delete the workspace directory or `.conclave/` data.
 Deleting `.conclave/` is always a manual operation.
 
 An active workspace cannot be forgotten until its agents and queue stop.
+
+### Direct links
+
+The home page is `/`. Global settings use `/settings/<tab>`.
+Project links start with `/workspaces/<slug>` and support:
+
+- `/chat/<session>` and `/team/<session>` for conversations;
+- `/board` and `/board/<task>` for tasks;
+- `/questions` and `/questions/<question-set>` for questions;
+- `/agents`, `/usage` and `/settings/<tab>`.
+
+Copy the address bar to reopen a detail after a reload. Links resolve
+through the server's workspace registry and omit the local folder path.
+Older `/w/<id>`, `/conclave/` conversation and `?workspace=` links still work.
+
+To run the browser checks, run `npm ci` and `npm run test:browser` from
+`web/` with Go and Chrome installed. Set `CHROME_BIN` to use a specific
+Chromium executable. Tests use temporary projects, loopback servers and a
+local streaming test provider. No external model credentials are required.
 
 ## Top bar
 
@@ -65,38 +74,38 @@ an agent, team run or queue is active.
 
 ## Chat
 
-Chat supports:
-
-- streaming model output;
-- thinking/reasoning blocks;
-- tool cards with parsed arguments and results;
-- syntax highlighting;
-- message actions;
-- recovery actions.
+Press **Enter** to send and **Shift+Enter** for a new line. Type `/` for
+commands, **Tab** to complete a selection, or **Esc** to close the menu.
+Paths such as `/board/file.go` are sent as text. Responses stream into the
+conversation with expandable reasoning, tool results and highlighted code.
 
 ### Message actions
 
-User messages:
-
-- Revert;
-- Fork.
-
-Assistant messages:
-
-- Fork;
-- Regenerate on the latest assistant message.
+- **Revert** removes a prompt and everything after it, then places the prompt
+  before any text already in the composer. File changes are unaffected.
+- **Fork** copies the conversation through the selected message into a
+  separate session. After forking a prompt, select **Generate reply** or
+  add more context.
+- **Regenerate** replaces the last Chat answer only after a successful
+  response. If the provider fails or you stop regeneration, the previous
+  answer stays available.
+- **Compact** or `/compact` asks for confirmation before replacing the
+  conversation with a summary. Fork the last answer first to keep a copy.
+  At least four messages are required. An empty summary is rejected.
 
 ### Recovery panel
 
-If the last turn did not complete, chat shows **Last run was interrupted** at the
-bottom of the conversation with:
+**Stop request** cancels generation. For a new prompt, any partial answer
+received so far is saved. **Continue** adds a follow-up instruction after
+partial progress. **Retry last turn** requests a new reply using the saved
+prompt and completed tool results. The model may request additional tools.
+If the provider fails, **Logs** opens server diagnostics.
 
-- **Continue** — continue from saved progress;
-- **Retry last turn** — rerun the last user turn.
-
-If a request fails, **Request failed** offers Continue, Retry, Logs and Dismiss.
-
-Panels are rendered at the end of the conversation in chronological order.
+Chat saves a new prompt before calling the model and checkpoints completed
+tool batches during the turn. The final session and usage records are
+committed together in `.conclave/conclave.db`. A forced shutdown can lose
+streaming text since the last checkpoint. A storage error can leave changes
+only in memory; copy important text before leaving the conversation.
 
 ## Sessions
 
@@ -116,6 +125,9 @@ returns to the original conversation.
 
 All clients share one active conversation per workspace. Wait for the agent
 to finish or pause a running team before switching conversations.
+If another tab changes the conversation, reload or reopen the intended chat
+before retrying an action. The legacy global database is imported once per
+source and workspace; existing local conversations take precedence.
 
 ## Board
 

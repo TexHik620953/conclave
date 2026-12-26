@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
+    "test:browser": "npm run build && go test ../internal/web -count=1 -run Browser$ -args -browser",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview"
@@ -19,6 +20,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.0",
+    "playwright-core": "^1.66.1",
     "vite": "^7.0.0"
   }
 }

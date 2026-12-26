@@ -85,6 +85,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+CREATE TABLE IF NOT EXISTS legacy_imports (
+  source TEXT NOT NULL, cwd TEXT NOT NULL, PRIMARY KEY(source,cwd)
+);
+-- Keep the history query covered: refreshing a workspace should not read
+-- and parse the full transcript of each of the most recent 100 sessions.
+CREATE INDEX IF NOT EXISTS sessions_history ON sessions(
+  updated_at DESC,id,title,mode,model,
+  coalesce(json_array_length(CAST(data AS TEXT),'$.messages'),0),
+  coalesce(json_array_length(CAST(data AS TEXT),'$.conclave_messages'),0)
+);
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -107,6 +117,16 @@ CREATE TABLE IF NOT EXISTS events (
 }
 
 func (s *Store) SaveSession(ctx context.Context, sess *domain.Session) error {
+	return saveSession(ctx, s.db, sess)
+}
+
+func (s *Store) SaveSessionTx(ctx context.Context, tx *sql.Tx, sess *domain.Session) error {
+	return saveSession(ctx, tx, sess)
+}
+
+func saveSession(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sess *domain.Session) error {
 	if sess.UpdatedAt.IsZero() {
 		sess.UpdatedAt = time.Now()
 	}
@@ -114,7 +134,7 @@ func (s *Store) SaveSession(ctx context.Context, sess *domain.Session) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 INSERT INTO sessions(id,title,cwd,mode,model,effort,data,created_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET title=excluded.title,cwd=excluded.cwd,mode=excluded.mode,
@@ -197,7 +217,7 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at,
 		coalesce(json_array_length(CAST(data AS TEXT),'$.messages'),0)>0,
 		coalesce(json_array_length(CAST(data AS TEXT),'$.conclave_messages'),0)>0
-		FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
+		FROM sessions INDEXED BY sessions_history ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -323,8 +343,8 @@ func (s *Store) AppendEvent(ctx context.Context, ev domain.Event) error {
 	return err
 }
 
-// ImportLegacy copies sessions for cwd from the old global database into this
-// workspace database. It is a no-op when there is no legacy database.
+// ImportLegacy migrates each source once. Local edits and deletions must
+// survive restart even if the global database is still on disk.
 func (s *Store) ImportLegacy(ctx context.Context, cwd string) (int, error) {
 	legacyPath := DefaultPath()
 	if filepath.Clean(legacyPath) == filepath.Clean(s.path()) {
@@ -332,6 +352,10 @@ func (s *Store) ImportLegacy(ctx context.Context, cwd string) (int, error) {
 	}
 	if _, err := os.Stat(legacyPath); err != nil {
 		return 0, nil
+	}
+	var migrated bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE source=? AND cwd=?)`, legacyPath, cwd).Scan(&migrated); err != nil || migrated {
+		return 0, err
 	}
 	db, err := sql.Open("sqlite", legacyPath+"?_pragma=busy_timeout(2000)")
 	if err != nil {
@@ -343,22 +367,47 @@ func (s *Store) ImportLegacy(ctx context.Context, cwd string) (int, error) {
 		return 0, err
 	}
 	defer rows.Close()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	marker, err := tx.ExecContext(ctx, `INSERT INTO legacy_imports(source,cwd) VALUES(?,?) ON CONFLICT DO NOTHING`, legacyPath, cwd)
+	if err != nil {
+		return 0, err
+	}
+	if count, err := marker.RowsAffected(); err != nil || count == 0 {
+		return 0, err
+	}
 	n := 0
 	for rows.Next() {
 		var data []byte
 		if err := rows.Scan(&data); err != nil {
-			return n, err
+			return 0, err
 		}
 		var sess domain.Session
 		if err := json.Unmarshal(data, &sess); err != nil {
 			continue
 		}
-		if err := s.SaveSession(ctx, &sess); err != nil {
-			return n, err
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)`, sess.ID).Scan(&exists); err != nil {
+			return 0, err
+		}
+		if exists {
+			continue
+		}
+		if err := s.SaveSessionTx(ctx, tx, &sess); err != nil {
+			return 0, err
 		}
 		n++
 	}
-	return n, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *Store) path() string { return s.dbPath }
