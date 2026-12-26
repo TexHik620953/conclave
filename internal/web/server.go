@@ -30,6 +30,9 @@ type Server struct {
 	openaiAuth *llm.ChatGPTLogin
 	pending    bool
 	openaiErr  string
+
+	opsMu      sync.Mutex
+	operations map[string]*operationEntry
 }
 
 type workspace struct {
@@ -47,7 +50,7 @@ type workspace struct {
 }
 
 func NewServer() *Server {
-	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), logs: []string{}}
+	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), logs: []string{}, operations: map[string]*operationEntry{}}
 }
 
 func (ws *workspace) noteEvent(ev domain.Event) {
@@ -109,25 +112,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/workspaces", s.workspacesList)
 	mux.HandleFunc("/api/state", s.state)
 	mux.HandleFunc("/api/transcript", s.transcript)
-	mux.HandleFunc("/api/message", s.message)
-	mux.HandleFunc("/api/chat/revert", s.revert)
-	mux.HandleFunc("/api/chat/fork", s.fork)
-	mux.HandleFunc("/api/chat/regenerate", s.regenerate)
-	mux.HandleFunc("/api/chat/continue", s.continueChat)
-	mux.HandleFunc("/api/cancel", s.cancel)
-	mux.HandleFunc("/api/mode", s.mode)
-	mux.HandleFunc("/api/model", s.model)
-	mux.HandleFunc("/api/profile", s.profile)
-	mux.HandleFunc("/api/effort", s.effort)
-	mux.HandleFunc("/api/plan-only", s.planOnly)
-	mux.HandleFunc("/api/session/new", s.newSession)
-	mux.HandleFunc("/api/sessions/open", s.openSession)
-	mux.HandleFunc("/api/session/delete", s.deleteSession)
-	mux.HandleFunc("/api/session/rename", s.renameSession)
-	mux.HandleFunc("/api/compact", s.compact)
-	mux.HandleFunc("/api/conclave/action", s.conclaveAction)
+	mux.HandleFunc("/api/message", s.idempotent(s.message))
+	mux.HandleFunc("/api/chat/revert", s.idempotent(s.revert))
+	mux.HandleFunc("/api/chat/fork", s.idempotent(s.fork))
+	mux.HandleFunc("/api/chat/regenerate", s.idempotent(s.regenerate))
+	mux.HandleFunc("/api/chat/continue", s.idempotent(s.continueChat))
+	mux.HandleFunc("/api/cancel", s.idempotent(s.cancel))
+	mux.HandleFunc("/api/mode", s.idempotent(s.mode))
+	mux.HandleFunc("/api/model", s.idempotent(s.model))
+	mux.HandleFunc("/api/profile", s.idempotent(s.profile))
+	mux.HandleFunc("/api/effort", s.idempotent(s.effort))
+	mux.HandleFunc("/api/plan-only", s.idempotent(s.planOnly))
+	mux.HandleFunc("/api/session/new", s.idempotent(s.newSession))
+	mux.HandleFunc("/api/sessions/open", s.idempotent(s.openSession))
+	mux.HandleFunc("/api/session/delete", s.idempotent(s.deleteSession))
+	mux.HandleFunc("/api/session/rename", s.idempotent(s.renameSession))
+	mux.HandleFunc("/api/compact", s.idempotent(s.compact))
+	mux.HandleFunc("/api/conclave/action", s.idempotent(s.conclaveAction))
 	mux.HandleFunc("/api/conclave/preview", s.conclavePreview)
-	mux.HandleFunc("/api/conclave/apply", s.conclaveApply)
+	mux.HandleFunc("/api/conclave/apply", s.idempotent(s.conclaveApply))
 	mux.HandleFunc("/api/config", s.configGet)
 	mux.HandleFunc("/api/config/providers", s.configProvider)
 	mux.HandleFunc("/api/config/key", s.configKey)
@@ -144,20 +147,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/providers", s.providers)
 	mux.HandleFunc("/api/providers/models", s.providerModels)
 	mux.HandleFunc("/api/providers/model", s.providerModel)
-	mux.HandleFunc("/api/questions", s.questionsList)
-	mux.HandleFunc("/api/questions/answer", s.questionsAnswer)
+	mux.HandleFunc("/api/questions", s.idempotent(s.questionsList))
+	mux.HandleFunc("/api/questions/answer", s.idempotent(s.questionsAnswer))
 	mux.HandleFunc("/api/usage", s.usageView)
 	mux.HandleFunc("/api/usage/export", s.usageExport)
 	mux.HandleFunc("/api/agents", s.agentsList)
-	mux.HandleFunc("/api/project/bind", s.bindProject)
+	mux.HandleFunc("/api/project/bind", s.idempotent(s.bindProject))
 	mux.HandleFunc("/api/board", s.board)
 	mux.HandleFunc("/api/board/run", s.boardRun)
-	mux.HandleFunc("/api/board/task", s.boardTask)
-	mux.HandleFunc("/api/board/transition", s.boardTransition)
-	mux.HandleFunc("/api/board/comment", s.boardComment)
+	mux.HandleFunc("/api/board/task", s.idempotent(s.boardTask))
+	mux.HandleFunc("/api/board/transition", s.idempotent(s.boardTransition))
+	mux.HandleFunc("/api/board/comment", s.idempotent(s.boardComment))
 	mux.HandleFunc("/api/board/task/detail", s.boardTaskDetail)
 	mux.HandleFunc("/api/board/task/logs", s.boardTaskLogs)
-	mux.HandleFunc("/api/board/queue", s.boardQueue)
+	mux.HandleFunc("/api/board/queue", s.idempotent(s.boardQueue))
 	mux.HandleFunc("/ws", s.websocket)
 	mux.HandleFunc("/ws/global", s.globalWebsocket)
 	mux.Handle("/", spaHandler())

@@ -772,7 +772,10 @@ async function updateChatSetting(action, value) {
     applyPayload(payload, false)
     return true
   } catch (e) {
-    if (version === workspaceVersion) toast(e.message, 'error')
+    if (version === workspaceVersion) {
+      if (e.status === 409) await refreshState(true).catch(() => {})
+      toast(e.message, 'error')
+    }
     return false
   }
 }

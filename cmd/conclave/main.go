@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -65,6 +66,8 @@ func run() error {
 		return boardCmd(cwd, args)
 	case "metrics":
 		return metricsCmd(cwd, args)
+	case "backup":
+		return backupCmd(cwd, args)
 	case "bench":
 		return benchCmd(args)
 	case "serve":
@@ -374,6 +377,48 @@ func metricsCmd(cwd string, args []string) error {
 	return nil
 }
 
+func backupCmd(cwd string, args []string) error {
+	dbPath, outPath := "", ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			outPath = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave backup [--db path] --out backup.db")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave backup [--db path] --out backup.db")
+		}
+	}
+	if outPath == "" {
+		return fmt.Errorf("usage: conclave backup [--db path] --out backup.db")
+	}
+	if dbPath == "" {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return err
+		}
+		dbPath = filepath.Join(abs, ".conclave", "conclave.db")
+	}
+	summary, err := store.BackupDatabase(context.Background(), dbPath, outPath)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.MarshalIndent(summary, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
 func benchCmd(args []string) error {
 	if len(args) == 0 || args[0] != "report" {
 		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
@@ -545,6 +590,7 @@ Usage:
   conclave board audit [--repair]  report or repair Board state without approving results
   conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
   conclave metrics export [--db path] [--out file]  export anonymized timing/token metrics
+  conclave backup [--db path] --out backup.db       verified consistent SQLite snapshot
   conclave bench report --input file [--out file]   summarize A/B experiment observations
   conclave version
 

@@ -302,13 +302,21 @@ async function save() {
   savingTask.value = true
   try {
     const updated = editing.value
-      ? await api.updateTask(store.workspace.id, editing.value.id, payload)
+      ? await api.updateTask(store.workspace.id, editing.value.id, payload, editing.value.revision)
       : await api.createTask(store.workspace.id, payload)
     formOpen.value = false
     await refreshBoard()
     if (store.openTaskId && detail.value?.task?.id === store.openTaskId) loadDetail(store.openTaskId, true)
     toast(updated ? (editing.value ? 'Task updated' : 'Task created') : 'Task saved')
-  } catch (e) { toast(e.message, 'error') }
+  } catch (e) {
+    if (e.status === 409) {
+      await refreshBoard().catch(() => {})
+      if (store.openTaskId) await loadDetail(store.openTaskId, true).catch(() => {})
+      toast('Task changed on the server. The board was refreshed; reopen the editor and try again.', 'error')
+    } else {
+      toast(e.message, 'error')
+    }
+  }
   finally { savingTask.value = false }
 }
 async function move(task, status) {

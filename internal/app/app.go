@@ -676,15 +676,22 @@ func (a *App) SendTo(ctx context.Context, text, id string, mode domain.Mode) err
 // ConversationRef guards actions issued from a tab that may no longer own
 // the active conversation. An empty reference targets the current one.
 type ConversationRef struct {
-	ID          string
-	Mode        domain.Mode
-	PlanOnly    *bool
-	LastMessage *string
+	ID             string
+	Mode           domain.Mode
+	PlanOnly       *bool
+	LastMessage    *string
+	SessionVersion string
 }
 
 func (ref ConversationRef) Check(s *domain.Session) error {
 	if (ref.ID != "" && s.ID != ref.ID) || (ref.Mode != "" && s.Mode != ref.Mode) {
 		return fmt.Errorf("active conversation changed; reopen your conversation before continuing")
+	}
+	if ref.SessionVersion != "" {
+		current := s.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		if current != ref.SessionVersion {
+			return fmt.Errorf("conversation was updated elsewhere; refresh before continuing")
+		}
 	}
 	if ref.PlanOnly != nil && s.PlanOnly != *ref.PlanOnly {
 		return fmt.Errorf("Plan/Act setting changed; check the current mode before continuing")

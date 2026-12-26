@@ -68,6 +68,43 @@ func TestTaskCheckpointRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTaskCheckpointRejectsNewerFormat(t *testing.T) {
+	dir, boardDir := checkpointTestRepo(t)
+	worktree := filepath.Join(boardDir, "TASK-2-a1")
+	repo := gitx.Repo{Dir: dir}
+	head, _ := repo.Head(context.Background())
+	if err := repo.WorktreeAdd(context.Background(), worktree, "task-checkpoint-v2", head); err != nil {
+		t.Fatal(err)
+	}
+	future := &taskCheckpoint{
+		Version: checkpointFormatVersion + 1, TaskID: "TASK-2", RepoDir: dir, Branch: "task-checkpoint-v2", Dir: worktree, Base: head,
+		Messages: []domain.Message{{ID: "m1", Role: domain.RoleUser, Content: "future"}},
+	}
+	raw, err := json.Marshal(future)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(boardDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(boardDir, "TASK-2.resume.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := loadTaskCheckpoint(context.Background(), dir, boardDir, "TASK-2"); ok {
+		t.Fatalf("future checkpoint format was accepted: %#v", got)
+	}
+	// Checkpoints without a version field remain readable for migration.
+	legacy := &taskCheckpoint{TaskID: "TASK-2", RepoDir: dir, Branch: "task-checkpoint-v2", Dir: worktree, Base: head}
+	legacy.Version = 0
+	raw, _ = json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(boardDir, "TASK-2.resume.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := loadTaskCheckpoint(context.Background(), dir, boardDir, "TASK-2"); !ok || got.TaskID != "TASK-2" {
+		t.Fatalf("legacy checkpoint without version rejected: %#v ok=%v", got, ok)
+	}
+}
+
 func TestTaskCheckpointRejectsPathsOutsideWorkspace(t *testing.T) {
 	oldRoot, oldBoard := checkpointTestRepo(t)
 	oldWorktree := filepath.Join(oldBoard, "TASK-1-a1")

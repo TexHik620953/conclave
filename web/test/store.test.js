@@ -2,6 +2,27 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { api } from '../src/api.js'
 import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, handleEvent, loadOlderTranscript, newSession, openSession, refreshBoard, refreshState, refreshTranscript, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
+
+test('API commands carry one-time operation ids and session versions', async () => {
+  const seen = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, options = {}) => {
+    seen.push({ url, body: options.body ? JSON.parse(options.body) : null })
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  try {
+    await api.setMode('ws_1', 'build')
+    await api.send('ws_1', 'hello', { id: 'ses_1', mode: 'build', session_version: 'v1' })
+    await api.deleteTask('ws_1', 'T-1')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.ok(seen[0].body.operation_id)
+  assert.equal(seen[1].body.session_version, 'v1')
+  assert.ok(seen[1].body.operation_id)
+  assert.notEqual(seen[0].body.operation_id, seen[1].body.operation_id)
+  assert.match(seen[2].url, /operation_id=/)
+})
 import { transcripts, titleOf } from '../src/conversations.js'
 
 const workspace = { id: 'ws_1' }

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
@@ -243,61 +242,6 @@ func TestMergeConflictCreatesFixTask(t *testing.T) {
 	}
 	_ = event.New()
 	_ = llm.Model{}
-}
-
-func TestIntegrationVerificationGateRunsAtFinish(t *testing.T) {
-	dir, tr := featureRepo(t)
-	cfg := &config.Config{
-		Verification: config.VerificationConfig{Commands: []string{"test -e hello.txt"}},
-		Providers: map[string]config.Provider{"fake": {BaseURL: "http://fake", Models: map[string]config.Model{
-			"master": {Context: 100000, MaxOutput: 1000}, "worker": {Context: 100000, MaxOutput: 1000},
-		}}},
-	}
-	profile := config.Profile{
-		Master:  config.AgentConfig{Model: "fake/master", Effort: "high"},
-		Agent:   config.AgentConfig{Model: "fake/worker", Effort: "medium"},
-		Workers: []config.WorkerConfig{{ID: "coder", Model: "fake/worker", Instances: 1}},
-		Limits:  config.Limits{MaxParallel: 2, MaxIterations: 3},
-	}
-	masterReview := false
-	svc := New(Deps{
-		Config: cfg, Profile: profile, Store: nil, Tasks: tr, Bus: event.New(), SessionID: "ses_verify", Cwd: dir,
-		Client: func(ref string) (llm.Client, llm.Model, error) {
-			m, err := cfg.ResolveModel(ref)
-			if err != nil {
-				return nil, llm.Model{}, err
-			}
-			model := llm.ModelFromRef(ref, m)
-			if ref == "fake/master" {
-				c := &fakeMasterClient{review: masterReview}
-				masterReview = true
-				return c, model, nil
-			}
-			return &fakeWorkerClient{}, model, nil
-		},
-	})
-	if err := svc.Send(context.Background(), "make hello.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Approve(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		snap := svc.Snapshot()
-		if snap.Run.Phase == domain.RunCompleted || snap.Run.Phase == domain.RunFailed {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	snap := svc.Snapshot()
-	if snap.Run.Phase != domain.RunCompleted {
-		t.Fatalf("phase=%s error=%s", snap.Run.Phase, snap.Run.Error)
-	}
-	if snap.Run.IntegrationVerifyStatus != "passed" || !strings.Contains(snap.Run.IntegrationVerifyOutput, "test -e hello.txt") {
-		t.Fatalf("integration verification = %q %q", snap.Run.IntegrationVerifyStatus, snap.Run.IntegrationVerifyOutput)
-	}
-	_ = tr
 }
 
 func TestIntegrationVerificationFailureStopsFinish(t *testing.T) {

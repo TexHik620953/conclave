@@ -134,7 +134,7 @@ try {
   const active = second.url()
   for (const action of ['chat/revert', 'chat/fork', 'chat/regenerate', 'chat/continue', 'compact', 'cancel', 'plan-only', 'model', 'effort']) {
     const result = await page.request.post(`${host}/api/${action}`, { data: {
-      id: workspace.id, session_id: chat.split('/').at(-1), mode: 'build', index: 0,
+      id: workspace.id, session_id: chat.split('/').at(-1), mode: 'build', index: 0, operation_id: 'stale-' + action,
     } })
     assert.equal(result.status(), 409, action)
   }

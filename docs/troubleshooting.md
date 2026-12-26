@@ -201,9 +201,10 @@ The Conclave master performs review, not the human. If a review run failed
 before the master could decide results, the run stays `failed` and tasks remain
 in Review.
 
-Open Chat and click **Retry master review**. Conclave resumes review, adopts
-review tasks left outside the batch by older workers, and shows them to the
-master. The master then calls `approve_result` / `reject_result`.
+Open the Team conversation and click **Retry review**. Conclave resumes review,
+keeps tasks owned by the current run, adopts orphan review tasks only through
+the explicit recovery action, and shows them to the coordinator. The coordinator
+then calls `review_results` with approve/reject decisions.
 
 If the run failed with provider authentication or a key-limit error, fix the
 provider key first.
@@ -268,7 +269,7 @@ pause the run first.
 
 Deleting the active session creates a new empty session.
 
-## Workspace Forget returns `409`
+## Workspace Remove from list (legacy Forget) returns `409`
 
 The workspace still has an active agent or queue. Pause the queue and stop
 running tasks before forgetting it.

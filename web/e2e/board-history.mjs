@@ -90,7 +90,7 @@ try {
   await page.locator(`.task-card[data-task-id="${conflictTaskId}"]`).click()
   await detail.waitFor()
   const moved = await page.request.post(`${host}/api/board/transition`, {
-    data: { id: wsId, task_id: conflictTaskId, status: 'ready', revision: detailApi.task.revision },
+    data: { id: wsId, operation_id: 'e2e-reopen-task', task_id: conflictTaskId, status: 'ready', revision: detailApi.task.revision },
   })
   assert.ok(moved.ok(), await moved.text())
   await detail.getByRole('button', { name: 'Reopen', exact: true }).click()

@@ -23,10 +23,15 @@ is stored locally under `.conclave/`.
 
 ### Two working modes
 
-- **Build** — a regular coding agent with file, shell, git and web tools.
-- **Plan only** — a read-only toggle inside Build for inspection and planning.
-- **Conclave** — a master model plans a dependency DAG, the plan is approved by
-  you, and workers execute tasks in parallel isolated git worktrees.
+- **Chat** (internal `build`) — one coding agent with file, shell, git and web
+  tools. Use **Act** or **Plan** for normal or read-only turns.
+- **Team** (internal `conclave`) — a coordinator plans a dependency DAG, you
+  approve the plan, and workers execute tasks in parallel isolated git
+  worktrees.
+
+[TUI commands, legacy names and boundaries](docs/terminology.md) explains the
+mapping between visible labels, `/mode`, `/queue`, `/apply`, `/resume` and
+Chat/Team actions.
 
 ### Persistent project board
 
@@ -40,10 +45,11 @@ is stored locally under `.conclave/`.
 - Task attempts, execution logs, comments, branches and commits.
 - Review workflow: `Backlog → Ready → In Progress → Review → Done`.
 - Result versions for review: every worker attempt records its final result.
-- The Conclave master reviews result versions and calls `approve_result` or
-  `reject_result`; humans normally only answer agent questions.
-- Failed review runs can be resumed with **Retry master review**, including
-  orphan Review tasks created by older worker versions.
+- The Team coordinator reviews result versions and calls `review_results`
+  once with approve/reject decisions for every Review task; humans normally
+  only answer agent questions.
+- Failed review runs can be resumed with **Retry review**, including orphan
+  Review tasks created by older worker versions.
 - Workers cannot create tasks. They use `suggest_task`, and the master decides
   whether to create follow-up work.
 - Failed/paused work keeps a checkpoint and can continue from the same worktree.
@@ -60,7 +66,9 @@ is stored locally under `.conclave/`.
 - One shared active session per workspace; switching is a workspace operation.
 - Session history survives reloads and server restarts.
 - Workspace registry with active agents, open tasks and pending questions.
-- **Forget** removes a workspace from the registry without deleting files.
+- **Remove from list** (historically **Forget**) removes a workspace from the
+  registry without deleting its files, conversations, tasks or `.conclave/`
+  data.
 
 ### Web UI
 
@@ -273,7 +281,7 @@ Main views:
 
 | View | Purpose |
 |---|---|
-| **Chat** | Build or Conclave conversation, streaming output, tool activity |
+| **Chat** | Chat or Team conversation, streaming output, tool activity |
 | **Board** | Tasks, queue, attempts, logs, comments, review/apply |
 | **Questions** | Questions grouped by state and author |
 | **Usage** | Tokens by model or session |
@@ -298,17 +306,19 @@ See [docs/web-ui.md](docs/web-ui.md).
 
 ---
 
-## Conclave workflow
+## Team workflow
 
-1. Switch the session to **Conclave**.
-2. Describe the goal to the master.
-3. The master inspects the repository and calls `submit_plan`.
+1. Open a **Team** session (TUI legacy name: Conclave).
+2. Describe the goal to the coordinator.
+3. The coordinator inspects the repository and calls `submit_plan`.
 4. Planned tasks appear in **Backlog** as a preview.
-5. Review the plan and click **Approve plan**.
+5. Review the plan and click **Approve & start** (TUI: `/approve`).
 6. Tasks move to **Ready**, workers claim them and run in isolated worktrees.
 7. Successful tasks move to **Review** with a branch and commit.
-8. The master reviews the batch and either asks for another pool or finishes.
-9. Apply/merge work only when you explicitly choose to.
+8. The coordinator reviews ready branches (including early independent
+   branches) and either asks for another pool or finishes.
+9. Apply/merge work only when you explicitly choose **Preview & apply** (TUI:
+   `/apply`).
 
 While the master is still finishing its response, approval is disabled. This
 prevents workers from starting while the planning turn is still active.
@@ -393,6 +403,9 @@ conclave config show           print a configuration summary
 conclave config path           print the project config path
 conclave models                list configured models
 conclave sessions              list recent sessions
+conclave metrics export        export anonymized local metrics offline
+conclave backup --out file     verified consistent SQLite snapshot (WAL-safe)
+conclave bench report          summarize A/B observations as Markdown
 conclave version               print version
 conclave help                  show help
 ```

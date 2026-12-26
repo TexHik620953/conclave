@@ -1,0 +1,43 @@
+/* Design tokens: imported before base, primitives and feature styles. */
+:root, .app-shell[data-mode] {
+  color-scheme: dark;
+  --bg: #101214;
+  --bg-2: #141719;
+  --panel: #191c1f;
+  --panel-2: #202428;
+  --panel-3: #2a3035;
+  --border: #343a40;
+  --border-soft: #272c30;
+  --text: #f0f3f5;
+  --muted: #adb6bf;
+  --dim: #909ba6;
+  --accent: #73e5c1;
+  --accent-strong: #45c8a4;
+  --accent-2: #85b9ff;
+  --accent-rgb: 115,229,193;
+  --accent-strong-rgb: 69,200,164;
+  --accent-2-rgb: 133,185,255;
+  --green: #6cd9a3;
+  --red: #ff8989;
+  --yellow: #f7c471;
+  --pink: #d9a3a3;
+  --radius: 14px;
+  --user-bg: #1d2929;
+  --user-border: #2f4241;
+  font: 14px/1.5 "Inter Variable", system-ui, sans-serif;
+  letter-spacing: -.012em;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+:root {
+  color: var(--text);
+  background: var(--bg);
+}
+.app-shell[data-mode="conclave"] {
+  --accent: #bda7ff;
+  --accent-strong: #a28aef;
+  --accent-rgb: 189,167,255;
+  --accent-strong-rgb: 162,138,239;
+  --user-bg: #252134;
+  --user-border: #423a54;
+}

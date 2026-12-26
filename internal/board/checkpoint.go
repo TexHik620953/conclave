@@ -17,7 +17,10 @@ import (
 
 // taskCheckpoint keeps the worktree and conversation of an unfinished task.
 // Pausing a run cancels the agent but must not reset its progress.
+const checkpointFormatVersion = 1
+
 type taskCheckpoint struct {
+	Version       int              `json:"version,omitempty"`
 	TaskID        string           `json:"task_id"`
 	RepoDir       string           `json:"repo_dir"`
 	Branch        string           `json:"branch"`
@@ -48,6 +51,10 @@ func loadTaskCheckpoint(ctx context.Context, workspaceRoot, boardDir, taskID str
 	if json.Unmarshal(b, &cp) != nil || cp.Dir == "" || cp.RepoDir == "" {
 		return nil, false
 	}
+	if cp.Version > checkpointFormatVersion {
+		// A newer runtime wrote this checkpoint; do not guess its semantics.
+		return nil, false
+	}
 	// A copied workspace carries checkpoints with absolute paths from the old
 	// location. Never resume commands or Git operations through those paths.
 	if !pathx.Within(workspaceRoot, cp.RepoDir) || !pathx.Within(workspaceRoot, cp.Dir) || !pathx.Within(boardDir, cp.Dir) {
@@ -66,6 +73,7 @@ func saveTaskCheckpoint(boardDir string, cp *taskCheckpoint) {
 	if cp == nil {
 		return
 	}
+	cp.Version = checkpointFormatVersion
 	cp.UpdatedAt = time.Now()
 	b, err := json.Marshal(cp)
 	if err != nil {

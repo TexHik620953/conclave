@@ -435,7 +435,7 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET title=?,description=?,context=?,requirements=?,constraints=?,verification=?,out_of_scope=?,complexity=?,complexity_reason=?,priority=?,
 		component=?,labels=?,epic=?,kind=?,parent_id=?,depends_on=?,write_scope=?,acceptance=?,assignee=CASE WHEN ?<>'' THEN ? ELSE assignee END,
-		worker_id=CASE WHEN ?<>'' THEN ? ELSE worker_id END,updated_at=? WHERE id=? AND project_id=?`,
+		worker_id=CASE WHEN ?<>'' THEN ? ELSE worker_id END,revision=revision+1,updated_at=? WHERE id=? AND project_id=?`,
 		in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
 		in.Assignee, in.Assignee, in.WorkerID, in.WorkerID, time.Now().Format(time.RFC3339Nano), id, s.projectID())

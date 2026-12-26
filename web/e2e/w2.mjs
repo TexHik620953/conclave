@@ -48,7 +48,7 @@ try {
   const created = await fetch(host + '/api/board/task', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: workspace.id, task: { title: 'Reconnect task', complexity: 1, priority: 3, status: 'ready' } }),
+    body: JSON.stringify({ id: workspace.id, operation_id: 'e2e-w2-reconnect', task: { title: 'Reconnect task', complexity: 1, priority: 3, status: 'ready' } }),
   })
   assert.ok(created.ok, await created.text())
   await page.locator('.connection .on').waitFor({ state: 'attached' })

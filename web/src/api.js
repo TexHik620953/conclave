@@ -1,4 +1,18 @@
+function newOperationId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID()
+  return 'op_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2)
+}
+
 async function request(path, options = {}) {
+  if ((options.method || 'GET') !== 'GET' && typeof options.body === 'string' && options.body.trim()) {
+    try {
+      const body = JSON.parse(options.body)
+      if (body && typeof body === 'object' && !Array.isArray(body) && !body.operation_id) {
+        body.operation_id = newOperationId()
+        options = { ...options, body: JSON.stringify(body) }
+      }
+    } catch {}
+  }
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
@@ -24,7 +38,12 @@ function chatAction(path, id, session, fields = {}) {
     : undefined
   return request('/api/' + path, {
     method: 'POST',
-    body: JSON.stringify({ id, session_id: session?.id, mode: session?.mode, expected_plan: session?.plan_only, last_message_id: last, ...fields }),
+    body: JSON.stringify({
+      id, session_id: session?.id, mode: session?.mode, expected_plan: session?.plan_only,
+      last_message_id: last,
+      session_version: path === 'cancel' ? undefined : session?.session_version,
+      ...fields,
+    }),
   })
 }
 
@@ -32,7 +51,7 @@ export const api = {
   health: () => request('/api/health'),
   logs: () => request('/api/logs'),
   questions: (id, status = '', opts = {}) => request('/api/questions?id=' + encodeURIComponent(id) + '&status=' + encodeURIComponent(status), opts),
-  deleteQuestion: (id, setId) => request('/api/questions?id=' + encodeURIComponent(id) + '&set_id=' + encodeURIComponent(setId), { method: 'DELETE' }),
+  deleteQuestion: (id, setId) => request('/api/questions?id=' + encodeURIComponent(id) + '&set_id=' + encodeURIComponent(setId) + '&operation_id=' + encodeURIComponent(newOperationId()), { method: 'DELETE' }),
   answerQuestions: (id, setId, answers) => request('/api/questions/answer', { method: 'POST', body: JSON.stringify({ id, set_id: setId, answers }) }),
   usage: (id, group = 'models', opts = {}) => request('/api/usage?id=' + encodeURIComponent(id) + '&group=' + group, opts),
   agents: (id, opts = {}) => request('/api/agents?id=' + encodeURIComponent(id), opts),
@@ -93,8 +112,8 @@ export const api = {
   bindProject: (id, projectId, create = false) => request('/api/project/bind', { method: 'POST', body: JSON.stringify({ id, project_id: projectId, new_project: create }) }),
   board: (id, opts = {}) => request('/api/board?id=' + encodeURIComponent(id), opts),
   createTask: (id, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task }) }),
-  updateTask: (id, taskId, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, task }) }),
-  deleteTask: (id, taskId) => request('/api/board/task?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId), { method: 'DELETE' }),
+  updateTask: (id, taskId, task, revision = 0) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, revision, task }) }),
+  deleteTask: (id, taskId) => request('/api/board/task?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId) + '&operation_id=' + encodeURIComponent(newOperationId()), { method: 'DELETE' }),
   transition: (id, taskId, status, revision) => request('/api/board/transition', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, status, revision }) }),
   comment: (id, taskId, body) => request('/api/board/comment', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, body }) }),
   taskDetail: (id, taskId, opts = {}) => request('/api/board/task/detail?id=' + encodeURIComponent(id) + '&task=' + encodeURIComponent(taskId), opts),

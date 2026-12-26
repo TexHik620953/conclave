@@ -62,7 +62,7 @@ try {
   // Answering a second set through the API must update the open board via websocket events.
   const second = apiAfter.questions.find(q => q.title === 'Select logging')
   const answerRes = await page.request.post(`${host}/api/questions/answer`, {
-    data: { id: wsId, set_id: second.id, answers: { logs: { id: 'logs', selected: ['pretty'] } } },
+    data: { id: wsId, operation_id: 'e2e-answer-second', set_id: second.id, answers: { logs: { id: 'logs', selected: ['pretty'] } } },
   })
   assert.ok(answerRes.ok(), await answerRes.text())
   await columns.nth(2).locator('.question-card').filter({ hasText: 'Select logging' }).waitFor()

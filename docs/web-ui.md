@@ -21,11 +21,13 @@ name. Pinned projects appear first; pins are stored in the current browser.
 For loaded projects, the counters link directly to pending questions,
 running agents and open tasks.
 
-### Forget workspace
+### Remove workspace from list (legacy name: Forget)
 
 **Remove from list** removes the workspace from the registry and closes its runtime
-instance. It does **not** delete the workspace directory or `.conclave/` data.
-Deleting `.conclave/` is always a manual operation.
+instance. It does **not** delete the workspace directory, conversations, tasks
+or `.conclave/` data. Deleting `.conclave/` is always a manual operation.
+See [terminology.md](terminology.md) for the mapping between Web labels and TUI
+commands.
 
 An active workspace cannot be forgotten until its agents and queue stop.
 

@@ -51,6 +51,8 @@ type postReq struct {
 	PlanOnly               bool            `json:"plan_only"`
 	ExpectedPlan           *bool           `json:"expected_plan"`
 	SessionID              string          `json:"session_id"`
+	SessionVersion         string          `json:"session_version"`
+	OperationID            string          `json:"operation_id"`
 	RunID                  string          `json:"run_id"`
 	ProjectID              string          `json:"project_id"`
 	NewProject             bool            `json:"new_project"`
@@ -277,7 +279,7 @@ func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspa
 
 func (s *Server) postChat(w http.ResponseWriter, r *http.Request) (*workspace, postReq, app.ConversationRef, bool) {
 	ws, req, ok := s.postWorkspace(w, r)
-	ref := app.ConversationRef{ID: req.SessionID, Mode: domain.Mode(req.Mode), PlanOnly: req.ExpectedPlan, LastMessage: req.LastMessage}
+	ref := app.ConversationRef{ID: req.SessionID, Mode: domain.Mode(req.Mode), PlanOnly: req.ExpectedPlan, LastMessage: req.LastMessage, SessionVersion: req.SessionVersion}
 	if ok {
 		if err := ws.App.CheckConversation(ref); err != nil {
 			httpError(w, err, http.StatusConflict)
@@ -1272,12 +1274,29 @@ func (s *Server) boardTask(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if req.TaskID == "" {
 		task, err = ws.App.Tracker().Create(r.Context(), in, "user")
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
 	} else {
+		if req.Revision == 0 {
+			httpError(w, fmt.Errorf("revision is required to update a task"), http.StatusBadRequest)
+			return
+		}
+		current, getErr := ws.App.Tracker().Get(r.Context(), req.TaskID)
+		if getErr != nil {
+			httpError(w, getErr, http.StatusNotFound)
+			return
+		}
+		if current.Revision != req.Revision {
+			httpError(w, tracker.ErrConflict, http.StatusConflict)
+			return
+		}
 		task, err = ws.App.Tracker().Update(r.Context(), req.TaskID, in, "user")
-	}
-	if err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, task)
 }

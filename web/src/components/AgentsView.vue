@@ -2,6 +2,7 @@
 import { Bot } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
+import { createPoller } from '../polling'
 import { readSignal, store } from '../store'
 
 const agents = ref([])
@@ -10,48 +11,31 @@ const loading = ref(false)
 const loaded = ref(false)
 const error = ref('')
 const now = ref(Date.now())
-let loadTimer = null
 let tickTimer = null
 let requestVersion = 0
-let stopped = true
-let failures = 0
 let inFlight = null
 let pending = false
 
-function pollDelay() {
-  return Math.min(2000 * 2 ** Math.min(failures, 4), 30000)
-}
-function clearPollTimer() {
-  if (loadTimer) { clearTimeout(loadTimer); loadTimer = null }
-}
-function syncPolling(delay = pollDelay()) {
-  clearPollTimer()
-  if (stopped || document.hidden || !agents.value.length) return
-  loadTimer = setTimeout(async () => {
-    loadTimer = null
-    if (stopped || document.hidden) return
-    now.value = Date.now()
-    await load()
-  }, delay)
-}
+const poller = createPoller({
+  interval: 2000,
+  run: () => load(),
+  shouldRun: () => !loaded.value || agents.value.length > 0,
+})
 function onVisibility() {
-  if (document.hidden) { clearPollTimer(); return }
-  now.value = Date.now()
-  load()
+  poller.visibility()
+  if (!document.hidden) now.value = Date.now()
 }
 onMounted(() => {
-  stopped = false
-  load()
+  poller.start(true)
   tickTimer = setInterval(() => { if (!document.hidden) now.value = Date.now() }, 1000)
   document.addEventListener('visibilitychange', onVisibility)
 })
 onBeforeUnmount(() => {
-  stopped = true
   if (tickTimer) clearInterval(tickTimer)
-  clearPollTimer()
+  poller.stop()
   document.removeEventListener('visibilitychange', onVisibility)
 })
-watch(() => [store.usageRevision, store.resyncRevision], () => { if (!document.hidden) load() })
+watch(() => [store.usageRevision, store.resyncRevision], () => { if (!document.hidden) poller.trigger() })
 
 async function load() {
   if (!store.workspace) return false
@@ -67,12 +51,10 @@ async function load() {
       lastAttempt.value = data.last_attempt || null
       error.value = ''
       store.stale.agents = false
-      failures = 0
       now.value = Date.now()
       ok = true
     } catch (e) {
-      if (version === requestVersion) {
-        failures++
+      if (version === requestVersion && e?.name !== 'AbortError') {
         store.stale.agents = true
         error.value = e.message
       }
@@ -86,12 +68,7 @@ async function load() {
   })()
   const ok = await inFlight
   inFlight = null
-  if (pending) {
-    pending = false
-    if (!stopped && !document.hidden) load()
-  } else if (!stopped && !document.hidden) {
-    syncPolling(ok ? 2000 : pollDelay())
-  }
+  if (pending) pending = false
   return ok
 }
 

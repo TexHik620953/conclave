@@ -120,6 +120,9 @@ func stateDTO(st app.State) map[string]any {
 		delete(session, "conclave_messages")
 		session["message_count"] = count
 		session["last_message_id"] = lastID
+		if !st.Session.UpdatedAt.IsZero() {
+			session["session_version"] = st.Session.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
 	}
 	return state
 }
