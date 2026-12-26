@@ -27,10 +27,9 @@ try {
 
   const rows = page.locator('.usage-table .usage-row:not(.head)')
   assert.equal(await rows.count(), 2)
+  assert.ok(!(await page.locator('.usage-table').innerText()).includes('Context'), 'usage table should not show transient context')
   const firstRow = rows.nth(0)
   assert.match(await firstRow.innerText(), /model/)
-  assert.match(await firstRow.innerText(), /800 \/ 8\.2k/)
-  assert.match(await firstRow.innerText(), /10%/)
   assert.match(await firstRow.innerText(), /2\.0k/)
   assert.match(await firstRow.locator('.usage-num[data-label="Input"]').innerText(), /400 cached/)
   assert.match(await firstRow.locator('.usage-num[data-label="Output"]').innerText(), /50 reasoning/)
@@ -38,7 +37,6 @@ try {
   assert.match(await firstRow.locator('.usage-num[data-label="Sessions"]').innerText(), /2 tasks/)
   const secondRow = rows.nth(1)
   assert.match(await secondRow.innerText(), /second/)
-  assert.match(await secondRow.innerText(), /300 \/ 4\.1k/)
   assert.match(await secondRow.locator('.usage-num[data-label="Sessions"]').innerText(), /^1$/)
 
   await page.locator('.tabs button').filter({ hasText: 'By session' }).click()
@@ -56,6 +54,7 @@ try {
   assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /model/)
   assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /1\.2k/)
   assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /400 cached/)
+  assert.ok(!(await firstSession.innerText()).includes('Context'), 'session usage should not show transient context')
   assert.match(await firstSession.innerText(), /CNC-1/)
 
   const secondSession = page.locator('.session-usage-card').nth(1)

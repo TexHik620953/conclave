@@ -190,11 +190,7 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	open, _ := ws.App.Tracker().CountOpen(context.Background())
 	qcount, _ := ws.App.Questions().Count(context.Background())
 	pendingQuestion, _ := ws.App.Questions().PendingForSession(context.Background(), st.Session.ID)
-	queueStatus := ws.App.Queue().Status()
-	agents := queueStatus.Active
-	if st.Busy && agents == 0 {
-		agents = 1
-	}
+	agents := len(s.liveAgents(ws))
 	p := map[string]any{
 		"counters":  map[string]any{"board": open, "questions": qcount, "agents": agents},
 		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project},
@@ -614,7 +610,7 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 			models[id] = map[string]any{"context": m.Context, "max_output": m.MaxOutput, "tools": m.Capabilities.Tools, "reasoning": m.Capabilities.Reasoning, "effort": m.Capabilities.Effort}
 		}
 		expandedKey := os.ExpandEnv(p.APIKey)
-		providers[name] = map[string]any{"name": name, "base_url": p.BaseURL, "max_parallel": p.MaxParallel, "has_key": expandedKey != "", "masked_key": config.MaskKey(expandedKey), "models": models}
+		providers[name] = map[string]any{"name": name, "base_url": p.BaseURL, "auth": p.Auth, "max_parallel": p.MaxParallel, "has_key": expandedKey != "", "masked_key": config.MaskKey(expandedKey), "models": models}
 	}
 	profiles := map[string]config.Profile{}
 	for name := range cfg.Profiles {
@@ -622,6 +618,33 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 			profiles[name] = p
 		}
 	}
+	globalProfiles := make([]string, 0, len(profiles))
+	for name := range profiles {
+		globalProfiles = append(globalProfiles, name)
+	}
+	sort.Strings(globalProfiles)
+	var workspaceOverrides []string
+	if id := r.URL.Query().Get("id"); id != "" {
+		if ws := s.get(id); ws != nil {
+			if effective, err := config.Load(ws.Path); err == nil {
+				profiles = map[string]config.Profile{}
+				for name := range effective.Profiles {
+					if p, err := effective.Profile(name); err == nil {
+						profiles[name] = p
+					}
+				}
+				workspaceOverrides = config.WorkspaceProfileOverrides(ws.Path)
+			}
+		}
+	}
+	if workspaceOverrides == nil {
+		workspaceOverrides = []string{}
+	}
+	chatgpt := llm.CurrentChatGPTStatus()
+	s.openaiMu.Lock()
+	openaiPending := s.pending
+	openaiErr := s.openaiErr
+	s.openaiMu.Unlock()
 	mcpServers := map[string]any{}
 	for name, srv := range cfg.MCP {
 		enabled := true
@@ -643,6 +666,7 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 	searchKey := os.ExpandEnv(cfg.Search.APIKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers, "default_profile": cfg.DefaultProfile, "profiles": profiles,
+		"global_profiles": globalProfiles, "workspace_overrides": workspaceOverrides,
 		"mcp": mcpServers,
 		"search": map[string]any{
 			"provider": cfg.Search.Provider, "base_url": cfg.Search.BaseURL,
@@ -650,6 +674,11 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 			"masked_key": config.MaskKey(searchKey),
 		},
 		"server": map[string]any{"address": cfg.Server.Address},
+		"chatgpt": map[string]any{
+			"authenticated": chatgpt.Authenticated, "email": chatgpt.Email,
+			"subject": chatgpt.Subject, "plan_usage": chatgpt.PlanUsage,
+			"expires_at": chatgpt.ExpiresAt, "pending": openaiPending, "error": openaiErr,
+		},
 	})
 }
 
@@ -755,6 +784,7 @@ func (s *Server) configProvider(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		BaseURL     string `json:"base_url"`
 		APIKey      string `json:"api_key"`
+		Auth        string `json:"auth"`
 		MaxParallel int    `json:"max_parallel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -764,7 +794,7 @@ func (s *Server) configProvider(w http.ResponseWriter, r *http.Request) {
 	if req.MaxParallel <= 0 {
 		req.MaxParallel = 8
 	}
-	if err := config.UpsertGlobalProvider(req.Name, config.Provider{BaseURL: req.BaseURL, APIKey: req.APIKey, MaxParallel: req.MaxParallel}); err != nil {
+	if err := config.UpsertGlobalProvider(req.Name, config.Provider{BaseURL: req.BaseURL, APIKey: req.APIKey, Auth: req.Auth, MaxParallel: req.MaxParallel}); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -824,7 +854,18 @@ func (s *Server) configModel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		if err := config.DeleteGlobalProfile(r.URL.Query().Get("name")); err != nil {
+		name := r.URL.Query().Get("name")
+		if wsID := r.URL.Query().Get("id"); wsID != "" {
+			ws := s.get(wsID)
+			if ws == nil {
+				httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+				return
+			}
+			if err := config.DeleteWorkspaceProfile(ws.Path, name); err != nil {
+				httpError(w, err, http.StatusBadRequest)
+				return
+			}
+		} else if err := config.DeleteGlobalProfile(name); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
 		}
@@ -832,11 +873,34 @@ func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name    string         `json:"name"`
-		Profile config.Profile `json:"profile"`
+		Name        string         `json:"name"`
+		Profile     config.Profile `json:"profile"`
+		WorkspaceID string         `json:"workspace_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	if req.WorkspaceID != "" {
+		ws := s.get(req.WorkspaceID)
+		if ws == nil {
+			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+			return
+		}
+		cfg, err := config.Load(ws.Path)
+		if err != nil {
+			httpError(w, err, http.StatusInternalServerError)
+			return
+		}
+		if err := cfg.ValidateProfile(req.Name, req.Profile); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		if err := config.UpsertWorkspaceProfile(ws.Path, req.Name, req.Profile); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.reloadResult())
 		return
 	}
 	cfg, err := config.LoadGlobalOnly()
@@ -1321,10 +1385,7 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 			} else if q > 0 {
 				state = "waiting"
 			}
-			agents := queue.Active
-			if st.Busy && agents == 0 {
-				agents = 1
-			}
+			agents := len(s.liveAgents(ws))
 			item["active"], item["state"], item["running_agents"], item["open_tasks"], item["pending_questions"] = active, state, agents, open, q
 		}
 		out = append(out, item)

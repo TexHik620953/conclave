@@ -51,6 +51,7 @@ type Task struct {
 	Assignee         string     `json:"assignee,omitempty"`
 	RunID            string     `json:"run_id,omitempty"`
 	BatchID          string     `json:"batch_id,omitempty"`
+	WorkerID         string     `json:"worker_id,omitempty"`
 	Attempts         int        `json:"attempts"`
 	Branch           string     `json:"branch,omitempty"`
 	BaseCommit       string     `json:"base_commit,omitempty"`
@@ -150,6 +151,7 @@ type CreateInput struct {
 	Assignee         string
 	RunID            string
 	BatchID          string
+	WorkerID         string
 	BaseCommit       string
 }
 

@@ -26,6 +26,7 @@ const sections = [
 const section = computed(() => sections.find(([id]) => id === tab.value))
 const profileName = ref('')
 const defaultProfile = ref('')
+const workspaceOverrides = ref([])
 const profileForm = ref(null)
 const profileBaseline = ref('')
 const newProfileName = ref('')
@@ -53,6 +54,10 @@ let testVersion = 0
 const testing = ref(false)
 const addingProvider = ref(false)
 const editingProvider = ref(false)
+const openaiLoginPending = ref(false)
+const openaiLoginError = ref('')
+const openaiLoginUrl = ref('')
+let openaiPollTimer = null
 const deleteArmed = ref(false)
 const deleteModelArmed = ref('')
 const addingModel = ref('')
@@ -111,6 +116,8 @@ onBeforeUnmount(() => {
   clearTimeout(profileTimer)
 })
 const profileNames = computed(() => Object.keys(cfg.value?.profiles || {}).sort())
+const globalProfileNames = computed(() => (cfg.value?.global_profiles?.length ? [...cfg.value.global_profiles] : profileNames.value).sort())
+function isWorkspaceOverride(name) { return workspaceOverrides.value.includes(name) }
 const allModels = computed(() => {
   const out = []
   for (const p of Object.values(cfg.value?.providers || {})) {
@@ -230,10 +237,14 @@ function splitCommand(raw) {
 }
 
 onMounted(load)
+async function loadConfig() {
+  cfg.value = await api.config(store.workspace?.id)
+  workspaceOverrides.value = cfg.value?.workspace_overrides || []
+}
 async function load() {
   loading.value = true
   try {
-    cfg.value = await api.config()
+    await loadConfig()
     const activeModel = store.state?.session?.mode === 'conclave' ? store.profile?.master?.model : store.state?.session?.model
     const activeProvider = activeModel?.split('/')[0]
     if (!selected.value) selected.value = cfg.value.providers[activeProvider] ? activeProvider : providers.value[0]?.name || ''
@@ -248,7 +259,7 @@ async function load() {
   finally { loading.value = false }
 }
 async function refresh() {
-  cfg.value = await api.config()
+  await loadConfig()
   if (store.workspace) refreshState().catch(e => toast(e.message, 'error'))
 }
 function selectProvider(name) {
@@ -274,6 +285,67 @@ function startAdd() {
   keyArmed.value = false
   resetTest()
   configError.value = ''
+}
+function stopOpenAIPoll() {
+  if (openaiPollTimer) clearTimeout(openaiPollTimer)
+  openaiPollTimer = null
+}
+async function pollOpenAILogin() {
+  try {
+    const st = await api.openaiLoginStatus()
+    if (st.authenticated) {
+      openaiLoginPending.value = false
+      openaiLoginError.value = ''
+      stopOpenAIPoll()
+      await refresh()
+      toast(st.plan_usage ? 'Signed in with ChatGPT' : 'Signed in, but ChatGPT plan usage was not granted')
+      return
+    }
+    if (st.error) {
+      openaiLoginPending.value = false
+      openaiLoginError.value = st.error
+      stopOpenAIPoll()
+      await refresh()
+      return
+    }
+    if (st.pending) {
+      openaiPollTimer = setTimeout(pollOpenAILogin, 1500)
+    } else {
+      openaiLoginPending.value = false
+    }
+  } catch (e) {
+    openaiLoginPending.value = false
+    openaiLoginError.value = e.message
+  }
+}
+async function openaiLogin() {
+  openaiLoginError.value = ''
+  openaiLoginUrl.value = ''
+  stopOpenAIPoll()
+  try {
+    const res = await api.openaiLogin()
+    openaiLoginUrl.value = res.auth_url || ''
+    openaiLoginPending.value = true
+    openaiPollTimer = setTimeout(pollOpenAILogin, 1500)
+  } catch (e) {
+    openaiLoginPending.value = false
+    openaiLoginError.value = e.message
+    toast(e.message, 'error')
+  }
+}
+async function openaiLogout() {
+  stopOpenAIPoll()
+  openaiLoginPending.value = false
+  openaiLoginError.value = ''
+  openaiLoginUrl.value = ''
+  try {
+    await api.openaiLogout()
+    await refresh()
+    toast('Signed out of ChatGPT')
+  } catch (e) {
+    openaiLoginError.value = e.message
+    toast(e.message, 'error')
+  }
 }
 function cancelEdit() {
   const name = selected.value || providers.value[0]?.name
@@ -531,9 +603,10 @@ async function saveProfile() {
   const error = validateProfileForm()
   if (error) { configError.value = error; toast(error, 'error'); return }
   const profile = profilePayload(profileForm.value)
+  const workspaceId = store.workspace && isWorkspaceOverride(profileName.value) ? store.workspace.id : ''
   savingProfile.value = true
   try {
-    await api.saveProfile(profileName.value, profile)
+    await api.saveProfile(profileName.value, profile, workspaceId)
     await refresh()
     loadProfile(profileName.value, true)
     toast('Profile saved')
@@ -557,9 +630,10 @@ async function removeProfile() {
   savingProfile.value = true
   configError.value = ''
   try {
-    await api.deleteProfile(profileName.value)
+    const workspaceId = store.workspace && isWorkspaceOverride(profileName.value) ? store.workspace.id : ''
+    await api.deleteProfile(profileName.value, workspaceId)
     await refresh()
-    loadProfile(cfg.value.default_profile, true)
+    loadProfile((store.workspace && store.profileName) || cfg.value.default_profile, true)
     toast('Profile deleted')
   } catch (e) { configError.value = e.message; toast(e.message, 'error') }
   finally { savingProfile.value = false }
@@ -765,7 +839,7 @@ async function clearSearchKey() {
         </div>
         <div class="field">
           <span>Global default profile</span>
-          <AppSelect v-model="defaultProfile" :options="profileNames" :disabled="savingDefault"
+          <AppSelect v-model="defaultProfile" :options="globalProfileNames" :disabled="savingDefault"
             aria-label="Global default profile" @change="saveDefaultProfile" />
           <small>Used by workspaces without their own profile.</small>
         </div>
@@ -776,6 +850,7 @@ async function clearSearchKey() {
               <span class="provider-name">{{ p }}</span>
               <span v-if="p === cfg.default_profile" class="mini-badge accent">Default</span>
               <span v-if="store.workspace && p === store.profileName" class="mini-badge">Active</span>
+              <span v-if="isWorkspaceOverride(p)" class="mini-badge" title="Defined in this workspace's .conclave/config.yaml">Workspace</span>
             </span>
             <small>{{ cfg.profiles?.[p]?.agent?.model || 'No chat model' }}</small>
           </button>
@@ -795,6 +870,10 @@ async function clearSearchKey() {
           <div class="editor-head">
             <div><h3>{{ profileName }} <span v-if="profileDirty" class="dirty-pill">Unsaved changes</span></h3><p class="muted">Model routing and worker limits</p></div>
             <button v-if="profileName !== cfg.default_profile" class="btn ghost danger" :disabled="savingProfile" @click="removeProfile">{{ deleteArmed ? 'Confirm delete' : 'Delete profile' }}</button>
+          </div>
+          <div v-if="isWorkspaceOverride(profileName)" class="workspace-override-note">
+            <b>Workspace override</b>
+            <span>Defined in this workspace's <code>.conclave/config.yaml</code>. Saving updates the workspace copy; other workspaces keep the global profile.</span>
           </div>
           <div class="form-row">
             <div class="field"><span>Default chat model</span><AppSelect v-model="profileForm.agent.model" :options="allModels" aria-label="Default chat model" /></div>
@@ -848,7 +927,7 @@ async function clearSearchKey() {
       <aside class="provider-side">
         <button v-for="p in providers" :key="p.name" :disabled="saving" :class="['provider-item', { active: selected === p.name }]" @click="selectProvider(p.name)">
           <span class="provider-name">{{ p.name }}</span>
-          <small>{{ Object.keys(p.models || {}).length }} configured · {{ p.has_key ? 'Key saved' : 'No key' }}</small>
+          <small>{{ Object.keys(p.models || {}).length }} configured · {{ p.auth === 'chatgpt' ? (cfg.chatgpt?.authenticated ? 'ChatGPT signed in' : 'ChatGPT login') : (p.has_key ? 'Key saved' : 'No key') }}</small>
         </button>
       </aside>
 
@@ -881,7 +960,33 @@ async function clearSearchKey() {
             <div v-else class="editor-actions">
               <button class="btn" :disabled="testing" @click="testProvider">{{ testing ? 'Checking…' : 'Test connection & find models' }}</button>
               <span class="muted">Concurrent request limit: {{ current.max_parallel || 8 }}</span>
-              <span class="muted">{{ current.has_key ? 'API key saved' : 'No API key saved' }}</span>
+              <span class="muted">{{ current.auth === 'chatgpt' ? (cfg.chatgpt?.authenticated ? 'ChatGPT sign-in active' : 'ChatGPT sign-in required') : (current.has_key ? 'API key saved' : 'No API key saved') }}</span>
+            </div>
+            <div v-if="current.auth === 'chatgpt'" class="editor-card openai-auth-card">
+              <div class="editor-head">
+                <div>
+                  <h3>ChatGPT login</h3>
+                  <p class="muted">Use your ChatGPT plan with Sign in with ChatGPT instead of an API key.</p>
+                </div>
+              </div>
+              <template v-if="cfg.chatgpt?.authenticated">
+                <p class="config-note">
+                  Signed in as <b>{{ cfg.chatgpt.email || cfg.chatgpt.subject || 'ChatGPT account' }}</b>.
+                  <span v-if="!cfg.chatgpt.plan_usage"> ChatGPT plan usage permission is not granted; sign in again to approve it.</span>
+                </p>
+                <div class="editor-actions">
+                  <button class="btn small ghost" :disabled="openaiLoginPending" @click="openaiLogin">{{ openaiLoginPending ? 'Waiting for browser…' : 'Sign in again' }}</button>
+                  <button class="btn small ghost danger" @click="openaiLogout">Sign out</button>
+                </div>
+              </template>
+              <template v-else>
+                <p class="config-note">Eligible ChatGPT Plus/Pro accounts can use their plan for eligible OpenAI models. No API key is needed.</p>
+                <div class="editor-actions">
+                  <button class="btn primary" :disabled="openaiLoginPending" @click="openaiLogin">{{ openaiLoginPending ? 'Waiting for browser…' : 'Sign in with ChatGPT' }}</button>
+                  <a v-if="openaiLoginUrl" :href="openaiLoginUrl" target="_blank" rel="noreferrer" class="btn small ghost">Open sign-in page</a>
+                </div>
+              </template>
+              <p v-if="openaiLoginError" role="alert" class="config-note error-text">{{ openaiLoginError }}</p>
             </div>
             <div v-if="testResult" role="status" class="connection-result" :class="{ success: testResult.startsWith('Connected') }">
               {{ testResult }}

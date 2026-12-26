@@ -264,3 +264,122 @@ func TestDeleteLastProviderReassignsProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceProfileOverrideLifecycle(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	global := GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(global, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: x
+    models:
+      model: {context: 8192, max_output: 1024, capabilities: {tools: true}}
+      other: {context: 8192, max_output: 1024, capabilities: {tools: true}}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir()
+	override := Profile{
+		Agent:  AgentConfig{Model: "fake/other", Effort: "low"},
+		Master: AgentConfig{Model: "fake/other", Effort: "medium"},
+	}
+	if err := UpsertWorkspaceProfile(project, "default", override); err != nil {
+		t.Fatal(err)
+	}
+	if names := WorkspaceProfileOverrides(project); len(names) != 1 || names[0] != "default" {
+		t.Fatalf("overrides = %v", names)
+	}
+	effective, err := Load(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := effective.Profile("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Agent.Model != "fake/other" || p.Master.Model != "fake/other" {
+		t.Fatalf("effective profile = %#v", p)
+	}
+	if err := DeleteWorkspaceProfile(project, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if names := WorkspaceProfileOverrides(project); len(names) != 0 {
+		t.Fatalf("overrides after delete = %v", names)
+	}
+}
+
+func TestOllamaProviderAlwaysPresent(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	global := GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw := `version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: x
+    models:
+      model: {context: 8192, max_output: 1024, capabilities: {tools: true}}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`
+	if err := os.WriteFile(global, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Providers["ollama"]; !ok {
+		t.Fatal("ollama provider missing from loaded config")
+	}
+	if _, err := cfg.ResolveModel("ollama/qwen3.5:9b"); err != nil {
+		t.Fatalf("default ollama model missing: %v", err)
+	}
+	persisted, err := os.ReadFile(global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(persisted), "ollama:") || !strings.Contains(string(persisted), "qwen3.5:9b:") {
+		t.Fatalf("ollama provider was not persisted into global config:\n%s", persisted)
+	}
+	if err := DeleteGlobalProvider("ollama"); err == nil {
+		t.Fatal("built-in ollama provider was deleted")
+	}
+}
+
+func TestGlobalProviderAuthPersists(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := UpsertGlobalProvider("openai", Provider{BaseURL: "https://api.openai.com/v1", Auth: "chatgpt", MaxParallel: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertGlobalModel("openai", "gpt-test", Model{Context: 1050000, MaxOutput: 131072, Capabilities: Capabilities{Tools: true, Reasoning: true, Effort: true}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadGlobalRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Providers["openai"]
+	if p.Auth != "chatgpt" || len(p.Models) != 1 {
+		t.Fatalf("openai provider = %#v", p)
+	}
+	if _, ok := cfg.Providers["ollama"]; !ok {
+		t.Fatal("ollama provider missing after global config write")
+	}
+}

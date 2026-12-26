@@ -11,6 +11,7 @@ import (
 
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/event"
+	"github.com/texhik/conclave/internal/llm"
 )
 
 //go:embed all:dist
@@ -23,6 +24,10 @@ type Server struct {
 	global     *event.Bus
 	logMu      sync.Mutex
 	logs       []string
+	openaiMu   sync.Mutex
+	openaiAuth *llm.ChatGPTLogin
+	pending    bool
+	openaiErr  string
 }
 
 type workspace struct {
@@ -76,6 +81,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/config/search", s.configSearch)
 	mux.HandleFunc("/api/config/server", s.configServer)
 	mux.HandleFunc("/api/config/test", s.configTest)
+	mux.HandleFunc("/api/config/openai/login", s.openaiLoginStart)
+	mux.HandleFunc("/api/config/openai/status", s.openaiLoginStatus)
+	mux.HandleFunc("/api/config/openai/logout", s.openaiLogout)
 	mux.HandleFunc("/api/providers", s.providers)
 	mux.HandleFunc("/api/providers/models", s.providerModels)
 	mux.HandleFunc("/api/providers/model", s.providerModel)

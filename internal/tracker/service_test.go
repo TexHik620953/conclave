@@ -394,3 +394,21 @@ func TestResultVersionsAndVerdict(t *testing.T) {
 		t.Fatalf("after approve: %#v", results)
 	}
 }
+
+func TestWorkerIDRestrictsClaim(t *testing.T) {
+	tr := testTracker(t)
+	ctx := context.Background()
+	task, err := tr.Create(ctx, CreateInput{
+		Title: "implementation", Complexity: 2, Status: StatusReady, WorkerID: "coder", CreatedBy: "master",
+	}, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := tr.ClaimNext(ctx, "researcher", []WorkerSlot{{ID: "researcher", Complexities: []int{2}}}, time.Minute); err != nil || claimed != nil {
+		t.Fatalf("wrong worker claimed task: %#v %v", claimed, err)
+	}
+	claimed, err := tr.ClaimNext(ctx, "coder", []WorkerSlot{{ID: "coder", Complexities: []int{2}}}, time.Minute)
+	if err != nil || claimed == nil || claimed.ID != task.ID || claimed.Assignee != "coder" {
+		t.Fatalf("claimed = %#v, err = %v", claimed, err)
+	}
+}

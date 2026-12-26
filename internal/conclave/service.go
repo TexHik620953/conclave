@@ -63,17 +63,19 @@ type Service struct {
 	startQueue func(context.Context) error
 	pauseQueue func()
 
-	mu          sync.Mutex
-	run         *domain.Run
-	pendingPlan *domain.Plan
-	messages    []domain.Message
-	busy        bool
-	running     bool
-	finishFlag  bool
-	newPool     bool
-	lastSummary string
-	cancel      context.CancelFunc
-	runIDValue  atomic.Value
+	mu            sync.Mutex
+	run           *domain.Run
+	pendingPlan   *domain.Plan
+	messages      []domain.Message
+	busy          bool
+	running       bool
+	finishFlag    bool
+	newPool       bool
+	planSubmitted bool
+	stopTurn      bool
+	lastSummary   string
+	cancel        context.CancelFunc
+	runIDValue    atomic.Value
 }
 
 type Snapshot struct {
@@ -102,14 +104,16 @@ func New(deps Deps) *Service {
 			CreatedAt:     time.Now(), UpdatedAt: time.Now(),
 		},
 	}
-	if runs, err := deps.Store.ListRuns(context.Background(), deps.SessionID, 20); err == nil {
-		for _, candidate := range runs {
-			// Ignore empty runs left behind by a previous server start.
-			if len(candidate.Tasks) == 0 && candidate.Plan == nil && candidate.Goal == "" && candidate.Usage.Requests == 0 {
-				continue
+	if deps.Store != nil {
+		if runs, err := deps.Store.ListRuns(context.Background(), deps.SessionID, 20); err == nil {
+			for _, candidate := range runs {
+				// Ignore empty runs left behind by a previous server start.
+				if len(candidate.Tasks) == 0 && candidate.Plan == nil && candidate.Goal == "" && candidate.Usage.Requests == 0 {
+					continue
+				}
+				s.run = candidate
+				break
 			}
-			s.run = candidate
-			break
 		}
 	}
 	if s.run.MaxIterations <= 0 {
@@ -129,8 +133,10 @@ func New(deps Deps) *Service {
 		s.save()
 	}
 	s.runIDValue.Store(s.run.ID)
-	if sess, err := deps.Store.LoadSession(context.Background(), deps.SessionID); err == nil && sess != nil {
-		s.messages = append([]domain.Message(nil), sess.ConclaveMessages...)
+	if deps.Store != nil {
+		if sess, err := deps.Store.LoadSession(context.Background(), deps.SessionID); err == nil && sess != nil {
+			s.messages = append([]domain.Message(nil), sess.ConclaveMessages...)
+		}
 	}
 	return s
 }
@@ -156,7 +162,7 @@ func (s *Service) recoverPendingPlan(runID string) *domain.Plan {
 		plan.Tasks = append(plan.Tasks, domain.Task{
 			ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
 			Complexity: bt.Complexity, Priority: bt.Priority, Acceptance: bt.Acceptance,
-			DependsOn: bt.DependsOn, WriteScope: bt.WriteScope, Kind: bt.Kind,
+			DependsOn: bt.DependsOn, WriteScope: bt.WriteScope, Kind: bt.Kind, WorkerID: bt.WorkerID,
 			Status: domain.TaskPending,
 		})
 	}
@@ -176,6 +182,26 @@ func (s *Service) Running() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running
+}
+
+func (s *Service) requestTurnStop() {
+	s.mu.Lock()
+	s.stopTurn = true
+	s.mu.Unlock()
+}
+
+func (s *Service) resetTurnStop() {
+	s.mu.Lock()
+	s.stopTurn = false
+	s.mu.Unlock()
+}
+
+func (s *Service) consumeTurnStop() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stop := s.stopTurn
+	s.stopTurn = false
+	return stop
 }
 
 func (s *Service) recordUsage(rec domain.UsageRecord, agentID string) {
@@ -305,6 +331,17 @@ func (s *Service) MasterModel() string {
 	return s.profile.Agent.Model
 }
 
+func (s *Service) originalUserRequest() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.messages {
+		if m.Role == domain.RoleUser && strings.TrimSpace(m.Content) != "" {
+			return m.Content
+		}
+	}
+	return ""
+}
+
 func (s *Service) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -375,7 +412,6 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 	tools.AddWebSearch(reg, s.cfg.Search)
 	reg.Add(submitPlanTool{svc: s})
 	if s.tasks != nil {
-		reg.Add(createTaskTool{tr: s.tasks})
 		reg.Add(listTasksTool{tr: s.tasks})
 		reg.Add(commentTaskTool{tr: s.tasks})
 	}
@@ -388,8 +424,9 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 		effort = "high"
 	}
 	system := prompt.Build(s.cfg, s.profile, domain.ModeConclave, s.cwd,
-		"Call submit_plan when the task DAG is ready. The user must approve it before workers start.")
+		"Call submit_plan ONCE when the task DAG is ready. After submit_plan succeeds, stop calling tools and reply with a short plan summary. The user must approve the plan before workers start.")
 	streamed := false
+	s.resetTurnStop()
 	rt := agent.New(agent.Config{
 		AgentID: "master", SessionID: s.sessionID, RunID: s.runID(),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: s.profile.Master.MaxSteps,
@@ -402,6 +439,7 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 			_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
 			s.mu.Unlock()
 		},
+		StopAfterTools: func([]domain.Message) bool { return s.consumeTurnStop() },
 	})
 	res, err := rt.Run(ctx, history)
 	s.mu.Lock()
@@ -458,6 +496,10 @@ func (s *Service) Approve(ctx context.Context) error {
 	s.publish("plan.approved", "", plan)
 	s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": s.run.ID})
 	if s.tasks != nil && s.startQueue != nil {
+		if err := s.prepareWorkspace(ctx, gitx.Repo{Dir: s.cwd}); err != nil {
+			s.fail("prepare workspace: " + err.Error())
+			return err
+		}
 		ids := make([]string, 0, len(plan.Tasks))
 		for _, t := range plan.Tasks {
 			if t.BoardID != "" {
@@ -598,7 +640,7 @@ func (s *Service) adoptReviewTasks(ctx context.Context) {
 		}
 		s.run.Tasks = append(s.run.Tasks, domain.Task{
 			ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
-			Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind,
+			Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind, WorkerID: bt.WorkerID,
 			Status: domain.TaskReview,
 		})
 	}
@@ -652,10 +694,37 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 	if len(plan.Tasks) == 0 {
 		return fmt.Errorf("plan has no tasks")
 	}
+	s.mu.Lock()
+	if s.run != nil && s.run.Phase == domain.RunApproval && s.pendingPlan != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("a plan is already awaiting approval; do not submit another plan")
+	}
+	if s.planSubmitted {
+		s.mu.Unlock()
+		return fmt.Errorf("a follow-up plan has already been submitted; wait for it to run")
+	}
+	s.mu.Unlock()
 	if err := s.validatePlan(&plan); err != nil {
 		return err
 	}
 	if s.tasks != nil {
+		var ctxText strings.Builder
+		fmt.Fprintf(&ctxText, "Conclave run %s", s.runID())
+		if strings.TrimSpace(plan.Goal) != "" {
+			fmt.Fprintf(&ctxText, "\n\nTeam goal:\n%s", strings.TrimSpace(plan.Goal))
+		}
+		if len(plan.Acceptance) > 0 {
+			ctxText.WriteString("\n\nTeam acceptance criteria:\n- ")
+			ctxText.WriteString(strings.Join(plan.Acceptance, "\n- "))
+		}
+		if len(plan.Constraints) > 0 {
+			ctxText.WriteString("\n\nTeam constraints:\n- ")
+			ctxText.WriteString(strings.Join(plan.Constraints, "\n- "))
+		}
+		if original := strings.TrimSpace(s.originalUserRequest()); original != "" {
+			fmt.Fprintf(&ctxText, "\n\nOriginal user request:\n%s", clipText(original, 6000))
+		}
+		taskContext := ctxText.String()
 		boardIDs := map[string]string{}
 		for i := range plan.Tasks {
 			t := &plan.Tasks[i]
@@ -672,10 +741,11 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 				priority = 3
 			}
 			bt, err := s.tasks.Create(ctx, tracker.CreateInput{
-				Title: t.Title, Description: t.Spec, Context: "Conclave run " + s.runID(),
+				Title: t.Title, Description: t.Spec, Context: taskContext,
 				Complexity: maxInt(complexity, 1), Priority: maxInt(priority, 1), Status: tracker.StatusBacklog,
 				Component: "", Labels: nil, Epic: "",
 				WriteScope: t.WriteScope, Acceptance: t.Acceptance,
+				Kind: t.Kind, WorkerID: t.WorkerID,
 				CreatedBy: "master", OriginSessionID: s.sessionID,
 			}, "master")
 			if err != nil {
@@ -733,11 +803,13 @@ func (s *Service) submitPlan(ctx context.Context, plan domain.Plan) error {
 		s.run.Goal = plan.Goal
 		s.run.Iteration++
 		s.newPool = true
+		s.planSubmitted = true
 	default:
 		return fmt.Errorf("cannot submit a plan in phase %s", s.run.Phase)
 	}
 	go s.save()
 	s.publish("plan.ready", "", plan)
+	s.stopTurn = true
 	return nil
 }
 
@@ -763,8 +835,14 @@ func (s *Service) canFinish() error {
 		if t.Status == domain.TaskFailed || t.Status == domain.TaskCanceled {
 			return fmt.Errorf("cannot finish: task %s is %s", t.ID, t.Status)
 		}
+		if t.Status == domain.TaskReview {
+			return fmt.Errorf("cannot finish: task %s is still awaiting review; decide it first", t.ID)
+		}
+		if t.Status == domain.TaskBlocked {
+			return fmt.Errorf("cannot finish: task %s is blocked; resolve its blockers first", t.ID)
+		}
 		if t.Status == domain.TaskPending || t.Status == domain.TaskRunning || t.Status == domain.TaskQueued {
-			return fmt.Errorf("cannot finish: task %s is still %s; approve/reject it first", t.ID, t.Status)
+			return fmt.Errorf("cannot finish: task %s is still %s; wait for it to finish", t.ID, t.Status)
 		}
 	}
 	if researchGoal && !hasResearch {
@@ -777,7 +855,24 @@ func (s *Service) finish(summary string) {
 	s.mu.Lock()
 	s.finishFlag = true
 	s.lastSummary = summary
+	s.stopTurn = true
 	s.mu.Unlock()
+}
+
+func hasWriteWorker(w config.WorkerConfig) bool {
+	if len(w.Tools) == 0 {
+		return true
+	}
+	for _, name := range w.Tools {
+		if name == "write_file" || name == "edit_file" {
+			return true
+		}
+	}
+	return false
+}
+
+func readOnlyWorker(w config.WorkerConfig) bool {
+	return !hasWriteWorker(w)
 }
 
 func (s *Service) validatePlan(plan *domain.Plan) error {
@@ -799,6 +894,13 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 			}
 			t.WorkerID = w.ID
 		}
+		if t.Kind == "" {
+			if strings.EqualFold(w.ID, "researcher") || strings.EqualFold(w.ID, "research") {
+				t.Kind = "research"
+			} else {
+				t.Kind = "work"
+			}
+		}
 		t.Model = w.Model
 		t.Status = domain.TaskPending
 	}
@@ -812,7 +914,132 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 	if cycle := findCycle(plan.Tasks); cycle != "" {
 		return fmt.Errorf("task dependency cycle: %s", cycle)
 	}
+	workers := map[string]config.WorkerConfig{}
+	for _, w := range s.profile.Workers {
+		workers[w.ID] = w
+	}
+	var verifierID string
+	for _, w := range s.profile.Workers {
+		id := strings.ToLower(w.ID)
+		if id == "verifier" || id == "reviewer" {
+			verifierID = w.ID
+			break
+		}
+	}
+	for i := range plan.Tasks {
+		a := plan.Tasks[i]
+		wa, ok := workers[a.WorkerID]
+		if ok && hasWriteWorker(wa) && len(a.WriteScope) == 0 {
+			return fmt.Errorf("task %q must define a non-empty write_scope for worker %s", a.ID, a.WorkerID)
+		}
+		for j := i + 1; j < len(plan.Tasks); j++ {
+			b := plan.Tasks[j]
+			wb, ok := workers[b.WorkerID]
+			if !ok || !hasWriteWorker(wb) {
+				continue
+			}
+			if !scopesOverlap(a.WriteScope, b.WriteScope) {
+				continue
+			}
+			if hasDependencyPath(plan.Tasks, a.ID, b.ID) || hasDependencyPath(plan.Tasks, b.ID, a.ID) {
+				continue
+			}
+			return fmt.Errorf("tasks %q and %q touch the same package/directory (%s); add depends_on so they run in order or split their write_scope", a.ID, b.ID, scopeDir(a.WriteScope[0]))
+		}
+	}
+	if verifierID != "" {
+		var qa *domain.Task
+		for i := range plan.Tasks {
+			if plan.Tasks[i].WorkerID == verifierID {
+				qa = &plan.Tasks[i]
+				break
+			}
+		}
+		if qa == nil {
+			return fmt.Errorf("plan must include a final read-only QA task assigned to worker %q", verifierID)
+		}
+		if len(qa.WriteScope) > 0 {
+			return fmt.Errorf("QA task %q is read-only and must have write_scope []", qa.ID)
+		}
+		for _, other := range plan.Tasks {
+			if other.ID == qa.ID || other.WorkerID == verifierID {
+				continue
+			}
+			if other.Kind == "research" {
+				continue
+			}
+			if !hasDependencyPath(plan.Tasks, qa.ID, other.ID) {
+				return fmt.Errorf("QA task %q must depend on %q", qa.ID, other.ID)
+			}
+		}
+	}
 	return nil
+}
+
+func normalizeScope(scope string) string {
+	scope = strings.TrimSpace(filepath.ToSlash(scope))
+	scope = strings.TrimPrefix(scope, "./")
+	scope = strings.TrimSuffix(scope, "/")
+	return scope
+}
+
+func scopeDir(scope string) string {
+	scope = normalizeScope(scope)
+	if scope == "" {
+		return ""
+	}
+	if strings.ContainsAny(scope, "*?[") {
+		return filepath.ToSlash(filepath.Dir(scope))
+	}
+	base := filepath.Base(scope)
+	if strings.Contains(base, ".") {
+		return filepath.ToSlash(filepath.Dir(scope))
+	}
+	return scope
+}
+
+func scopesOverlap(a, b []string) bool {
+	for _, rawX := range a {
+		x := scopeDir(rawX)
+		if x == "" {
+			continue
+		}
+		for _, rawY := range b {
+			y := scopeDir(rawY)
+			if y == "" {
+				continue
+			}
+			if x == y || strings.HasPrefix(x, y+"/") || strings.HasPrefix(y, x+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasDependencyPath(tasks []domain.Task, from, to string) bool {
+	byID := map[string]domain.Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	seen := map[string]bool{}
+	var visit func(string) bool
+	visit = func(id string) bool {
+		if id == to {
+			return true
+		}
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		for _, dep := range byID[id].DependsOn {
+			if visit(dep) {
+				return true
+			}
+		}
+		return false
+	}
+	return visit(from)
 }
 
 func findCycle(tasks []domain.Task) string {
@@ -865,79 +1092,39 @@ func (s *Service) watchBatch(ctx context.Context) {
 			s.fail("read batch: " + err.Error())
 			return
 		}
-		// Decomposed child tasks inherit the parent batch. Include them in the
-		// run model so the master review sees their results and finish_run can
-		// close them like regular pool tasks.
-		s.mu.Lock()
-		known := map[string]bool{}
-		for _, t := range s.run.Tasks {
-			if t.BoardID != "" {
-				known[t.BoardID] = true
-			}
-		}
-		for _, bt := range tasks {
-			if known[bt.ID] {
-				continue
-			}
-			s.run.Tasks = append(s.run.Tasks, domain.Task{
-				ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
-				Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind,
-				Status: domain.TaskPending,
-			})
-		}
-		s.mu.Unlock()
+		s.includeBatchTasks(tasks)
 		terminal := len(tasks) > 0
-		hasWork := false
 		for _, t := range tasks {
 			switch t.Status {
 			case tracker.StatusReady, tracker.StatusClaimed, tracker.StatusInProgress:
 				terminal = false
-				hasWork = true
 			}
 		}
 		if !terminal {
-			_ = hasWork
-			select {
-			case <-ctx.Done():
+			if !sleepCtx(ctx, time.Second) {
 				return
-			case <-time.After(time.Second):
 			}
 			continue
 		}
-		// sync board results into the run
-		s.mu.Lock()
-		byBoard := map[string]tracker.Task{}
-		for _, t := range tasks {
-			byBoard[t.ID] = t
+		s.syncRunFromBoard(tasks)
+
+		// Pause the queue during review so newly unblocked dependents and
+		// follow-up tasks cannot start before approved branches are integrated.
+		if s.pauseQueue != nil {
+			s.pauseQueue()
 		}
-		for i := range s.run.Tasks {
-			bt, ok := byBoard[s.run.Tasks[i].BoardID]
-			if !ok {
-				continue
-			}
-			s.run.Tasks[i].Branch = bt.Branch
-			s.run.Tasks[i].Commit = bt.Commit
-			switch bt.Status {
-			case tracker.StatusDone:
-				s.run.Tasks[i].Status = domain.TaskDone
-			case tracker.StatusReview:
-				s.run.Tasks[i].Status = domain.TaskReview
-			case tracker.StatusBlocked:
-				s.run.Tasks[i].Status = domain.TaskFailed
-			case tracker.StatusBacklog:
-				if bt.FailureReason != "" {
-					s.run.Tasks[i].Status = domain.TaskFailed
-				}
-			case tracker.StatusCancelled:
-				s.run.Tasks[i].Status = domain.TaskCanceled
-			}
-		}
-		s.mu.Unlock()
 		if err := s.reviewWithMaster(ctx); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			s.fail("master review: " + err.Error())
+			return
+		}
+		if err := s.mergeApprovedTasks(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.fail("merge approved tasks: " + err.Error())
 			return
 		}
 		s.mu.Lock()
@@ -946,37 +1133,225 @@ func (s *Service) watchBatch(ctx context.Context) {
 		summary := s.lastSummary
 		s.finishFlag = false
 		s.newPool = false
+		s.planSubmitted = false
 		s.mu.Unlock()
 		if finish {
-			s.completeBatch("")
-			return
-		}
-		if !newPool {
 			s.completeBatch(summary)
 			return
 		}
-		if iteration+1 >= maxIter {
-			s.mu.Lock()
-			s.run.Phase = domain.RunPaused
-			s.run.Error = fmt.Sprintf("maximum iterations reached (%d)", maxIter)
-			s.mu.Unlock()
-			s.save()
+
+		tasks, err = s.tasks.ByBatch(ctx, runID)
+		if err != nil {
+			s.fail("read batch: " + err.Error())
 			return
 		}
-		s.approveReviewTasks(context.Background())
-		s.mu.Lock()
-		s.run.Iteration++
-		s.run.Phase = domain.RunRunning
-		ids := make([]string, 0, len(s.run.Tasks))
-		for _, t := range s.run.Tasks {
-			if t.BoardID != "" && (t.Status == domain.TaskPending || t.Status == domain.TaskBlocked) {
-				ids = append(ids, t.BoardID)
+		s.syncRunFromBoard(tasks)
+
+		if newPool {
+			if iteration+1 >= maxIter {
+				s.mu.Lock()
+				s.run.Phase = domain.RunPaused
+				s.run.Error = fmt.Sprintf("maximum iterations reached (%d)", maxIter)
+				s.running = false
+				s.mu.Unlock()
+				s.save()
+				return
+			}
+			s.approveReviewTasks(context.Background())
+			s.mu.Lock()
+			s.run.Iteration++
+			s.run.Phase = domain.RunRunning
+			ids := make([]string, 0, len(s.run.Tasks))
+			for _, t := range s.run.Tasks {
+				if t.BoardID != "" && (t.Status == domain.TaskPending || t.Status == domain.TaskBlocked) {
+					ids = append(ids, t.BoardID)
+				}
+			}
+			s.mu.Unlock()
+			if err := s.setPendingTaskBases(ctx); err != nil {
+				s.fail("set task base: " + err.Error())
+				return
+			}
+			_ = s.tasks.AssignBatch(context.Background(), ids, runID)
+			if s.startQueue != nil {
+				_ = s.startQueue(context.Background())
+			}
+			continue
+		}
+
+		runnable, reviewLeft, blockedLeft, failedLeft := false, false, false, false
+		for _, bt := range tasks {
+			switch bt.Status {
+			case tracker.StatusReady, tracker.StatusClaimed, tracker.StatusInProgress:
+				runnable = true
+			case tracker.StatusReview:
+				reviewLeft = true
+			case tracker.StatusBlocked:
+				blockedLeft = true
+			case tracker.StatusBacklog:
+				if bt.FailureReason != "" {
+					failedLeft = true
+				}
 			}
 		}
-		s.mu.Unlock()
-		_ = s.tasks.AssignBatch(context.Background(), ids, runID)
-		_ = s.startQueue(context.Background())
+		if runnable {
+			if err := s.setPendingTaskBases(ctx); err != nil {
+				s.fail("set task base: " + err.Error())
+				return
+			}
+			s.mu.Lock()
+			s.run.Phase = domain.RunRunning
+			s.mu.Unlock()
+			s.save()
+			s.publish("run.phase_changed", "", map[string]any{"phase": domain.RunRunning, "run_id": runID})
+			if s.startQueue != nil {
+				_ = s.startQueue(context.Background())
+			}
+			continue
+		}
+		if reviewLeft {
+			s.fail("master review ended without deciding every review task")
+			return
+		}
+		if blockedLeft || failedLeft {
+			s.fail("run is blocked by unfinished or failed tasks")
+			return
+		}
+		if err := s.canFinish(); err == nil {
+			// All work is approved; tolerate a model that omitted finish_run.
+			s.completeBatch(lastAssistant(s.Messages()))
+			return
+		} else {
+			s.fail("master review ended without finish_run or follow-up plan: " + err.Error())
+			return
+		}
 	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+func (s *Service) includeBatchTasks(tasks []tracker.Task) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.run == nil {
+		return
+	}
+	known := map[string]bool{}
+	for _, t := range s.run.Tasks {
+		if t.BoardID != "" {
+			known[t.BoardID] = true
+		}
+	}
+	for _, bt := range tasks {
+		if known[bt.ID] {
+			continue
+		}
+		s.run.Tasks = append(s.run.Tasks, domain.Task{
+			ID: bt.ID, BoardID: bt.ID, Title: bt.Title, Spec: bt.Description,
+			Complexity: bt.Complexity, Priority: bt.Priority, Kind: bt.Kind,
+			WorkerID: bt.WorkerID, Status: domain.TaskPending,
+		})
+	}
+}
+
+func (s *Service) syncRunFromBoard(tasks []tracker.Task) {
+	byBoard := map[string]tracker.Task{}
+	for _, t := range tasks {
+		byBoard[t.ID] = t
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.run == nil {
+		return
+	}
+	for i := range s.run.Tasks {
+		bt, ok := byBoard[s.run.Tasks[i].BoardID]
+		if !ok {
+			continue
+		}
+		s.run.Tasks[i].Branch = bt.Branch
+		s.run.Tasks[i].Commit = bt.Commit
+		switch bt.Status {
+		case tracker.StatusDone:
+			s.run.Tasks[i].Status = domain.TaskDone
+			s.run.Tasks[i].Error = ""
+		case tracker.StatusReview:
+			s.run.Tasks[i].Status = domain.TaskReview
+		case tracker.StatusBlocked:
+			s.run.Tasks[i].Status = domain.TaskBlocked
+		case tracker.StatusReady:
+			s.run.Tasks[i].Status = domain.TaskPending
+		case tracker.StatusClaimed, tracker.StatusInProgress:
+			s.run.Tasks[i].Status = domain.TaskRunning
+		case tracker.StatusBacklog:
+			if bt.FailureReason != "" {
+				s.run.Tasks[i].Status = domain.TaskFailed
+				s.run.Tasks[i].Error = bt.FailureReason
+			} else {
+				s.run.Tasks[i].Status = domain.TaskPending
+			}
+		case tracker.StatusCancelled:
+			s.run.Tasks[i].Status = domain.TaskCanceled
+		}
+	}
+}
+
+func (s *Service) mergeApprovedTasks(ctx context.Context) error {
+	s.mu.Lock()
+	run := cloneRun(s.run)
+	s.mu.Unlock()
+	if run == nil || run.IntegrationDir == "" {
+		return nil
+	}
+	integration := gitx.Repo{Dir: run.IntegrationDir}
+	for _, t := range run.Tasks {
+		if t.Status != domain.TaskDone || t.Commit == "" || t.Branch == "" {
+			continue
+		}
+		if integration.Contains(ctx, t.Commit) {
+			continue
+		}
+		if err := integration.Merge(ctx, t.Branch, "conclave: merge "+t.ID+" "+t.Title); err != nil {
+			return fmt.Errorf("merge task %s (%s): %w", t.ID, t.Title, err)
+		}
+	}
+	return nil
+}
+
+func (s *Service) setPendingTaskBases(ctx context.Context) error {
+	s.mu.Lock()
+	run := cloneRun(s.run)
+	s.mu.Unlock()
+	if run == nil || run.IntegrationDir == "" || s.tasks == nil {
+		return nil
+	}
+	head, err := (gitx.Repo{Dir: run.IntegrationDir}).Head(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range run.Tasks {
+		if t.BoardID == "" {
+			continue
+		}
+		bt, err := s.tasks.Get(ctx, t.BoardID)
+		if err != nil {
+			continue
+		}
+		switch bt.Status {
+		case tracker.StatusReady, tracker.StatusBlocked, tracker.StatusBacklog:
+			if err := s.tasks.SetBaseCommit(ctx, t.BoardID, head); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) approveReviewTasks(ctx context.Context) {
@@ -1006,6 +1381,8 @@ func (s *Service) approveReviewTasks(ctx context.Context) {
 func (s *Service) completeBatch(summary string) {
 	s.mu.Lock()
 	s.run.Phase = domain.RunCompleted
+	s.running = false
+	s.cancel = nil
 	tasks := append([]domain.Task(nil), s.run.Tasks...)
 	s.mu.Unlock()
 	if s.tasks != nil {
@@ -1337,11 +1714,12 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	if effort == "" {
 		effort = "medium"
 	}
+	readOnly := readOnlyWorker(w)
 	rt := agent.New(agent.Config{
 		AgentID: agentID, SessionID: s.sessionID, RunID: run.ID, TaskID: firstNonEmpty(task.BoardID, task.ID),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: w.MaxSteps,
 		Cwd: taskDir, Mode: domain.ModeBuild, Tools: reg, Events: s.bus,
-		Permissions: tools.Env{Cwd: taskDir, Mode: domain.ModeBuild, Permissions: s.cfg.Permissions},
+		Permissions: tools.Env{Cwd: taskDir, Mode: domain.ModeBuild, Permissions: s.cfg.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
 	})
 	res, err := rt.Run(ctx, []domain.Message{{
 		ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
@@ -1349,6 +1727,11 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 	}})
 	out.usage = res.Usage
 	out.task.Usage.Add(res.Usage)
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if discarded, cerr := (gitx.Repo{Dir: taskDir}).DiscardOutsideScopes(cleanCtx, base, task.WriteScope, readOnly); cerr == nil && len(discarded) > 0 {
+		s.publish("task.cleanup", "discarded changes outside write_scope: "+strings.Join(discarded, ", "), map[string]any{"task_id": task.ID})
+	}
+	cleanCancel()
 	s.mu.Lock()
 	for _, rec := range res.Records {
 		s.run.Ledger.Add(rec)
@@ -1363,7 +1746,13 @@ func (s *Service) runTask(ctx context.Context, repo gitx.Repo, task domain.Task,
 		return
 	}
 	out.task.Summary = lastAssistant(res.Messages)
-	commit, err := (gitx.Repo{Dir: taskDir}).CommitAll(ctx, "conclave: "+task.ID+" "+task.Title)
+	var commit string
+	wtRepo := gitx.Repo{Dir: taskDir}
+	if readOnly {
+		commit, err = wtRepo.Head(ctx)
+	} else {
+		commit, err = wtRepo.CommitScoped(ctx, "conclave: "+task.ID+" "+task.Title, task.WriteScope)
+	}
 	if err != nil {
 		out.err = err
 		out.task.Status = domain.TaskFailed
@@ -1467,7 +1856,6 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 	reg.Add(submitPlanTool{svc: s})
 	reg.Add(finishRunTool{svc: s})
 	if s.tasks != nil {
-		reg.Add(createTaskTool{tr: s.tasks})
 		reg.Add(listTasksTool{tr: s.tasks})
 		reg.Add(commentTaskTool{tr: s.tasks})
 		reg.Add(reviewResultsTool{svc: s})
@@ -1481,6 +1869,7 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 		effort = "high"
 	}
 	streamed := false
+	s.resetTurnStop()
 	rt := agent.New(agent.Config{
 		AgentID: "master-review", SessionID: s.sessionID, RunID: runID,
 		Model: model, Client: client, System: prompt.ReviewSystem(s.cfg, s.run),
@@ -1493,14 +1882,20 @@ func (s *Service) reviewWithMaster(ctx context.Context) error {
 			_ = s.persistMessagesLocked(nil) // Retried and checked at the end of the turn.
 			s.mu.Unlock()
 		},
+		StopAfterTools: func([]domain.Message) bool { return s.consumeTurnStop() },
 	})
 	res, err := rt.Run(ctx, []domain.Message{{
 		ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
-		Content: report + "\n\nReview every task whose status is review. Apply all decisions in ONE review_results call " +
-			"(approve or reject each task, with concrete feedback for rejections). Do not call approve_result/reject_result " +
-			"once per task. Workers may only leave suggestions; if a follow-up is needed, create it yourself with create_task " +
-			"after reviewing. If work remains, call submit_plan with the next isolated task pool. If the goal and acceptance " +
-			"criteria are met, call finish_run with a concise final summary.",
+		Content: report + "\n\nReview instructions:\n" +
+			"- Call review_results ONCE with a decision for EVERY and ONLY task whose status is review. Use exact board_id values " +
+			"(for example TEAMRE-12) and never include a 'board=' prefix.\n" +
+			"- Approve tasks that meet every acceptance criterion and whose report shows tests/build verification. Reject tasks with concrete feedback when scope, API reuse, tests, or acceptance evidence is missing or wrong.\n" +
+			"- Never approve or reject blocked, pending, running, done or failed tasks.\n" +
+			"- After review_results: if any blocked or pending tasks remain, do NOT call finish_run or submit_plan; end your turn " +
+			"with a short note and the run will continue when dependencies finish.\n" +
+			"- If all tasks are done and the goal and acceptance criteria are met, call finish_run with a concise final summary.\n" +
+			"- If new isolated work is genuinely required, call submit_plan ONCE with the next task pool.\n" +
+			"- Do not call create_task to fix current run tasks.",
 	}})
 	s.mu.Lock()
 	if !streamed {
@@ -1524,11 +1919,22 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Goal: %s\n", run.Goal)
 	if run.Plan != nil && len(run.Plan.Acceptance) > 0 {
-		fmt.Fprintf(&b, "Acceptance: %s\n", strings.Join(run.Plan.Acceptance, "; "))
+		fmt.Fprintf(&b, "Plan acceptance: %s\n", strings.Join(run.Plan.Acceptance, "; "))
 	}
-	b.WriteString("\nTasks:\n")
+	b.WriteString("\nReviewable tasks (status=review). Use these exact board_id values in review_results:\n")
+	reviewable := 0
 	for _, t := range run.Tasks {
-		fmt.Fprintf(&b, "- [%s] board=%s %s (%s) commit=%s error=%s\n", t.Status, t.BoardID, t.ID+": "+t.Title, t.WorkerID, short(t.Commit, 8), t.Error)
+		if t.Status != domain.TaskReview {
+			continue
+		}
+		reviewable++
+		fmt.Fprintf(&b, "- board_id=%s worker=%s title=%q\n", t.BoardID, t.WorkerID, t.Title)
+		if len(t.Acceptance) > 0 {
+			fmt.Fprintf(&b, "  acceptance: %s\n", strings.Join(t.Acceptance, "; "))
+		}
+		if t.Spec != "" {
+			fmt.Fprintf(&b, "  task spec: %s\n", clipText(t.Spec, 500))
+		}
 		if t.Summary != "" {
 			fmt.Fprintf(&b, "  summary: %s\n", clipText(t.Summary, 1200))
 		}
@@ -1545,17 +1951,86 @@ func (s *Service) buildReviewReport(ctx context.Context) string {
 		if comments, err := s.tasks.Comments(ctx, t.BoardID); err == nil {
 			for _, c := range comments {
 				if strings.HasPrefix(c.Body, "SUGGESTION") {
-					fmt.Fprintf(&b, "  worker suggestion: %s\n", clipText(c.Body, 1200))
+					fmt.Fprintf(&b, "  worker suggestion (optional follow-up idea; NOT a failure or missing work of this task): %s\n", clipText(c.Body, 1200))
 				}
 			}
 		}
 	}
+	if reviewable == 0 {
+		b.WriteString("- (none)\n")
+	}
+	b.WriteString("\nOther tasks (NOT in review — never pass them to review_results):\n")
+	other := 0
+	for _, t := range run.Tasks {
+		if t.Status == domain.TaskReview {
+			continue
+		}
+		other++
+		fmt.Fprintf(&b, "- board_id=%s status=%s worker=%s title=%q\n", t.BoardID, t.Status, t.WorkerID, t.Title)
+		if t.Error != "" {
+			fmt.Fprintf(&b, "  error: %s\n", clipText(t.Error, 300))
+		}
+		if t.Status == domain.TaskBlocked && s.tasks != nil && t.BoardID != "" {
+			if bt, err := s.tasks.Get(ctx, t.BoardID); err == nil {
+				for _, blocker := range bt.Blockers {
+					if blocker.ResolvedAt == nil {
+						fmt.Fprintf(&b, "  awaiting: %s (%s)\n", blocker.Reason, blocker.RefID)
+					}
+				}
+			}
+		}
+	}
+	if other == 0 {
+		b.WriteString("- (none)\n")
+	}
 	return b.String()
+}
+
+func (s *Service) resolveBoardTaskID(ctx context.Context, raw string) string {
+	id := strings.TrimSpace(raw)
+	id = strings.TrimPrefix(id, "board=")
+	id = strings.TrimSpace(strings.Trim(id, "\"'"))
+	if id == "" || s.tasks == nil {
+		return id
+	}
+	if _, err := s.tasks.Get(ctx, id); err == nil {
+		return id
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.run == nil {
+		return id
+	}
+	for _, t := range s.run.Tasks {
+		if strings.EqualFold(t.ID, id) || strings.EqualFold(t.Title, id) {
+			return t.BoardID
+		}
+	}
+	return id
+}
+
+func (s *Service) reviewableBoardTask(ctx context.Context, rawID string) (string, error) {
+	if s.tasks == nil {
+		return "", fmt.Errorf("task tracker unavailable")
+	}
+	boardID := s.resolveBoardTaskID(ctx, rawID)
+	bt, err := s.tasks.Get(ctx, boardID)
+	if err != nil {
+		return "", fmt.Errorf("task %s not found", boardID)
+	}
+	if bt.Status != tracker.StatusReview {
+		return boardID, fmt.Errorf("task %s is %s, not review; only review tasks may be decided", boardID, bt.Status)
+	}
+	return boardID, nil
 }
 
 func (s *Service) approveBoardTask(ctx context.Context, boardID, actor, feedback string) error {
 	if s.tasks == nil {
 		return fmt.Errorf("task tracker unavailable")
+	}
+	boardID, err := s.reviewableBoardTask(ctx, boardID)
+	if err != nil {
+		return err
 	}
 	if strings.TrimSpace(feedback) != "" {
 		_, _ = s.tasks.AddComment(ctx, boardID, actor, feedback)
@@ -1579,9 +2054,21 @@ func (s *Service) rejectBoardTask(ctx context.Context, boardID, actor, feedback 
 	if s.tasks == nil {
 		return fmt.Errorf("task tracker unavailable")
 	}
-	if strings.TrimSpace(feedback) != "" {
-		_, _ = s.tasks.AddComment(ctx, boardID, actor, feedback)
-		s.tasks.SetPendingResultFeedback(ctx, boardID, feedback)
+	boardID, err := s.reviewableBoardTask(ctx, boardID)
+	if err != nil {
+		return err
+	}
+	if fb := strings.TrimSpace(feedback); fb != "" {
+		_, _ = s.tasks.AddComment(ctx, boardID, actor, fb)
+		s.tasks.SetPendingResultFeedback(ctx, boardID, fb)
+		if bt, err := s.tasks.Get(ctx, boardID); err == nil {
+			contextText := strings.TrimSpace(bt.Context)
+			if contextText != "" {
+				contextText += "\n\n"
+			}
+			contextText += "Review feedback from " + actor + ":\n" + fb
+			_ = s.tasks.SetContext(ctx, boardID, contextText)
+		}
 	}
 	if _, err := s.tasks.Transition(ctx, boardID, tracker.StatusReady, actor); err != nil {
 		return err

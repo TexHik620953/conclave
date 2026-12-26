@@ -182,10 +182,57 @@ func readGlobalDoc() (map[string]any, string, error) {
 	return doc, path, nil
 }
 
+func providerEntry(p Provider) map[string]any {
+	entry := map[string]any{"base_url": p.BaseURL}
+	if p.APIKey != "" {
+		entry["api_key"] = p.APIKey
+	}
+	if p.Auth != "" {
+		entry["auth"] = p.Auth
+	}
+	if p.MaxParallel > 0 {
+		entry["max_parallel"] = p.MaxParallel
+	}
+	if len(p.Headers) > 0 {
+		entry["headers"] = p.Headers
+	}
+	if len(p.Models) > 0 {
+		entry["models"] = modelsToMap(p.Models)
+	}
+	return entry
+}
+
+func ensureOllamaDoc(doc map[string]any) {
+	providers := ensureMap(doc, "providers")
+	if _, ok := providers["ollama"]; ok {
+		return
+	}
+	providers["ollama"] = providerEntry(OllamaProvider())
+}
+
+// ensureGlobalOllama persists the built-in Ollama provider into an existing
+// global config so it is always present across workspaces.
+func ensureGlobalOllama() {
+	if _, err := os.Stat(GlobalPath()); err != nil {
+		return
+	}
+	doc, path, err := readGlobalDoc()
+	if err != nil {
+		return
+	}
+	providers := ensureMap(doc, "providers")
+	if _, ok := providers["ollama"]; ok {
+		return
+	}
+	providers["ollama"] = providerEntry(OllamaProvider())
+	_ = writeGlobalDoc(doc, path)
+}
+
 func writeGlobalDoc(doc map[string]any, path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	ensureOllamaDoc(doc)
 	b, err := yaml.Marshal(doc)
 	if err != nil {
 		return err
@@ -224,6 +271,9 @@ func UpsertGlobalProvider(name string, p Provider) error {
 	entry["base_url"] = p.BaseURL
 	if p.APIKey != "" {
 		entry["api_key"] = p.APIKey
+	}
+	if p.Auth != "" {
+		entry["auth"] = p.Auth
 	}
 	if p.MaxParallel > 0 {
 		entry["max_parallel"] = p.MaxParallel
@@ -290,6 +340,9 @@ func SetGlobalKey(provider, key string) error {
 
 func DeleteGlobalProvider(name string) error {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "ollama" {
+		return fmt.Errorf("provider \"ollama\" is built in and cannot be removed")
+	}
 	cfg, err := LoadGlobalOnly()
 	if err != nil {
 		return err
@@ -402,6 +455,7 @@ func LoadGlobalRaw() (*Config, error) {
 	b, err := os.ReadFile(GlobalPath())
 	if err != nil {
 		if os.IsNotExist(err) {
+			ensureOllamaProvider(&cfg)
 			return &cfg, nil
 		}
 		return nil, err
@@ -409,6 +463,7 @@ func LoadGlobalRaw() (*Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return nil, err
 	}
+	ensureOllamaProvider(&cfg)
 	cfg.Path = GlobalPath()
 	return &cfg, nil
 }
@@ -699,6 +754,76 @@ func SetWorkspaceProfile(cwd, name string) error {
 		delete(doc, "workspace_profile")
 	} else {
 		doc["workspace_profile"] = name
+	}
+	return writeProjectDoc(path, doc)
+}
+
+// WorkspaceProfileOverrides returns profile names defined in the project
+// config. Those profiles replace same-named global profiles for this workspace.
+func WorkspaceProfileOverrides(cwd string) []string {
+	b, err := os.ReadFile(ProjectPath(cwd))
+	if err != nil {
+		return nil
+	}
+	var raw struct {
+		Profiles map[string]Profile `yaml:"profiles"`
+	}
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(raw.Profiles))
+	for name := range raw.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// UpsertWorkspaceProfile saves a profile override into the project config.
+func UpsertWorkspaceProfile(cwd, name string, profile Profile) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("profile name is required")
+	}
+	doc, path, err := readProjectDoc(cwd)
+	if err != nil {
+		return err
+	}
+	b, err := yaml.Marshal(map[string]any{"profile": profile})
+	if err != nil {
+		return err
+	}
+	var wrapper map[string]any
+	if err := yaml.Unmarshal(b, &wrapper); err != nil {
+		return err
+	}
+	entry, _ := wrapper["profile"].(map[string]any)
+	if entry == nil {
+		entry = map[string]any{}
+	}
+	profiles := ensureMap(doc, "profiles")
+	profiles[name] = entry
+	return writeProjectDoc(path, doc)
+}
+
+func DeleteWorkspaceProfile(cwd, name string) error {
+	doc, path, err := readProjectDoc(cwd)
+	if err != nil {
+		return err
+	}
+	profiles, ok := doc["profiles"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("profile %q has no workspace override", name)
+	}
+	name = strings.TrimSpace(name)
+	if _, ok := profiles[name]; !ok {
+		return fmt.Errorf("profile %q has no workspace override", name)
+	}
+	delete(profiles, name)
+	if len(profiles) == 0 {
+		delete(doc, "profiles")
+	} else {
+		doc["profiles"] = profiles
 	}
 	return writeProjectDoc(path, doc)
 }

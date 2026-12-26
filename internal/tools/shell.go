@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,6 +40,9 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	}
 	if strings.TrimSpace(in.Command) == "" {
 		return "", fmt.Errorf("command is empty")
+	}
+	if env.ReadOnly && !shellAllowedReadOnly(in.Command) {
+		return "", &ScopeError{Message: "shell is read-only for this role; refusing a command that may modify files: " + clip(in.Command, 160) + ". Run tests or inspect files only, and report defects instead of fixing them."}
 	}
 	if in.Timeout <= 0 {
 		in.Timeout = 120
@@ -78,6 +82,86 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 		b.WriteString("\n")
 	}
 	return b.String(), nil
+}
+
+func shellAllowedReadOnly(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	command = strings.ReplaceAll(command, "2>/dev/null", "")
+	command = strings.ReplaceAll(command, "2>&1", "")
+	if strings.ContainsAny(command, "><`") || strings.Contains(command, "$(") {
+		return false
+	}
+	normalized := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n").Replace(command)
+	for _, segment := range strings.Split(normalized, "\n") {
+		fields := strings.Fields(strings.TrimSpace(segment))
+		if len(fields) == 0 {
+			continue
+		}
+		if readOnlyShellSegment(fields) {
+			continue
+		}
+		name := strings.ToLower(filepath.Base(fields[0]))
+		switch name {
+		case "go":
+			if len(fields) < 2 {
+				return false
+			}
+			switch fields[1] {
+			case "test", "run", "vet", "list", "build", "version", "env", "doc":
+			default:
+				return false
+			}
+		case "npm", "pnpm", "yarn":
+			if len(fields) < 2 || (fields[1] != "test" && fields[1] != "t") {
+				return false
+			}
+		case "make":
+			if len(fields) < 2 || fields[1] != "test" {
+				return false
+			}
+		case "pytest", "ctest":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func readOnlyShellSegment(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	name := strings.ToLower(filepath.Base(fields[0]))
+	switch name {
+	case "cd", "pwd", "ls", "cat", "head", "tail", "grep", "egrep", "rg", "find", "wc", "sort", "uniq", "cut", "awk", "jq", "stat", "file", "readlink", "realpath", "tree", "du", "df", "test", "true", "false":
+	case "sed":
+		joined := " " + strings.Join(fields[1:], " ") + " "
+		if strings.Contains(joined, " -i ") || strings.Contains(joined, " --in-place") {
+			return false
+		}
+	case "git":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "status", "log", "show", "diff", "rev-parse", "ls-tree", "ls-files", "branch", "merge-base", "grep", "blame", "describe", "tag":
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+	joined := " " + strings.Join(fields[1:], " ") + " "
+	if name == "find" && (strings.Contains(joined, " -delete ") || strings.Contains(joined, " -exec ") || strings.Contains(joined, " -execdir ")) {
+		return false
+	}
+	if name == "awk" && strings.Contains(joined, "system(") {
+		return false
+	}
+	return true
 }
 
 type gitTool struct{}

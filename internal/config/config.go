@@ -31,9 +31,47 @@ type Config struct {
 type Provider struct {
 	BaseURL     string            `yaml:"base_url"`
 	APIKey      string            `yaml:"api_key"`
+	Auth        string            `yaml:"auth,omitempty"`
 	MaxParallel int               `yaml:"max_parallel,omitempty"`
 	Headers     map[string]string `yaml:"headers,omitempty"`
 	Models      map[string]Model  `yaml:"models,omitempty"`
+}
+
+// OllamaProvider is the built-in local provider kept in every configuration.
+func OllamaProvider() Provider {
+	return Provider{
+		BaseURL:     "http://127.0.0.1:11434/v1",
+		APIKey:      "ollama",
+		MaxParallel: 1,
+		Models: map[string]Model{
+			"qwen3.5:9b": {
+				Context: 131072, MaxOutput: 8192,
+				Capabilities: Capabilities{Tools: true, Reasoning: true},
+			},
+		},
+	}
+}
+
+func ensureOllamaProvider(cfg *Config) {
+	if cfg.Providers == nil {
+		cfg.Providers = map[string]Provider{}
+	}
+	p, ok := cfg.Providers["ollama"]
+	if !ok {
+		cfg.Providers["ollama"] = OllamaProvider()
+		return
+	}
+	base := OllamaProvider()
+	if strings.TrimSpace(p.BaseURL) == "" {
+		p.BaseURL = base.BaseURL
+	}
+	if p.MaxParallel <= 0 {
+		p.MaxParallel = base.MaxParallel
+	}
+	if len(p.Models) == 0 {
+		p.Models = base.Models
+	}
+	cfg.Providers["ollama"] = p
 }
 
 type Model struct {
@@ -212,10 +250,12 @@ func Load(cwd string) (*Config, error) {
 		return nil, fmt.Errorf("config not found; run `conclave config init`")
 	}
 	cfg.Project = cwd
+	ensureOllamaProvider(&cfg)
 	cfg.expandEnv()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	ensureGlobalOllama()
 	return &cfg, nil
 }
 
@@ -229,6 +269,7 @@ func LoadFile(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	cfg.Path = path
+	ensureOllamaProvider(&cfg)
 	cfg.expandEnv()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -256,6 +297,9 @@ func merge(dst *Config, src Config) {
 			}
 			if v.APIKey == "" {
 				v.APIKey = old.APIKey
+			}
+			if v.Auth == "" {
+				v.Auth = old.Auth
 			}
 			if v.MaxParallel == 0 {
 				v.MaxParallel = old.MaxParallel
@@ -607,6 +651,30 @@ providers:
         context: 128000
         max_output: 65536
         capabilities: {tools: true, reasoning: true, effort: false}
+
+  ollama:
+    base_url: http://127.0.0.1:11434/v1
+    api_key: ollama
+    max_parallel: 1
+    models:
+      qwen3.5:9b:
+        context: 131072
+        max_output: 8192
+        capabilities: {tools: true, reasoning: true, effort: false}
+
+  openai:
+    base_url: https://api.openai.com/v1
+    auth: chatgpt
+    max_parallel: 4
+    models:
+      gpt-6.2-sol:
+        context: 1050000
+        max_output: 131072
+        capabilities: {tools: true, reasoning: true, effort: true}
+      gpt-6-luna:
+        context: 1050000
+        max_output: 131072
+        capabilities: {tools: true, reasoning: true, effort: true}
 
   openrouter:
     base_url: https://openrouter.ai/api/v1

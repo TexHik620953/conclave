@@ -19,12 +19,22 @@ type Env struct {
 	Cwd         string
 	Mode        domain.Mode
 	Permissions config.Permissions
+	WriteScope  []string
+	ReadOnly    bool
 	RunID       string
 	TaskID      string
 	AgentID     string
 	SessionID   string
 	Extra       map[string]any
 }
+
+// ScopeError reports an attempted write that the task's role or write_scope
+// forbids. Agents treat repeated scope errors as a stuck loop and stop early.
+type ScopeError struct {
+	Message string
+}
+
+func (e *ScopeError) Error() string { return e.Message }
 
 func (e Env) ExtraString(key string) string {
 	if e.Extra == nil {
@@ -164,6 +174,47 @@ func outsideRel(rel string) bool {
 		return true
 	}
 	return runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(rel), "..")
+}
+
+func checkWriteScope(env Env, absPath string) error {
+	if len(env.WriteScope) == 0 {
+		return nil
+	}
+	root, err := filepath.Abs(env.Cwd)
+	if err != nil {
+		root = env.Cwd
+	}
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil || outsideRel(rel) {
+		return &ScopeError{Message: fmt.Sprintf("path %s is outside this task's write_scope", absPath)}
+	}
+	rel = filepath.ToSlash(rel)
+	for _, raw := range env.WriteScope {
+		scope := strings.TrimSpace(filepath.ToSlash(raw))
+		if scope == "" {
+			continue
+		}
+		if filepath.IsAbs(raw) {
+			if relScope, err := filepath.Rel(root, raw); err == nil {
+				scope = filepath.ToSlash(relScope)
+			}
+		}
+		scope = strings.TrimPrefix(scope, "./")
+		scope = strings.TrimSuffix(scope, "/")
+		if strings.ContainsAny(scope, "*?[") {
+			if ok, _ := filepath.Match(scope, rel); ok {
+				return nil
+			}
+			if ok, _ := filepath.Match(scope+"/*", rel); ok {
+				return nil
+			}
+			continue
+		}
+		if rel == scope || strings.HasPrefix(rel, scope+"/") {
+			return nil
+		}
+	}
+	return &ScopeError{Message: fmt.Sprintf("path %s is outside this task's write_scope (%s); do not retry this path or bypass it with shell. Modify only allowed paths or report a blocker instead", rel, strings.Join(env.WriteScope, ", "))}
 }
 
 func bound(env Env) error {

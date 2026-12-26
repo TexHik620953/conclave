@@ -17,24 +17,25 @@ import (
 )
 
 type Config struct {
-	AgentID     string
-	SessionID   string
-	RunID       string
-	TaskID      string
-	Model       llm.Model
-	Client      llm.Client
-	System      string
-	Effort      string
-	Temperature float64
-	MaxSteps    int
-	Cwd         string
-	Mode        domain.Mode
-	Permissions tools.Env
-	Tools       *tools.Registry
-	Events      *event.Bus
-	OnEvent     func(domain.Event)
-	OnMessage   func(domain.Message)
-	AfterTools  func([]domain.Message) error
+	AgentID        string
+	SessionID      string
+	RunID          string
+	TaskID         string
+	Model          llm.Model
+	Client         llm.Client
+	System         string
+	Effort         string
+	Temperature    float64
+	MaxSteps       int
+	Cwd            string
+	Mode           domain.Mode
+	Permissions    tools.Env
+	Tools          *tools.Registry
+	Events         *event.Bus
+	OnEvent        func(domain.Event)
+	OnMessage      func(domain.Message)
+	AfterTools     func([]domain.Message) error
+	StopAfterTools func([]domain.Message) bool
 }
 
 type Result struct {
@@ -70,6 +71,11 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 	var added []domain.Message
 	var records []domain.UsageRecord
 	lastPrompt := 0
+	seenCalls := map[string]int{}
+	warnedSteps := false
+	emptyRetries := 0
+	noProgressSteps := 0
+	scopeErrors := 0
 
 	r.publish("agent.started", "", map[string]any{"agent_id": r.cfg.AgentID, "model": r.cfg.Model.Ref, "task_id": r.cfg.TaskID})
 	defer func() {
@@ -80,6 +86,13 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 	for step := 0; step < r.cfg.MaxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+		}
+		if !warnedSteps && r.cfg.MaxSteps > 3 && step >= r.cfg.MaxSteps-3 {
+			warnedSteps = true
+			msgs = append(msgs, domain.Message{
+				ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
+				Content: fmt.Sprintf("Only %d model steps remain in this attempt. Stop calling tools now and give your final report using the work already done. If work is blocked or incomplete, state the exact blocker and remaining steps clearly.", r.cfg.MaxSteps-step),
+			})
 		}
 		var content, reasoning strings.Builder
 		var calls []domain.ToolCall
@@ -142,6 +155,19 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			Content: content.String(), Reasoning: reasoning.String(),
 			ToolCalls: calls, CreatedAt: time.Now(),
 		}
+		if len(calls) == 0 && strings.TrimSpace(assistant.Content) == "" && strings.TrimSpace(assistant.Reasoning) == "" {
+			if emptyRetries < 2 && step+1 < r.cfg.MaxSteps {
+				emptyRetries++
+				msgs = append(msgs, domain.Message{
+					ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
+					Content: "Your previous response was empty. Continue the task now: call the required tool or provide your final answer.",
+				})
+				continue
+			}
+			err = fmt.Errorf("model returned an empty response")
+			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
+			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+		}
 		msgs = append(msgs, assistant)
 		added = append(added, assistant)
 		if r.cfg.OnMessage != nil {
@@ -151,8 +177,22 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 		if len(calls) == 0 {
 			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, nil
 		}
-		results := r.runToolBatch(ctx, calls)
+		results := r.runToolBatch(ctx, calls, seenCalls)
+		duplicates := 0
+		madeProgress := false
+		lastScopeError := ""
 		for _, res := range results {
+			if res.duplicate {
+				duplicates++
+			}
+			if res.err == nil && !res.duplicate {
+				madeProgress = true
+			}
+			var scopeErr *tools.ScopeError
+			if errors.As(res.err, &scopeErr) {
+				scopeErrors++
+				lastScopeError = scopeErr.Error()
+			}
 			toolMsg := domain.Message{
 				ID: domain.NewID("tool"), Role: domain.RoleTool,
 				ToolCallID: res.call.ID, Name: res.call.Name, Content: res.text, CreatedAt: time.Now(),
@@ -169,10 +209,34 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 				r.cfg.OnMessage(toolMsg)
 			}
 		}
+		if duplicates > 0 {
+			msgs = append(msgs, domain.Message{
+				ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
+				Content: "One or more tool calls were skipped because they repeated an identical earlier call. Do not call them again. Use the existing results and either take the next distinct step or stop calling tools and write your final report now.",
+			})
+		}
 		if r.cfg.AfterTools != nil {
 			if err := r.cfg.AfterTools(added); err != nil {
 				return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
 			}
+		}
+		if r.cfg.StopAfterTools != nil && r.cfg.StopAfterTools(added) {
+			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, nil
+		}
+		if scopeErrors >= 3 {
+			err := fmt.Errorf("agent stopped after %d write_scope/read-only violations: %s", scopeErrors, lastScopeError)
+			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
+			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
+		}
+		if madeProgress {
+			noProgressSteps = 0
+		} else {
+			noProgressSteps++
+		}
+		if noProgressSteps >= 3 {
+			err := fmt.Errorf("agent made no progress for %d consecutive steps (repeated identical calls or failing tools)", noProgressSteps)
+			r.publish("agent.error", err.Error(), map[string]any{"agent_id": r.cfg.AgentID})
+			return Result{Messages: added, Usage: total, Records: records, LastPromptTokens: lastPrompt}, err
 		}
 	}
 	err := fmt.Errorf("agent exceeded maximum steps (%d)", r.cfg.MaxSteps)
@@ -181,13 +245,14 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 }
 
 type toolOutcome struct {
-	call    domain.ToolCall
-	text    string
-	err     error
-	batchID string
+	call      domain.ToolCall
+	text      string
+	err       error
+	batchID   string
+	duplicate bool
 }
 
-func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall) []toolOutcome {
+func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall, seen map[string]int) []toolOutcome {
 	out := make([]toolOutcome, len(calls))
 	if len(calls) == 0 {
 		return out
@@ -196,6 +261,26 @@ func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall) []t
 	if len(calls) > 1 {
 		batchID = domain.NewID("batch")
 		r.publish("tools.batch.started", "", map[string]any{"agent_id": r.cfg.AgentID, "batch_id": batchID, "calls": calls})
+	}
+	duplicate := make([]bool, len(calls))
+	for i, call := range calls {
+		key := call.Name + "\x00" + strings.TrimSpace(call.Arguments)
+		if seen[key] > 0 {
+			duplicate[i] = true
+			out[i] = toolOutcome{
+				call:      call,
+				text:      "Duplicate tool call skipped: this exact call already executed earlier in this task. Do not repeat it; use the previous result and produce your final answer or take the next distinct step.",
+				batchID:   batchID,
+				duplicate: true,
+			}
+		}
+	}
+	for i, call := range calls {
+		if duplicate[i] {
+			continue
+		}
+		key := call.Name + "\x00" + strings.TrimSpace(call.Arguments)
+		seen[key]++
 	}
 	runOne := func(i int) {
 		call := calls[i]
@@ -233,6 +318,9 @@ func (r *Runtime) runToolBatch(ctx context.Context, calls []domain.ToolCall) []t
 
 	var parallel, serial []int
 	for i, call := range calls {
+		if duplicate[i] {
+			continue
+		}
 		if parallelSafeCall(call) {
 			parallel = append(parallel, i)
 		} else {

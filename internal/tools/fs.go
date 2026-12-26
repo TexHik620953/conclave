@@ -112,6 +112,9 @@ func (writeFile) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	if err != nil {
 		return "", err
 	}
+	if err := checkWriteScope(env, p); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
@@ -151,6 +154,9 @@ func (editFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	}
 	p, err := safePath(env.Cwd, in.Path, env.Permissions)
 	if err != nil {
+		return "", err
+	}
+	if err := checkWriteScope(env, p); err != nil {
 		return "", err
 	}
 	b, err := os.ReadFile(p)

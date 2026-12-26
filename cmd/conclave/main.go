@@ -17,6 +17,7 @@ import (
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tui"
 	"github.com/texhik/conclave/internal/web"
@@ -49,6 +50,10 @@ func run() error {
 		return configCmd(cwd, args)
 	case "models":
 		return modelsCmd(cwd, args)
+	case "login":
+		return loginCmd(args)
+	case "logout":
+		return logoutCmd(args)
 	case "run":
 		return runHeadless(cwd, args)
 	case "sessions":
@@ -124,6 +129,51 @@ func modelsCmd(cwd string, args []string) error {
 			fmt.Printf("%-10s %-40s ctx=%-8d out=%-6d\n", pname, mname, m.Context, m.MaxOutput)
 		}
 	}
+	return nil
+}
+
+func loginCmd(args []string) error {
+	provider := "openai"
+	if len(args) > 0 {
+		provider = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if provider != "openai" && provider != "chatgpt" {
+		return fmt.Errorf("usage: conclave login [openai]")
+	}
+	login, err := llm.BeginChatGPTLogin()
+	if err != nil {
+		return err
+	}
+	fmt.Println("Open this URL to sign in with ChatGPT:")
+	fmt.Println(login.AuthURL)
+	if err := llm.OpenBrowser(login.AuthURL); err != nil {
+		fmt.Fprintln(os.Stderr, "could not open the browser automatically:", err)
+	}
+	fmt.Println("Waiting for browser sign-in...")
+	creds, err := login.Wait(context.Background())
+	if err != nil {
+		return err
+	}
+	label := creds.Email
+	if label == "" {
+		label = creds.Subject
+	}
+	fmt.Printf("Signed in with ChatGPT as %s\n", label)
+	return nil
+}
+
+func logoutCmd(args []string) error {
+	provider := "openai"
+	if len(args) > 0 {
+		provider = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if provider != "openai" && provider != "chatgpt" {
+		return fmt.Errorf("usage: conclave logout [openai]")
+	}
+	if err := llm.LogoutChatGPT(context.Background()); err != nil {
+		return err
+	}
+	fmt.Println("Signed out of ChatGPT.")
 	return nil
 }
 
@@ -277,6 +327,8 @@ Usage:
   conclave config validate      validate configuration
   conclave config path          print the project config path
   conclave models               list configured models
+  conclave login [openai]       sign in with ChatGPT for OpenAI plan usage
+  conclave logout [openai]      sign out of ChatGPT
   conclave sessions             list recent sessions
   conclave version
 

@@ -82,9 +82,6 @@ function fmt(n) {
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k'
   return String(n)
 }
-function pct(row) {
-  return row.context_window ? Math.min(100, (row.last_context || 0) / row.context_window * 100) : 0
-}
 function sessionKey(session) { return session.session_id || 'queue' }
 function sessionTitle(id) { return titles.value[id] || (id || 'Queue / unassigned') }
 function sessionSubtitle(session) {
@@ -114,7 +111,7 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
 <template>
   <section class="usage-shell">
     <header class="page-head">
-      <div><h2>Usage</h2><p>Token usage, context, cache and reasoning across models and sessions</p></div>
+      <div><h2>Usage</h2><p>Token usage, cache and reasoning across models and sessions</p></div>
       <div class="tabs" role="tablist" aria-label="Usage grouping">
         <button role="tab" :aria-selected="tab === 'models'" :class="{ active: tab === 'models' }" @click="tab = 'models'">By model</button>
         <button role="tab" :aria-selected="tab === 'sessions'" :class="{ active: tab === 'sessions' }" @click="tab = 'sessions'">By session</button>
@@ -135,14 +132,10 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
 
     <div v-if="tab === 'models' && !(error && !models.length)" class="usage-table">
       <div class="usage-row head">
-        <span>Provider / model</span><span>Context</span><span>Input</span><span>Output</span><span>Requests</span><span>Sessions</span>
+        <span>Provider / model</span><span>Input</span><span>Output</span><span>Requests</span><span>Sessions</span>
       </div>
       <div v-for="r in models" :key="r.provider + '/' + r.model" class="usage-row">
         <span class="model-cell"><b :title="r.model">{{ r.model }}</b><small>{{ r.provider }}</small></span>
-        <span class="ctx-cell" :title="`${Math.round(pct(r))}% of context window used`">
-          <span class="ctx-line"><span>{{ fmt(r.last_context) }} / {{ fmt(r.context_window) }}</span><em>{{ Math.round(pct(r)) }}%</em></span>
-          <span class="ctx-track"><i :style="{ width: pct(r) + '%' }"></i></span>
-        </span>
         <span class="usage-num" data-label="Input"><b>{{ fmt(r.input_tokens) }}</b><small v-if="r.cached_tokens">{{ fmt(r.cached_tokens) }} cached</small></span>
         <span class="usage-num" data-label="Output"><b>{{ fmt(r.output_tokens) }}</b><small v-if="r.reasoning_tokens">{{ fmt(r.reasoning_tokens) }} reasoning</small></span>
         <span class="usage-num" data-label="Requests"><b>{{ r.requests || 0 }}</b></span>
@@ -164,22 +157,14 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
           <span class="session-num"><b>{{ fmt(s.input_tokens) }}</b><small>input</small></span>
           <span class="session-num"><b>{{ fmt(s.output_tokens) }}</b><small>output</small></span>
           <span class="session-num"><b>{{ s.requests }}</b><small>requests</small></span>
-          <span class="ctx-cell session-ctx" :title="`${Math.round(pct(s))}% of context window used`">
-            <span class="ctx-line"><span>{{ fmt(s.last_context) }} / {{ fmt(s.context_window) }}</span><em>{{ Math.round(pct(s)) }}%</em></span>
-            <span class="ctx-track"><i :style="{ width: pct(s) + '%' }"></i></span>
-          </span>
         </button>
         <div v-if="expanded[sessionKey(s)]" class="session-usage-body">
-          <div class="session-model-row head"><span>Model</span><span>Input</span><span>Output</span><span>Requests</span><span>Context</span></div>
+          <div class="session-model-row head"><span>Model</span><span>Input</span><span>Output</span><span>Requests</span></div>
           <div v-for="m in s.models" :key="m.provider + '/' + m.model" class="session-model-row">
             <span class="model-cell"><b :title="m.model">{{ m.model }}</b><small>{{ m.provider }}</small></span>
             <span class="usage-num" data-label="Input"><b>{{ fmt(m.input_tokens) }}</b><small v-if="m.cached_tokens">{{ fmt(m.cached_tokens) }} cached</small></span>
             <span class="usage-num" data-label="Output"><b>{{ fmt(m.output_tokens) }}</b><small v-if="m.reasoning_tokens">{{ fmt(m.reasoning_tokens) }} reasoning</small></span>
             <span class="usage-num" data-label="Requests"><b>{{ m.requests }}</b></span>
-            <span class="ctx-cell" :title="`${Math.round(pct(m))}% of context window used`">
-              <span class="ctx-line"><span>{{ fmt(m.last_context) }} / {{ fmt(m.context_window) }}</span><em>{{ Math.round(pct(m)) }}%</em></span>
-              <span class="ctx-track"><i :style="{ width: pct(m) + '%' }"></i></span>
-            </span>
           </div>
           <div v-if="s.task_ids?.length" class="session-tasks"><span>Tasks</span><b v-for="id in s.task_ids" :key="id">{{ id }}</b></div>
         </div>

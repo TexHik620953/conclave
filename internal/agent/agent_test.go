@@ -3,8 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,5 +146,83 @@ func TestAskUserWaitsWithoutToolTimeout(t *testing.T) {
 	}
 	if got := toolTimeout("read_file"); got <= 0 {
 		t.Fatalf("read_file timeout = %s", got)
+	}
+}
+
+func TestEmptyResponseIsRetried(t *testing.T) {
+	dir := t.TempDir()
+	client := &emptyThenTextClient{}
+	rt := New(Config{
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		Client: client, System: "test", Cwd: dir, Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 5,
+	})
+	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "hello"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.calls != 2 || len(res.Messages) != 1 || res.Messages[0].Content != "done" {
+		t.Fatalf("calls=%d messages=%#v", client.calls, res.Messages)
+	}
+}
+
+type emptyThenTextClient struct{ calls int }
+
+func (f *emptyThenTextClient) Stream(ctx context.Context, m llm.Model, req llm.Request, sink func(llm.Event) error) error {
+	f.calls++
+	if f.calls == 2 {
+		_ = sink(llm.Event{Type: llm.EventText, Text: "done"})
+	}
+	return sink(llm.Event{Type: llm.EventDone})
+}
+
+type repeatingListClient struct{ calls int }
+
+func (f *repeatingListClient) Stream(ctx context.Context, m llm.Model, req llm.Request, sink func(llm.Event) error) error {
+	f.calls++
+	_ = sink(llm.Event{Type: llm.EventTool, ToolCall: domain.ToolCall{
+		ID: fmt.Sprintf("c%d", f.calls), Name: "list_dir", Arguments: `{"path":"."}`,
+	}})
+	return sink(llm.Event{Type: llm.EventDone})
+}
+
+func TestRuntimeStopsRepeatedIdenticalCalls(t *testing.T) {
+	client := &repeatingListClient{}
+	rt := New(Config{
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		Client: client, System: "test", Cwd: t.TempDir(), Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 10,
+	})
+	_, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "go"}})
+	if err == nil || !strings.Contains(err.Error(), "no progress") {
+		t.Fatalf("error = %v, want no progress", err)
+	}
+	if client.calls >= 10 {
+		t.Fatalf("runtime burned all steps: calls=%d", client.calls)
+	}
+}
+
+type scopeLoopClient struct{ calls int }
+
+func (f *scopeLoopClient) Stream(ctx context.Context, m llm.Model, req llm.Request, sink func(llm.Event) error) error {
+	f.calls++
+	_ = sink(llm.Event{Type: llm.EventTool, ToolCall: domain.ToolCall{
+		ID: fmt.Sprintf("s%d", f.calls), Name: "write_file",
+		Arguments: fmt.Sprintf(`{"path":"outside.txt","content":"v%d"}`, f.calls),
+	}})
+	return sink(llm.Event{Type: llm.EventDone})
+}
+
+func TestRuntimeStopsRepeatedScopeViolations(t *testing.T) {
+	client := &scopeLoopClient{}
+	rt := New(Config{
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000},
+		Client: client, System: "test", Cwd: t.TempDir(), Mode: domain.ModeBuild, Tools: tools.Builtins(), MaxSteps: 20,
+		Permissions: tools.Env{WriteScope: []string{"allowed.txt"}},
+	})
+	_, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: "go"}})
+	if err == nil || !strings.Contains(err.Error(), "write_scope") {
+		t.Fatalf("error = %v, want write_scope violation", err)
+	}
+	if client.calls != 3 {
+		t.Fatalf("calls = %d, want 3", client.calls)
 	}
 }

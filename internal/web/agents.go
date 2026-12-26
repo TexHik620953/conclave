@@ -170,12 +170,7 @@ func (s *Server) trackAgent(ws *workspace, ev domain.Event) {
 	}
 }
 
-func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
-	ws := s.get(r.URL.Query().Get("id"))
-	if ws == nil {
-		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
-		return
-	}
+func (s *Server) liveAgents(ws *workspace) []AgentInfo {
 	ws.agentMu.Lock()
 	byID := make(map[string]AgentInfo, len(ws.agents))
 	for id, info := range ws.agents {
@@ -229,5 +224,14 @@ func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
 		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
-	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
+	return out
+}
+
+func (s *Server) agentsList(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agents": s.liveAgents(ws)})
 }

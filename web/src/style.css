@@ -184,10 +184,10 @@ code, pre, .mono { font-family: "JetBrains Mono", "SFMono-Regular", ui-monospace
 .tabs button { padding: 7px 12px; border-radius: 6px; color: var(--muted); font-size: 12px; }
 .tabs button.active { background: var(--panel-3); color: var(--text); }
 .usage-table { border: 1px solid var(--border-soft); border-radius: 12px; overflow: hidden; background: var(--panel); }
-.usage-row { display: grid; grid-template-columns: minmax(200px,2fr) minmax(160px,1.4fr) repeat(4,minmax(72px,.8fr)); align-items: center; gap: 16px; padding: 13px 16px; border-bottom: 1px solid var(--border-soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.usage-row { display: grid; grid-template-columns: minmax(220px,2.4fr) repeat(4,minmax(88px,1fr)); align-items: center; gap: 16px; padding: 13px 16px; border-bottom: 1px solid var(--border-soft); font-size: 12px; font-variant-numeric: tabular-nums; }
 .usage-row:last-child { border-bottom: 0; }
 .usage-row.head { background: var(--bg-2); color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: .09em; }
-.usage-row.head > span:nth-child(n+3) { text-align: right; }
+.usage-row.head > span:nth-child(n+2) { text-align: right; }
 .usage-row:not(.head):hover { background: var(--panel-2); }
 .model-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .model-cell b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -682,7 +682,7 @@ body { background: radial-gradient(1200px 700px at 15% -10%, rgba(var(--accent-r
 .usage-totals small { color: var(--dim); font-size: 10.5px; }
 .session-usage-list { display: flex; flex-direction: column; gap: 8px; }
 .session-usage-card { border: 1px solid var(--border-soft); border-radius: 12px; background: var(--panel); overflow: hidden; }
-.session-usage-head { width: 100%; display: grid; grid-template-columns: 20px minmax(200px,1.6fr) repeat(3,90px) minmax(120px,150px); gap: 14px; align-items: center; padding: 14px 16px; text-align: left; font-variant-numeric: tabular-nums; }
+.session-usage-head { width: 100%; display: grid; grid-template-columns: 20px minmax(220px,1.6fr) repeat(3,minmax(84px,110px)); gap: 14px; align-items: center; padding: 14px 16px; text-align: left; font-variant-numeric: tabular-nums; }
 .session-usage-head:hover { background: var(--panel-2); }
 .session-chevron { display: grid; place-items: center; color: var(--dim); transition: transform .15s, color .15s; }
 .session-chevron .lucide { width: 14px; height: 14px; }
@@ -694,29 +694,26 @@ body { background: radial-gradient(1200px 700px at 15% -10%, rgba(var(--accent-r
 .session-num b { font-size: 13px; }
 .session-num small { color: var(--dim); font-size: 9.5px; text-transform: uppercase; letter-spacing: .04em; }
 .session-usage-body { border-top: 1px solid var(--border-soft); padding: 8px 14px 14px 48px; display: flex; flex-direction: column; gap: 2px; background: var(--bg-2); }
-.session-model-row { display: grid; grid-template-columns: minmax(180px,1fr) 110px 110px 80px 150px; gap: 14px; align-items: center; padding: 8px 6px; border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-model-row { display: grid; grid-template-columns: minmax(180px,1fr) 110px 110px 80px; gap: 14px; align-items: center; padding: 8px 6px; border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .session-model-row.head { padding-top: 4px; padding-bottom: 4px; color: var(--dim); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; }
 .session-model-row.head > :nth-child(2), .session-model-row.head > :nth-child(3), .session-model-row.head > :nth-child(4) { text-align: right; }
 .session-model-row:not(.head):hover { background: var(--panel); }
 .session-tasks { display: flex; gap: 6px; align-items: center; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border-soft); color: var(--dim); font-size: 10px; flex-wrap: wrap; }
 .session-tasks b { color: var(--accent-2); font-family: ui-monospace, monospace; background: var(--panel); border: 1px solid var(--border-soft); border-radius: 5px; padding: 2px 6px; }
 @media (max-width: 900px) {
-  .session-usage-head { grid-template-columns: 20px minmax(0,1fr) repeat(2,80px); }
-  .session-usage-head > :nth-child(5), .session-usage-head > .session-ctx { display: none; }
+  .session-usage-head { grid-template-columns: 20px minmax(0,1fr) repeat(3,minmax(72px,90px)); gap: 10px; }
   .session-model-row { grid-template-columns: minmax(140px,1fr) 90px 90px 60px; gap: 10px; }
-  .session-model-row > :last-child { display: none; }
   .usage-totals { grid-template-columns: repeat(2,1fr); }
 }
 @media (max-width: 640px) {
   .usage-shell .page-head > .tabs { width: 100%; }
   .usage-shell .page-head > .tabs button { flex: 1; }
-  .session-usage-head { grid-template-columns: 20px minmax(0,1fr) 80px; padding: 12px; gap: 10px; }
-  .session-usage-head > :nth-child(4), .session-usage-head > :nth-child(5), .session-usage-head > .session-ctx { display: none; }
+  .session-usage-head { grid-template-columns: 20px minmax(0,1fr) repeat(2,minmax(54px,72px)); padding: 12px; gap: 8px; }
+  .session-usage-head > :nth-child(5) { display: none; }
   .session-usage-body { padding: 8px 10px 12px 26px; }
   .session-model-row.head { display: none; }
   .session-model-row { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px 12px; padding: 10px 4px; }
   .session-model-row > .model-cell { grid-column: 1 / -1; }
-  .session-model-row > :nth-child(5) { display: none; }
   .session-model-row .usage-num { align-items: flex-start; }
   .session-model-row .usage-num::before { display: block; content: attr(data-label); order: -1; color: var(--dim); font-size: 9px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
 }
@@ -978,7 +975,7 @@ body { background: radial-gradient(1200px 700px at 15% -10%, rgba(var(--accent-r
 }
 .app-shell :is(.segmented, .tabs) button.active { background: var(--panel-3); color: var(--text); }
 .usage-table, .model-table { overflow-x: auto; }
-.usage-table .usage-row { min-width: 710px; grid-template-columns: minmax(180px,2fr) minmax(140px,1.5fr) repeat(4, minmax(72px, .85fr)); }
+.usage-table .usage-row { min-width: 560px; grid-template-columns: minmax(200px,2.4fr) repeat(4, minmax(88px, 1fr)); }
 .modal-backdrop { grid-template-columns: minmax(0,1fr); }
 .models-layout, .model-list-panel { min-width: 0; }
 .model-list-panel .model-row > span:first-child { flex: 1; }

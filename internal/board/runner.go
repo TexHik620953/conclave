@@ -229,6 +229,10 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		if len(history) == 0 {
 			history = []domain.Message{initial}
 		}
+		history = append(history, domain.Message{
+			ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
+			Content: "Continue from the existing worktree state. Do not repeat tool calls that already ran or write outside write_scope; if a required file is outside your scope, stop and report the exact blocker instead of retrying it.",
+		})
 		r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "resuming interrupted attempt in "+dir)
 		r.publish("board.changed", "task resumed: "+task.ID)
 	} else if oldDir, oldBranch, ok := findExistingWorktree(ctx, boardDir, task.ID); ok {
@@ -240,7 +244,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		}
 		history = []domain.Message{initial, {
 			ID: domain.NewID("msg"), Role: domain.RoleUser, CreatedAt: time.Now(),
-			Content: "This task was interrupted. Continue from the existing worktree state; inspect what is already done and finish the remaining work without starting over.",
+			Content: "This task was interrupted. Continue from the existing worktree state; inspect what is already done and finish the remaining work without starting over. Do not write outside write_scope; if blocked, report the exact blocker instead of retrying it.",
 		}}
 		resumed = true
 		r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "resuming existing worktree "+dir)
@@ -268,6 +272,14 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	if task.Context != "" {
 		system += "\n\nTask context:\n" + task.Context
 	}
+	readOnly := readOnlyWorker(w)
+	if resumed {
+		if discarded, cerr := (gitx.Repo{Dir: dir}).DiscardOutsideScopes(ctx, base, task.WriteScope, readOnly); cerr != nil {
+			r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "could not clean previous attempt worktree: "+cerr.Error())
+		} else if len(discarded) > 0 {
+			r.deps.Tracker.AddComment(context.Background(), task.ID, "queue", "discarded out-of-scope changes from previous attempt: "+strings.Join(discarded, ", "))
+		}
+	}
 	attempt, err := r.deps.Tracker.StartAttempt(ctx, task.ID, task.Attempts, agentID, w.ID, model.Ref)
 	if err != nil {
 		r.fail(ctx, task.ID, w.ID, err)
@@ -280,7 +292,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		AgentID: agentID, SessionID: "board", RunID: runID, TaskID: task.ID,
 		Model: model, Client: client, System: system, Effort: w.Effort, MaxSteps: w.MaxSteps,
 		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config.Search, r.deps.MCP, w), Events: r.deps.Bus,
-		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions},
+		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
 		OnEvent: func(ev domain.Event) {
 			r.logEvent(attempt.ID, task.ID, ev)
 		},
@@ -308,6 +320,13 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	}()
 	res, runErr := rt.Run(taskCtx, history)
 	close(heartbeat)
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if discarded, cerr := (gitx.Repo{Dir: dir}).DiscardOutsideScopes(cleanCtx, base, task.WriteScope, readOnly); cerr != nil {
+		r.deps.Tracker.Log(cleanCtx, task.ID, attempt.ID, "warn", "error", "could not discard out-of-scope changes: "+cerr.Error())
+	} else if len(discarded) > 0 {
+		r.deps.Tracker.Log(cleanCtx, task.ID, attempt.ID, "warn", "error", "discarded changes outside write_scope: "+strings.Join(discarded, ", "))
+	}
+	cleanCancel()
 	if r.deps.Usage != nil {
 		for _, rec := range res.Records {
 			_ = r.deps.Usage.Add(context.Background(), usage.Record{
@@ -338,7 +357,13 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		r.publish("board.changed", "task waiting: "+task.ID)
 		return
 	}
-	commit, err := (gitx.Repo{Dir: dir}).CommitAll(ctx, "board: "+task.ID+" "+task.Title)
+	var commit string
+	wtRepo := gitx.Repo{Dir: dir}
+	if readOnlyWorker(w) {
+		commit, err = wtRepo.Head(ctx)
+	} else {
+		commit, err = wtRepo.CommitScoped(ctx, "board: "+task.ID+" "+task.Title, task.WriteScope)
+	}
 	if err != nil {
 		r.deps.Tracker.FinishAttempt(context.Background(), attempt.ID, "failed", branch, "")
 		r.fail(ctx, task.ID, w.ID, err)
@@ -417,6 +442,18 @@ func sum(m map[string]int) int {
 	return n
 }
 
+func readOnlyWorker(w config.WorkerConfig) bool {
+	if len(w.Tools) == 0 {
+		return false
+	}
+	for _, name := range w.Tools {
+		if name == "write_file" || name == "edit_file" {
+			return false
+		}
+	}
+	return true
+}
+
 func boardTools(tr *tracker.Service, qsvc *questions.Service, searchCfg config.SearchConfig, mcpMgr *mcp.Manager, w config.WorkerConfig) *tools.Registry {
 	reg := tools.Builtins()
 	if len(w.Tools) > 0 {
@@ -426,10 +463,15 @@ func boardTools(tr *tracker.Service, qsvc *questions.Service, searchCfg config.S
 	if mcpMgr != nil {
 		mcpMgr.AddTo(reg)
 	}
-	for _, tool := range conclave.TaskTools(tr) {
+	readOnly := readOnlyWorker(w)
+	taskTools := conclave.TaskTools(tr)
+	if readOnly {
+		taskTools = conclave.ReadOnlyTaskTools(tr)
+	}
+	for _, tool := range taskTools {
 		reg.Add(tool)
 	}
-	if qsvc != nil {
+	if qsvc != nil && !readOnly {
 		reg.Add(questions.AskTool{Svc: qsvc, Autonomous: true})
 	}
 	return reg

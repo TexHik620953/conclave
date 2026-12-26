@@ -16,7 +16,7 @@ type createTaskTool struct{ tr *tracker.Service }
 
 func (t createTaskTool) Name() string { return "create_task" }
 func (t createTaskTool) Spec() llm.Tool {
-	return llm.Tool{Name: "create_task", Description: "Create a persistent project task in Ready. Use it for follow-up work outside the current scope.",
+	return llm.Tool{Name: "create_task", Description: "Create a persistent project task in Backlog for clearly out-of-scope follow-up work. It is not part of the current Team run.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -57,7 +57,7 @@ func (t createTaskTool) Run(ctx context.Context, env tools.Env, args json.RawMes
 	}
 	task, err := t.tr.Create(ctx, tracker.CreateInput{
 		Title: in.Title, Description: in.Description, Context: in.Context,
-		Complexity: in.Complexity, Priority: in.Priority, Status: tracker.StatusReady,
+		Complexity: in.Complexity, Priority: in.Priority, Status: tracker.StatusBacklog,
 		Component: in.Component, Labels: in.Labels, Epic: in.Epic,
 		DependsOn: in.DependsOn, WriteScope: in.WriteScope, Acceptance: in.Acceptance,
 		CreatedBy: actor(env), OriginSessionID: env.SessionID, Assignee: "",
@@ -137,6 +137,15 @@ func (t commentTaskTool) Run(ctx context.Context, env tools.Env, args json.RawMe
 func TaskTools(tr *tracker.Service) []tools.Tool {
 	return []tools.Tool{
 		suggestTaskTool{tr: tr},
+		listTasksTool{tr: tr},
+		commentTaskTool{tr: tr},
+	}
+}
+
+// ReadOnlyTaskTools are safe helpers for read-only research and verification
+// workers. They intentionally exclude suggest_task to keep final reports direct.
+func ReadOnlyTaskTools(tr *tracker.Service) []tools.Tool {
+	return []tools.Tool{
 		listTasksTool{tr: tr},
 		commentTaskTool{tr: tr},
 	}
@@ -320,6 +329,8 @@ func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.Raw
 	msg := fmt.Sprintf("Approved %d, rejected %d.", approved, rejected)
 	if len(failures) > 0 {
 		msg += " Errors: " + strings.Join(failures, "; ")
+		return msg, nil
 	}
+	msg += " Next: call finish_run only if all tasks are done/approved; otherwise if pending or blocked tasks remain, end your turn without more tools; call submit_plan only for new isolated work."
 	return msg, nil
 }

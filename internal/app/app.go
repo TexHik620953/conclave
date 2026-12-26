@@ -581,7 +581,12 @@ func (a *App) clientUnlocked(ref string) (llm.Client, llm.Model, error) {
 		return c, info, nil
 	}
 	firstToken, idle := profile.Timeouts.Resolve()
-	c := llm.NewOpenAIWithTimeouts(m.ProviderConfig, firstToken, idle)
+	var c llm.Client
+	if strings.EqualFold(strings.TrimSpace(m.ProviderConfig.Auth), "chatgpt") {
+		c = llm.NewChatGPT(m.ProviderConfig.BaseURL, firstToken, idle)
+	} else {
+		c = llm.NewOpenAIWithTimeouts(m.ProviderConfig, firstToken, idle)
+	}
 	a.clients[m.Provider] = c
 	return c, info, nil
 }

@@ -36,6 +36,7 @@ func New(db *sql.DB, cwd string) (*Service, error) {
 		`ALTER TABLE tracker_tasks ADD COLUMN complexity_reason TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE tracker_tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'`,
 		`ALTER TABLE tracker_tasks ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE tracker_tasks ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''`,
 	} {
 		_, _ = s.db.Exec(col)
 	}
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS tracker_tasks (
   assignee TEXT NOT NULL DEFAULT '',
   run_id TEXT NOT NULL DEFAULT '',
   batch_id TEXT NOT NULL DEFAULT '',
+  worker_id TEXT NOT NULL DEFAULT '',
   attempts INTEGER NOT NULL DEFAULT 0,
   branch TEXT NOT NULL DEFAULT '',
   base_commit TEXT NOT NULL DEFAULT '',
@@ -232,11 +234,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput, actor string) (*Ta
 		readyAt = now.Format(time.RFC3339Nano)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO tracker_tasks(
-		id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,base_commit,created_at,updated_at,ready_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,base_commit,created_at,updated_at,ready_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, s.project.ID, num, in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, string(in.Status), in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
-		in.CreatedBy, in.OriginSessionID, in.Assignee, in.RunID, in.BatchID, in.BaseCommit, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), readyAt)
+		in.CreatedBy, in.OriginSessionID, in.Assignee, in.RunID, in.BatchID, in.WorkerID, in.BaseCommit, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), readyAt)
 	if err != nil {
 		return nil, err
 	}
@@ -392,10 +394,11 @@ func (s *Service) Update(ctx context.Context, id string, in CreateInput, actor s
 		return nil, fmt.Errorf("cannot move %s from %s to %s", id, t.Status, in.Status)
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE tracker_tasks SET title=?,description=?,context=?,requirements=?,constraints=?,verification=?,out_of_scope=?,complexity=?,complexity_reason=?,priority=?,
-		component=?,labels=?,epic=?,kind=?,parent_id=?,depends_on=?,write_scope=?,acceptance=?,assignee=CASE WHEN ?<>'' THEN ? ELSE assignee END,updated_at=? WHERE id=? AND project_id=?`,
+		component=?,labels=?,epic=?,kind=?,parent_id=?,depends_on=?,write_scope=?,acceptance=?,assignee=CASE WHEN ?<>'' THEN ? ELSE assignee END,
+		worker_id=CASE WHEN ?<>'' THEN ? ELSE worker_id END,updated_at=? WHERE id=? AND project_id=?`,
 		in.Title, in.Description, in.Context, jsonList(in.Requirements), jsonList(in.Constraints), jsonList(in.Verification), jsonList(in.OutOfScope), in.Complexity, in.ComplexityReason, in.Priority, in.Component,
 		jsonList(in.Labels), in.Epic, kindDefault(in.Kind), in.ParentID, jsonList(in.DependsOn), jsonList(in.WriteScope), jsonList(in.Acceptance),
-		in.Assignee, in.Assignee, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+		in.Assignee, in.Assignee, in.WorkerID, in.WorkerID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -905,6 +908,9 @@ func eligible(t Task, slots []WorkerSlot) bool {
 		return true
 	}
 	for _, w := range slots {
+		if t.WorkerID != "" && t.WorkerID != w.ID {
+			continue
+		}
 		if len(w.Complexities) > 0 {
 			ok := false
 			for _, c := range w.Complexities {
@@ -1199,7 +1205,7 @@ func (s *Service) backfillResults() {
 	}
 }
 
-const taskColumns = `id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,attempts,branch,base_commit,commit_hash,claim_owner,claim_until,failure_reason,failure_at,created_at,updated_at,ready_at`
+const taskColumns = `id,project_id,number,title,description,context,requirements,constraints,verification,out_of_scope,complexity,complexity_reason,priority,status,component,labels,epic,kind,parent_id,depends_on,write_scope,acceptance,created_by,origin_session_id,assignee,run_id,batch_id,worker_id,attempts,branch,base_commit,commit_hash,claim_owner,claim_until,failure_reason,failure_at,created_at,updated_at,ready_at`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -1212,7 +1218,7 @@ func scanTask(row scanner) (*Task, error) {
 	var claimUntil, readyAt, failureAt sql.NullString
 	err := row.Scan(&t.ID, &t.ProjectID, &t.Number, &t.Title, &t.Description, &t.Context, &requirements, &constraints, &verification, &outOfScope, &t.Complexity, &t.ComplexityReason, &t.Priority,
 		&t.Status, &t.Component, &labels, &t.Epic, &t.Kind, &t.ParentID, &deps, &scope, &acceptance, &t.CreatedBy, &t.OriginSessionID, &t.Assignee,
-		&t.RunID, &t.BatchID, &t.Attempts, &t.Branch, &t.BaseCommit, &t.Commit, &t.ClaimOwner, &claimUntil, &t.FailureReason, &failureAt, &created, &updated, &readyAt)
+		&t.RunID, &t.BatchID, &t.WorkerID, &t.Attempts, &t.Branch, &t.BaseCommit, &t.Commit, &t.ClaimOwner, &claimUntil, &t.FailureReason, &failureAt, &created, &updated, &readyAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1266,5 +1272,17 @@ func max(a, b int) int {
 func (s *Service) SetBatchID(ctx context.Context, id, batchID, runID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET batch_id=?,run_id=?,updated_at=? WHERE id=? AND project_id=?`,
 		batchID, runID, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+	return err
+}
+
+func (s *Service) SetBaseCommit(ctx context.Context, id, commit string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET base_commit=?,updated_at=? WHERE id=? AND project_id=?`,
+		commit, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
+	return err
+}
+
+func (s *Service) SetContext(ctx context.Context, id, contextText string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE tracker_tasks SET context=?,updated_at=? WHERE id=? AND project_id=?`,
+		contextText, time.Now().Format(time.RFC3339Nano), id, s.project.ID)
 	return err
 }
