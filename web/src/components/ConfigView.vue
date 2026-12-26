@@ -736,20 +736,23 @@ async function clearSearchKey() {
 
 <template>
   <section class="config-shell">
-    <nav class="config-tabs" aria-label="Settings sections">
-      <button v-for="[id, label, icon] in sections" :key="id" :aria-current="tab === id ? 'page' : undefined" :class="{ active: tab === id }" @click="tab = id">
-        <component :is="icon"/>{{ label }}
-      </button>
-    </nav>
-    <header class="page-head settings-head">
-      <div><h2>{{ tab === 'providers' ? 'Providers & models' : section[1] }}</h2><p>{{ section[3] }}</p></div>
-      <button v-if="tab === 'providers' && !addingProvider && cfg" class="btn primary" @click="startAdd"><Plus/> Add provider</button>
-    </header>
+    <div class="config-top">
+      <nav class="config-tabs" aria-label="Settings sections">
+        <button v-for="[id, label, icon] in sections" :key="id" :aria-current="tab === id ? 'page' : undefined" :class="{ active: tab === id }" @click="tab = id">
+          <component :is="icon"/>{{ label }}
+        </button>
+      </nav>
+      <header class="page-head settings-head">
+        <div><h2>{{ tab === 'providers' ? 'Providers & models' : section[1] }}</h2><p>{{ section[3] }}</p></div>
+        <button v-if="tab === 'providers' && !addingProvider && cfg" class="btn primary" @click="startAdd"><Plus/> Add provider</button>
+      </header>
+    </div>
 
-    <div v-if="configError" class="config-error" role="alert"><span>{{ configError }}</span><button @click="configError = ''">×</button></div>
-    <div v-if="loading" class="muted">Loading settings…</div>
-    <button v-else-if="!cfg" class="btn" @click="load">Retry</button>
-    <template v-else>
+    <div class="config-body">
+      <div v-if="configError" class="config-error" role="alert"><span>{{ configError }}</span><button @click="configError = ''">×</button></div>
+      <div v-if="loading" class="muted">Loading settings…</div>
+      <button v-else-if="!cfg" class="btn" @click="load">Retry</button>
+      <template v-else>
 
     <div v-if="tab === 'profiles'" class="config-grid">
       <aside class="profile-side">
@@ -766,13 +769,24 @@ async function clearSearchKey() {
             aria-label="Global default profile" @change="saveDefaultProfile" />
           <small>Used by workspaces without their own profile.</small>
         </div>
-        <button v-for="p in profileNames" :key="p" :class="['provider-item', { active: profileName === p }]" @click="loadProfile(p)">
-          <span class="provider-name">{{ p }}</span>
-          <small>{{ p === cfg.default_profile ? 'default profile' : 'profile' }}</small>
-        </button>
-        <div class="new-profile">
-          <input v-model="newProfileName" placeholder="new profile" :disabled="creatingProfile" @keyup.enter="createProfile" />
-          <button class="btn small" :disabled="creatingProfile || !newProfileName.trim()" @click="createProfile">{{ creatingProfile ? 'Adding…' : 'Add' }}</button>
+        <div class="profile-section">
+          <div class="profile-section-head"><span>Profiles</span><em>{{ profileNames.length }}</em></div>
+          <button v-for="p in profileNames" :key="p" :class="['profile-item', { active: profileName === p }]" @click="loadProfile(p)">
+            <span class="profile-item-head">
+              <span class="provider-name">{{ p }}</span>
+              <span v-if="p === cfg.default_profile" class="mini-badge accent">Default</span>
+              <span v-if="store.workspace && p === store.profileName" class="mini-badge">Active</span>
+            </span>
+            <small>{{ cfg.profiles?.[p]?.agent?.model || 'No chat model' }}</small>
+          </button>
+        </div>
+        <div class="field new-profile-field">
+          <span>New profile</span>
+          <div class="new-profile">
+            <input v-model="newProfileName" placeholder="Profile name" :disabled="creatingProfile" @keyup.enter="createProfile" />
+            <button class="btn small" :disabled="creatingProfile || !newProfileName.trim()" @click="createProfile"><Plus/>{{ creatingProfile ? 'Adding…' : 'Add' }}</button>
+          </div>
+          <small>Starts from the currently selected profile’s saved settings.</small>
         </div>
       </aside>
 
@@ -996,6 +1010,7 @@ async function clearSearchKey() {
         </div>
       </div>
     </div>
-    </template>
+      </template>
+    </div>
   </section>
 </template>

@@ -6,6 +6,15 @@ function decodeSegment(value) {
   try { return decodeURIComponent(value) } catch { return value }
 }
 
+const sessionPrefix = 'ses_'
+function encodeSession(id = '') {
+  return id.startsWith(sessionPrefix) ? id.slice(sessionPrefix.length) : id
+}
+function decodeSession(segment = '') {
+  if (!segment) return ''
+  return segment.startsWith(sessionPrefix) ? segment : sessionPrefix + segment
+}
+
 export function readRoute(url) {
   const params = url.searchParams
   const [, root, id, section, detail] = url.pathname.split('/')
@@ -22,7 +31,7 @@ export function readRoute(url) {
     global: root === 'settings',
     view: views.includes(view) ? view : 'chat',
     tab: root === 'settings' || view === 'config' ? tabName(tab) : 'profiles',
-    session: legacy ? params.get('session') || '' : view === 'chat' ? item : '',
+    session: legacy ? params.get('session') || '' : view === 'chat' ? decodeSession(item) : '',
     mode: team ? 'conclave' : legacy ? params.get('mode') || '' : section === 'chat' && root === 'workspaces' ? 'build' : '',
     task: view === 'board' ? item : '',
     question: view === 'questions' ? item : '',
@@ -36,6 +45,6 @@ export function routePath({ workspace, view, configTab, state, openTaskId, openQ
   if (view === 'config') return `${base}/settings/${tabName(configTab)}`
   if (!views.includes(view)) return base
   const section = view === 'chat' && state?.session?.mode === 'conclave' ? 'team' : view
-  const item = view === 'chat' ? state?.session?.id : view === 'board' ? openTaskId : view === 'questions' ? openQuestionId : ''
+  const item = view === 'chat' ? encodeSession(state?.session?.id || '') : view === 'board' ? openTaskId : view === 'questions' ? openQuestionId : ''
   return `${base}/${section}${item ? '/' + encodeURIComponent(item) : ''}`
 }

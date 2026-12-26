@@ -20,6 +20,9 @@ func NewWebSearch(cfg config.SearchConfig) Tool {
 }
 
 func AddWebSearch(r *Registry, cfg config.SearchConfig) {
+	if !cfg.Configured() {
+		return
+	}
 	r.Add(NewWebSearch(cfg))
 }
 

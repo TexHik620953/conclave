@@ -129,6 +129,19 @@ type SearchConfig struct {
 	MaxResults int    `yaml:"max_results,omitempty" json:"max_results,omitempty"`
 }
 
+// Configured reports whether the search settings contain enough information
+// to actually run a search. Dead tools confuse models and waste requests.
+func (s SearchConfig) Configured() bool {
+	switch strings.ToLower(strings.TrimSpace(s.Provider)) {
+	case "", "tavily", "brave", "exa":
+		return strings.TrimSpace(s.APIKey) != ""
+	case "searxng", "searx":
+		return strings.TrimSpace(s.BaseURL) != ""
+	default:
+		return false
+	}
+}
+
 type ModelRef struct {
 	Provider       string
 	ID             string

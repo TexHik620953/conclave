@@ -236,6 +236,25 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 	return out, rows.Err()
 }
 
+// SessionTitles returns every stored session title, including old sessions
+// outside the recent history window.
+func (s *Store) SessionTitles(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title FROM sessions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return nil, err
+		}
+		out[id] = title
+	}
+	return out, rows.Err()
+}
+
 type RunSummary struct {
 	ID        string          `json:"id"`
 	SessionID string          `json:"session_id"`

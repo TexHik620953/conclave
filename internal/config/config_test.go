@@ -59,6 +59,25 @@ func TestCycleRejectedByPlanValidation(t *testing.T) {
 	_ = os.Remove(filepath.Join(dir, ".conclave", "config.yaml"))
 }
 
+func TestSearchConfigured(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  SearchConfig
+		want bool
+	}{
+		{SearchConfig{Provider: "tavily"}, false},
+		{SearchConfig{Provider: "tavily", APIKey: "key"}, true},
+		{SearchConfig{Provider: "brave", APIKey: "key"}, true},
+		{SearchConfig{Provider: "exa", APIKey: "key"}, true},
+		{SearchConfig{Provider: "searxng"}, false},
+		{SearchConfig{Provider: "searxng", BaseURL: "http://127.0.0.1:8080"}, true},
+		{SearchConfig{Provider: "unknown", APIKey: "key"}, false},
+	} {
+		if got := tc.cfg.Configured(); got != tc.want {
+			t.Fatalf("%+v: Configured() = %v, want %v", tc.cfg, got, tc.want)
+		}
+	}
+}
+
 func TestProfileTimeoutConfig(t *testing.T) {
 	first, idle := (TimeoutConfig{FirstToken: "45s", Idle: "2m"}).Resolve()
 	if first.Seconds() != 45 || idle.Seconds() != 120 {

@@ -16,8 +16,11 @@ import (
 
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/config"
+	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/questions"
+	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
+	"github.com/texhik/conclave/internal/usage"
 )
 
 var browser = flag.Bool("browser", false, "run Chrome against the embedded web UI")
@@ -177,6 +180,72 @@ server:
 		t.Fatal(err)
 	}
 	runBrowser(t, env, "settings", root)
+}
+
+func TestUsageBrowser(t *testing.T) {
+	root, env := browserRoot(t)
+	path := config.GlobalPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    api_key: fake
+    models:
+      model:
+        context: 8192
+        max_output: 1024
+        capabilities: {tools: true}
+      second:
+        context: 4096
+        max_output: 512
+        capabilities: {tools: true}
+profiles:
+  default:
+    agent: {model: fake/model, effort: medium}
+    master: {model: fake/model, effort: high}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "Usage Project")
+	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	base := time.Now().UTC().Add(-3 * time.Hour)
+	for _, session := range []*domain.Session{
+		{ID: "ses_alpha", Title: "Refactor settings", Cwd: project, Mode: domain.ModeBuild, Model: "fake/model", Effort: "medium", CreatedAt: base, UpdatedAt: base.Add(2 * time.Hour), Messages: []domain.Message{{Role: domain.RoleUser, Content: "hi"}}},
+		{ID: "ses_beta", Title: "Fix history", Cwd: project, Mode: domain.ModeBuild, Model: "fake/model", Effort: "medium", CreatedAt: base, UpdatedAt: base.Add(time.Hour), Messages: []domain.Message{{Role: domain.RoleUser, Content: "hi"}}},
+	} {
+		if err := st.SaveSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, err := usage.New(st.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []usage.Record{
+		{SessionID: "", TaskID: "T-9", Provider: "fake", Model: "model", Source: "worker", InputTokens: 100, OutputTokens: 50, Requests: 1, LastContext: 100, ContextWindow: 8192, CreatedAt: base},
+		{SessionID: "ses_beta", Provider: "fake", Model: "model", Source: "chat", InputTokens: 700, OutputTokens: 200, Requests: 2, LastContext: 400, ContextWindow: 8192, CreatedAt: base.Add(time.Hour)},
+		{SessionID: "ses_alpha", Provider: "fake", Model: "second", Source: "chat", InputTokens: 500, OutputTokens: 100, Requests: 1, LastContext: 300, ContextWindow: 4096, CreatedAt: base.Add(90 * time.Minute)},
+		{SessionID: "ses_alpha", TaskID: "CNC-1", Provider: "fake", Model: "model", Source: "chat", InputTokens: 1200, OutputTokens: 300, CachedTokens: 400, ReasoningTokens: 50, Requests: 3, LastContext: 800, ContextWindow: 8192, CreatedAt: base.Add(2 * time.Hour)},
+	} {
+		if err := u.Add(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runBrowser(t, env, "usage", project)
 }
 
 func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {

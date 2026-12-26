@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/texhik/conclave/internal/config"
 )
 
 func TestHTMLToMarkdown(t *testing.T) {
@@ -16,6 +18,18 @@ func TestHTMLToMarkdown(t *testing.T) {
 	}
 	if strings.Contains(out, "bad()") {
 		t.Fatal("script content was not removed")
+	}
+}
+
+func TestAddWebSearchSkipsUnconfiguredProvider(t *testing.T) {
+	r := NewRegistry()
+	AddWebSearch(r, config.SearchConfig{Provider: "tavily"})
+	if _, ok := r.Get("web_search"); ok {
+		t.Fatal("unconfigured web_search was advertised")
+	}
+	AddWebSearch(r, config.SearchConfig{Provider: "tavily", APIKey: "key"})
+	if _, ok := r.Get("web_search"); !ok {
+		t.Fatal("configured web_search missing")
 	}
 }
 

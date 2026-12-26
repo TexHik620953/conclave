@@ -62,7 +62,7 @@ try {
   await page.locator('.new-profile input').fill('alt2')
   await button('Add').click()
   await page.getByText('Profile created').waitFor()
-  await page.locator('.profile-side .provider-item').filter({ hasText: 'alt2' }).waitFor()
+  await page.locator('.profile-side .profile-item').filter({ hasText: 'alt2' }).waitFor()
   await choose('Global default profile', 'alt2')
   await page.getByText('Global default profile: alt2').waitFor()
   await page.waitForFunction(() => !document.querySelector('.config-grid .editor-head .danger'))
@@ -71,7 +71,7 @@ try {
   await button('Delete profile').click()
   await button('Confirm delete').click()
   await page.getByText('Profile deleted').waitFor()
-  await page.locator('.profile-side .provider-item').filter({ hasText: 'alt2' }).waitFor({ state: 'detached' })
+  await page.locator('.profile-side .profile-item').filter({ hasText: 'alt2' }).waitFor({ state: 'detached' })
 
   await tab('MCP servers')
   await page.locator('.provider-item.active').filter({ hasText: 'local' }).waitFor()

@@ -8,11 +8,15 @@ const parse = path => readRoute(new URL(path, 'http://localhost'))
 
 test('chat and team links restore the correct conversation', () => {
   for (const mode of ['build', 'conclave']) {
-    const route = parse(routePath({ workspace, view: 'chat', state: { session: { id: 'ses_1', mode } } }))
+    const url = routePath({ workspace, view: 'chat', state: { session: { id: 'ses_1', mode } } })
+    assert.ok(!url.includes('ses_'))
+    const route = parse(url)
     assert.equal(route.mode, mode)
     assert.equal(route.view, 'chat')
     assert.equal(route.session, 'ses_1')
   }
+  assert.equal(parse('/workspaces/studio/chat/1').session, 'ses_1')
+  assert.equal(parse('/workspaces/studio/team/ses_1').session, 'ses_1')
 })
 
 test('only conversation links carry a session ID; local paths never appear', () => {
@@ -53,7 +57,7 @@ test('existing bookmarks still resolve', () => {
 
 test('Team has a canonical public address while the API keeps its existing mode', () => {
   const team = { workspace, view: 'chat', state: { session: { id: 'ses_123', mode: 'conclave' } } }
-  assert.equal(routePath(team), '/workspaces/studio/team/ses_123')
+  assert.equal(routePath(team), '/workspaces/studio/team/123')
   assert.deepEqual(parse(routePath(team)), parse('/workspaces/studio/conclave/ses_123'))
   assert.equal(parse('/workspaces/studio/team').mode, 'conclave')
   assert.equal(parse('/workspaces/studio/chat').mode, 'build')

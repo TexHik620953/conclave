@@ -299,6 +299,10 @@ func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	return out, nil
 }
 
+func (a *App) SessionTitles(ctx context.Context) (map[string]string, error) {
+	return a.store.SessionTitles(ctx)
+}
+
 func (a *App) ActiveSessionID() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()

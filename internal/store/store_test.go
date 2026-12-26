@@ -56,6 +56,13 @@ func TestSessionAndRunRoundTrip(t *testing.T) {
 	if len(got.Messages) != 1 || got.Messages[0].Content != "hi" {
 		t.Fatalf("messages: %#v", got.Messages)
 	}
+	titles, err := s.SessionTitles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if titles["ses_1"] != "test" {
+		t.Fatalf("session titles = %#v", titles)
+	}
 	run := &domain.Run{ID: "run_1", SessionID: "ses_1", Phase: domain.RunPlanning, CreatedAt: time.Now()}
 	if err := s.SaveRun(ctx, run); err != nil {
 		t.Fatal(err)

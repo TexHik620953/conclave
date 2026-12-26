@@ -154,6 +154,34 @@ func TestMessagesAlwaysCarryContentField(t *testing.T) {
 	}
 }
 
+func TestReasoningEffortRequiresEffortCapability(t *testing.T) {
+	c := NewOpenAI(config.Provider{BaseURL: "http://example.com"})
+	for _, tc := range []struct {
+		name string
+		cap  config.Capabilities
+		want string
+	}{
+		{"reasoning-only", config.Capabilities{Reasoning: true}, ""},
+		{"effort", config.Capabilities{Effort: true}, "medium"},
+	} {
+		body, err := c.buildRequest(Model{ID: "m", Capabilities: tc.cap}, Request{
+			Messages: []domain.Message{{Role: domain.RoleUser, Content: "hello"}}, Effort: "medium",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload struct {
+			Reasoning string `json:"reasoning_effort"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Reasoning != tc.want {
+			t.Fatalf("%s: reasoning_effort = %q, want %q", tc.name, payload.Reasoning, tc.want)
+		}
+	}
+}
+
 func TestCompletionLimitIsCapped(t *testing.T) {
 	c := NewOpenAI(config.Provider{BaseURL: "http://example.com"})
 	body, err := c.buildRequest(Model{ID: "m", MaxOutput: 1_000_000, Context: 128000}, Request{Messages: []domain.Message{{Role: domain.RoleUser, Content: "hello"}}})

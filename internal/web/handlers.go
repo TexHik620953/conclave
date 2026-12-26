@@ -976,10 +976,12 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 			httpError(w, err, http.StatusInternalServerError)
 			return
 		}
-		list, _ := ws.App.Sessions(r.Context())
-		titles := map[string]string{}
-		for _, item := range list {
-			titles[item.ID] = item.Title
+		if sessions == nil {
+			sessions = []usage.SessionAgg{}
+		}
+		titles, _ := ws.App.SessionTitles(r.Context())
+		if titles == nil {
+			titles = map[string]string{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles})
 		return
