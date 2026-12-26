@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -152,12 +153,21 @@ func Default() Config {
 	}
 }
 
-func GlobalPath() string {
+func GlobalDir() string {
 	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
-		return filepath.Join(x, "conclave", "config.yaml")
+		return filepath.Join(x, "conclave")
+	}
+	if runtime.GOOS == "windows" {
+		if dir, err := os.UserConfigDir(); err == nil {
+			return filepath.Join(dir, "conclave")
+		}
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "conclave", "config.yaml")
+	return filepath.Join(home, ".config", "conclave")
+}
+
+func GlobalPath() string {
+	return filepath.Join(GlobalDir(), "config.yaml")
 }
 
 func ProjectPath(cwd string) string {

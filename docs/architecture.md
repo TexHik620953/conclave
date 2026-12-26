@@ -31,6 +31,7 @@ the same application layer.
 | `internal/jobs` | Background shell jobs |
 | `internal/llm` | OpenAI-compatible streaming transport and retries |
 | `internal/mcp` | MCP server connections and tool adaptation |
+| `internal/proc` | Shell lookup, process groups and tree kill |
 | `internal/prompt` | System, master, worker and reviewer prompts |
 | `internal/questions` | Question sets, answers, task blockers |
 | `internal/store` | SQLite schema, sessions, runs, cleanup |

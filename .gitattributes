@@ -1,0 +1,6 @@
+# Vue's scoped style IDs and Vite's HTML output depend on source line endings.
+web/**/*.vue text eol=lf
+web/index.html text eol=lf
+web/public/*.svg text eol=lf
+internal/web/dist/*.svg text eol=lf
+internal/web/dist/index.html text eol=lf

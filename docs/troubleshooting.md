@@ -12,7 +12,9 @@ Then provide a provider key:
 
 ```bash
 export OPENROUTER_API_KEY=...
-# or edit ~/.config/conclave/config.yaml / Web UI → Config
+# or edit the global config / Web UI → Config
+# Linux/macOS: ~/.config/conclave/config.yaml
+# Windows: %AppData%\conclave\config.yaml
 ```
 
 ## `provider authentication failed`
@@ -279,13 +281,15 @@ Workspace data:
 Global config:
 
 ```text
-~/.config/conclave/config.yaml
+Linux/macOS: ~/.config/conclave/config.yaml
+Windows:     %AppData%\conclave\config.yaml
 ```
 
 Global CLI session database (used by `conclave sessions`):
 
 ```text
-~/.local/share/conclave/conclave.db
+Linux/macOS: ~/.local/share/conclave/conclave.db
+Windows:     %LocalAppData%\conclave\conclave.db
 ```
 
 Remove a workspace's `.conclave/` manually if you want to reset it. Forget only

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/texhik/conclave/internal/config"
@@ -141,14 +142,28 @@ func safePath(cwd, p string, perms config.Permissions) (string, error) {
 		p = filepath.Join(cwd, p)
 	}
 	p = filepath.Clean(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
 	if perms.OutsideCwd == "allow" {
 		return p, nil
 	}
-	rel, err := filepath.Rel(cwd, p)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+	root := cwd
+	if abs, err := filepath.Abs(cwd); err == nil {
+		root = abs
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || outsideRel(rel) {
 		return "", fmt.Errorf("path %q is outside workspace", p)
 	}
 	return p, nil
+}
+
+func outsideRel(rel string) bool {
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(rel), "..")
 }
 
 func bound(env Env) error {

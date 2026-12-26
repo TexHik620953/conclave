@@ -1114,10 +1114,7 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path, _ = os.UserHomeDir()
 	}
-	if strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, strings.TrimPrefix(path, "~/"))
-	}
+	path = expandHome(path)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
@@ -1246,6 +1243,14 @@ func httpError(w http.ResponseWriter, err error, status int) {
 	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 func execCommand(name string, args ...string) error { return exec.Command(name, args...).Run() }
+
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path[1:], "/"), `\`))
+	}
+	return path
+}
 
 func spaHandler() http.Handler {
 	sub, err := fs.Sub(embedded, "dist")

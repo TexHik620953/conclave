@@ -2,7 +2,7 @@
 
 Conclave reads YAML configuration from two locations and merges them:
 
-1. global: `~/.config/conclave/config.yaml`
+1. global: `~/.config/conclave/config.yaml` on Linux/macOS, `%AppData%\conclave\config.yaml` on Windows
 2. project: `<workspace>/.conclave/config.yaml`
 
 Project values win. On first load, provider and profile definitions found in a

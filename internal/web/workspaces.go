@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/texhik/conclave/internal/config"
 )
 
 type WorkspaceRecord struct {
@@ -25,12 +27,7 @@ type workspaceRegistry struct {
 
 func newRegistry() *workspaceRegistry {
 	r := &workspaceRegistry{items: map[string]WorkspaceRecord{}}
-	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
-		r.path = filepath.Join(x, "conclave", "workspaces.json")
-	} else {
-		home, _ := os.UserHomeDir()
-		r.path = filepath.Join(home, ".config", "conclave", "workspaces.json")
-	}
+	r.path = filepath.Join(config.GlobalDir(), "workspaces.json")
 	r.load()
 	return r
 }

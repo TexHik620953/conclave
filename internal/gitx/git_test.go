@@ -20,6 +20,7 @@ func TestSnapshotIncludesUntrackedWithoutDirtyingIndex(t *testing.T) {
 	run("init", "-q")
 	run("config", "user.email", "a@b.c")
 	run("config", "user.name", "a")
+	run("config", "core.autocrlf", "false")
 	os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("one"), 0o644)
 	run("add", ".")
 	run("commit", "-qm", "init")

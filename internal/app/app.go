@@ -622,10 +622,7 @@ func (a *App) SetEffort(effort string) error {
 }
 
 func (a *App) Chdir(path string) error {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, strings.TrimPrefix(path, "~/"))
-	}
+	path = expandHome(path)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -1048,6 +1045,14 @@ func transcript(msgs []domain.Message) string {
 		}
 	}
 	return b.String()
+}
+
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path[1:], "/"), `\`))
+	}
+	return path
 }
 
 func shortTitle(s string) string {

@@ -1,4 +1,7 @@
 /conclave
+/conclave.exe
+*.exe
+*.exe~
 /bin/
 /.conclave/
 .env
@@ -7,3 +10,5 @@
 *.db-wal
 sess.json
 web/node_modules/
+Thumbs.db
+Desktop.ini

@@ -108,8 +108,9 @@ scope, component and task text. Worktrees live under
 - Git
 - Node.js **22+** and npm only if you build the web UI from source
 
-Supported platforms: Linux, macOS and other environments where the Go toolchain
-and Git are available. The built-in shell tooling is Unix-oriented.
+Supported platforms: Linux, macOS and Windows. Git is required. On Windows the
+shell tool uses `sh.exe` from Git for Windows, the same approach GitHub CLI uses
+for shell aliases.
 
 ---
 
@@ -142,7 +143,8 @@ This seeds `.conclave/config.yaml`. On first load, provider and profile
 definitions are migrated into the global configuration:
 
 ```text
-~/.config/conclave/config.yaml
+Linux/macOS: ~/.config/conclave/config.yaml
+Windows:     %AppData%\conclave\config.yaml
 ```
 
 Project-specific permissions and prompt overrides may remain in
@@ -196,7 +198,7 @@ Headless one-shot prompt:
 
 Conclave merges two YAML files:
 
-1. global: `~/.config/conclave/config.yaml`
+1. global: `~/.config/conclave/config.yaml` (Windows: `%AppData%\conclave\config.yaml`)
 2. project: `<workspace>/.conclave/config.yaml`
 
 Project values override global values. API keys support environment expansion:
@@ -405,6 +407,7 @@ conclave help                  show help
 | `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first-token timeout |
 | `CONCLAVE_LLM_IDLE_TIMEOUT` | Fallback stream idle timeout |
 | `XDG_CONFIG_HOME` | Override the global config location |
+| `CONCLAVE_SHELL` | Override the shell used by `shell` and background jobs |
 
 ---
 
@@ -421,6 +424,7 @@ internal/domain/    shared domain types
 internal/gitx/      git CLI adapter
 internal/llm/       OpenAI-compatible client and retry logic
 internal/mcp/       MCP client integration
+internal/proc/      process groups, shell lookup, tree kill
 internal/prompt/    system/master/worker/reviewer prompts
 internal/questions/ agent questions and answer workflow
 internal/store/     SQLite persistence
@@ -474,7 +478,7 @@ More:
   do not expose it to untrusted networks without a reverse proxy and access
   controls.
 - API keys are stored in the global config or supplied through environment
-  variables. Do not commit `.conclave/` or `~/.config/conclave/config.yaml`.
+  variables. Do not commit `.conclave/` or the global config file.
 - Worker tools are sandboxed by workspace permissions, but shell access is
   powerful by design. Review `permissions` before running untrusted prompts.
 - `.conclave/` contains the database, logs and worktrees. Back it up if the

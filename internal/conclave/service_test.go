@@ -67,6 +67,7 @@ func TestConclaveEndToEnd(t *testing.T) {
 	git(t, dir, "init", "-q")
 	git(t, dir, "config", "user.email", "test@example.com")
 	git(t, dir, "config", "user.name", "test")
+	git(t, dir, "config", "core.autocrlf", "false")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("repo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

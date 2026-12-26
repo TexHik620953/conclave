@@ -16,6 +16,9 @@ func initRepo(t *testing.T, dir string) {
 	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v: %s", err, out)
 	}
+	if out, err := exec.Command("git", "-C", dir, "config", "core.autocrlf", "false").CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v: %s", err, out)
+	}
 }
 
 func TestResolveRepoGroupWorkspace(t *testing.T) {

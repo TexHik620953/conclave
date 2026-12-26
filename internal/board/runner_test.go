@@ -34,6 +34,7 @@ func TestRunnerClaimsAndExecutesTask(t *testing.T) {
 	run(t, dir, "init", "-q")
 	run(t, dir, "config", "user.email", "a@b.c")
 	run(t, dir, "config", "user.name", "a")
+	run(t, dir, "config", "core.autocrlf", "false")
 	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("x"), 0o644)
 	run(t, dir, "add", ".")
 	run(t, dir, "commit", "-qm", "init")

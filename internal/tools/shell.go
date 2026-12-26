@@ -5,12 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/texhik/conclave/internal/llm"
+	"github.com/texhik/conclave/internal/proc"
 )
 
 type shellTool struct{}
@@ -48,16 +48,14 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	}
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(in.Timeout)*time.Second)
 	defer cancel()
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
+	cmd, err := proc.Command(cctx, env.Cwd, in.Command)
+	if err != nil {
+		return "", err
 	}
-	cmd := exec.CommandContext(cctx, shell, "-lc", in.Command)
-	cmd.Dir = env.Cwd
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit: ")
 	if err == nil {
