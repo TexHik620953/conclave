@@ -17,30 +17,31 @@ import (
 )
 
 type Config struct {
-	AgentID        string
-	SessionID      string
-	RunID          string
-	AttemptID      string
-	Pool           string
-	ProfileName    string
-	ProfileVersion string
-	RetryReason    string
-	TaskID         string
-	Model          llm.Model
-	Client         llm.Client
-	System         string
-	Effort         string
-	Temperature    float64
-	MaxSteps       int
-	Cwd            string
-	Mode           domain.Mode
-	Permissions    tools.Env
-	Tools          *tools.Registry
-	Events         *event.Bus
-	OnEvent        func(domain.Event)
-	OnMessage      func(domain.Message)
-	AfterTools     func([]domain.Message) error
-	StopAfterTools func([]domain.Message) bool
+	AgentID              string
+	SessionID            string
+	RunID                string
+	AttemptID            string
+	Pool                 string
+	ProfileName          string
+	ProfileVersion       string
+	RetryReason          string
+	TaskID               string
+	Model                llm.Model
+	Client               llm.Client
+	System               string
+	Effort               string
+	Temperature          float64
+	DisableContextBudget bool
+	MaxSteps             int
+	Cwd                  string
+	Mode                 domain.Mode
+	Permissions          tools.Env
+	Tools                *tools.Registry
+	Events               *event.Bus
+	OnEvent              func(domain.Event)
+	OnMessage            func(domain.Message)
+	AfterTools           func([]domain.Message) error
+	StopAfterTools       func([]domain.Message) bool
 }
 
 type Result struct {
@@ -134,7 +135,15 @@ func (r *Runtime) Run(ctx context.Context, history []domain.Message) (Result, er
 			calls = nil
 			stepUsage = domain.Usage{}
 			firstTokenAt = time.Time{}
-			prepared, stats, prepErr := prepareRequestMessages(msgs, reqTools, r.cfg.Model, lastPrompt, lastEstimate, attempt > 0)
+			var prepared []domain.Message
+			var stats ContextStats
+			var prepErr error
+			if r.cfg.DisableContextBudget {
+				prepared = sanitizeMessages(msgs)
+				stats.EstimatedTokens = calibratedEstimate(prepared, reqTools, lastPrompt, lastEstimate)
+			} else {
+				prepared, stats, prepErr = prepareRequestMessages(msgs, reqTools, r.cfg.Model, lastPrompt, lastEstimate, attempt > 0)
+			}
 			if prepErr != nil {
 				err = prepErr
 				break

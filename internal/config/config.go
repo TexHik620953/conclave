@@ -93,6 +93,30 @@ type Profile struct {
 	Workers  []WorkerConfig `yaml:"workers" json:"workers"`
 	Limits   Limits         `yaml:"limits" json:"limits"`
 	Timeouts TimeoutConfig  `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
+	Runtime  RuntimeConfig  `yaml:"runtime,omitempty" json:"runtime,omitempty"`
+}
+
+// RuntimeConfig switches optional runtime policies separately for new runs.
+// Omitted flags mean enabled so existing profiles keep the default behavior.
+type RuntimeConfig struct {
+	EarlyReview   *bool `yaml:"early_review,omitempty" json:"early_review,omitempty"`
+	ContextBudget *bool `yaml:"context_budget,omitempty" json:"context_budget,omitempty"`
+}
+
+func boolFlag(value *bool) bool { return value == nil || *value }
+
+func (r RuntimeConfig) EarlyReviewEnabled() bool   { return boolFlag(r.EarlyReview) }
+func (r RuntimeConfig) ContextBudgetEnabled() bool { return boolFlag(r.ContextBudget) }
+
+func (r RuntimeConfig) PolicyVersion() string {
+	early, budget := "off", "off"
+	if r.EarlyReviewEnabled() {
+		early = "on"
+	}
+	if r.ContextBudgetEnabled() {
+		budget = "on"
+	}
+	return "runtime-v1:early-review=" + early + ",context-budget=" + budget
 }
 
 type TimeoutConfig struct {

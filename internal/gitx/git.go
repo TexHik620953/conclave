@@ -124,6 +124,51 @@ func (r Repo) Snapshot(ctx context.Context) (string, error) {
 	return strings.TrimSpace(commit), nil
 }
 
+// Worktree describes one entry from `git worktree list --porcelain`.
+type Worktree struct {
+	Path   string
+	Head   string
+	Branch string
+	Bare   bool
+}
+
+// Worktrees returns the worktrees registered with the repository.
+func (r Repo) Worktrees(ctx context.Context) ([]Worktree, error) {
+	out, err := r.git(ctx, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	var result []Worktree
+	var current *Worktree
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			if current != nil && current.Path != "" {
+				result = append(result, *current)
+				current = nil
+			}
+			continue
+		}
+		if current == nil {
+			current = &Worktree{}
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			current.Path = filepath.Clean(strings.TrimPrefix(line, "worktree "))
+		case strings.HasPrefix(line, "HEAD "):
+			current.Head = strings.TrimPrefix(line, "HEAD ")
+		case strings.HasPrefix(line, "branch "):
+			current.Branch = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
+		case line == "bare":
+			current.Bare = true
+		}
+	}
+	if current != nil && current.Path != "" {
+		result = append(result, *current)
+	}
+	return result, nil
+}
+
 func (r Repo) WorktreeAdd(ctx context.Context, dir, branch, base string) error {
 	_, err := r.git(ctx, "worktree", "add", "-b", branch, dir, base)
 	return err
@@ -625,6 +670,11 @@ func (r Repo) HasCommit(ctx context.Context, hash string) bool {
 }
 
 func (r Repo) Contains(ctx context.Context, ref string) bool {
-	_, err := r.git(ctx, "merge-base", "--is-ancestor", ref, "HEAD")
+	return r.ContainsIn(ctx, ref, "HEAD")
+}
+
+// ContainsIn reports whether ref is an ancestor of target.
+func (r Repo) ContainsIn(ctx context.Context, ref, target string) bool {
+	_, err := r.git(ctx, "merge-base", "--is-ancestor", ref, target)
 	return err == nil
 }

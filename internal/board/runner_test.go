@@ -172,9 +172,8 @@ func startRunnerTask(t *testing.T, dir string, tr *tracker.Service, profile conf
 	r := New(Deps{Config: cfg, Profile: profile, Tracker: tr, Bus: event.New(), Cwd: dir, Client: func(ref string) (llm.Client, llm.Model, error) {
 		return client, llm.Model{Provider: "fake", ID: "m", Context: 10000}, nil
 	}})
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := r.Start(ctx); err != nil {
+	t.Cleanup(r.background.Wait)
+	if err := r.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(15 * time.Second)

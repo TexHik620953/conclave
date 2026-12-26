@@ -371,6 +371,10 @@ type Run struct {
 	AppliedAt                    *time.Time            `json:"applied_at,omitempty"`
 	AppliedSHA                   string                `json:"applied_sha,omitempty"`
 	Error                        string                `json:"error,omitempty"`
+	PolicyVersion                string                `json:"policy_version,omitempty"`
+	PolicyReason                 string                `json:"policy_reason,omitempty"`
+	EarlyReview                  *bool                 `json:"early_review,omitempty"`
+	ContextBudget                *bool                 `json:"context_budget,omitempty"`
 	Usage                        Usage                 `json:"usage"`
 	Ledger                       UsageLedger           `json:"ledger,omitempty"`
 	CreatedAt                    time.Time             `json:"created_at"`

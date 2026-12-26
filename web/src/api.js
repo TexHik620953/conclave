@@ -79,7 +79,9 @@ export const api = {
   openWorkspace: (path, create = false) => request('/api/workspace/open', {
     method: 'POST', body: JSON.stringify({ path, create, new_only: create }),
   }),
+  /** @returns {Promise<import('./dto.js').WorkspacePayload>} */
   state: (id, opts = {}) => request('/api/state?id=' + encodeURIComponent(id), opts),
+  /** @returns {Promise<import('./dto.js').TranscriptPage>} */
   transcript: (id, sessionId, mode, before = '', opts = {}) => request(
     '/api/transcript?id=' + encodeURIComponent(id) +
     '&session_id=' + encodeURIComponent(sessionId || '') +
@@ -110,6 +112,7 @@ export const api = {
   providerModels: (id, provider) => request('/api/providers/models', { method: 'POST', body: JSON.stringify({ id, provider }) }),
   addModel: (id, provider, value) => request('/api/providers/model', { method: 'POST', body: JSON.stringify({ id, provider, value }) }),
   bindProject: (id, projectId, create = false) => request('/api/project/bind', { method: 'POST', body: JSON.stringify({ id, project_id: projectId, new_project: create }) }),
+  /** @returns {Promise<import('./dto.js').BoardResponse>} */
   board: (id, opts = {}) => request('/api/board?id=' + encodeURIComponent(id), opts),
   createTask: (id, task) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task }) }),
   updateTask: (id, taskId, task, revision = 0) => request('/api/board/task', { method: 'POST', body: JSON.stringify({ id, task_id: taskId, revision, task }) }),

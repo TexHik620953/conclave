@@ -56,9 +56,10 @@ func setupFeatureRunner(t *testing.T, dir string, tr *tracker.Service, cfg *conf
 		"strong": {Context: 100000, MaxOutput: 8000},
 	}}
 	r := New(Deps{Config: cfg, Profile: profile, Tracker: tr, Bus: event.New(), Cwd: dir, Client: factory})
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := r.Start(ctx); err != nil {
+	// A terminal task status may be visible before the final queue wakeup.
+	// t.Context is cancelled before cleanup; drain readers before closing SQLite.
+	t.Cleanup(r.background.Wait)
+	if err := r.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	return r

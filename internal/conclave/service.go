@@ -113,15 +113,17 @@ func New(deps Deps) *Service {
 	if profileName == "" {
 		profileName = "default"
 	}
+	initialRun := &domain.Run{
+		ID: domain.NewID("run"), SessionID: deps.SessionID,
+		Phase: domain.RunPlanning, Iteration: 0,
+		MaxIterations: deps.Profile.Limits.MaxIterations,
+		CreatedAt:     time.Now(), UpdatedAt: time.Now(),
+	}
+	applyRunPolicyWithAutoDisable(initialRun, deps.Store, deps.SessionID, deps.Profile)
 	s := &Service{
 		cfg: deps.Config, profile: deps.Profile, profileName: profileName, store: deps.Store, bus: deps.Bus,
 		sessionID: deps.SessionID, cwd: deps.Cwd, client: deps.Client, mcp: deps.MCP, jobs: deps.Jobs, tasks: deps.Tasks, usage: deps.Usage, questions: deps.Questions, startQueue: deps.StartQueue, pauseQueue: deps.PauseQueue, queueStatus: deps.QueueStatus, holdDispatch: deps.HoldDispatch,
-		run: &domain.Run{
-			ID: domain.NewID("run"), SessionID: deps.SessionID,
-			Phase: domain.RunPlanning, Iteration: 0,
-			MaxIterations: deps.Profile.Limits.MaxIterations,
-			CreatedAt:     time.Now(), UpdatedAt: time.Now(),
-		},
+		run: initialRun,
 	}
 	if deps.Store != nil {
 		if runs, err := deps.Store.ListRuns(context.Background(), deps.SessionID, 20); err == nil {
@@ -451,6 +453,7 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 		if newRun.MaxIterations <= 0 {
 			newRun.MaxIterations = 6
 		}
+		applyRunPolicyWithAutoDisable(newRun, s.store, s.sessionID, s.profile)
 		s.run = newRun
 		s.runIDValue.Store(newRun.ID)
 		s.pendingPlan = nil
@@ -500,7 +503,8 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 		AgentID: "master", SessionID: s.sessionID, RunID: s.runID(), AttemptID: domain.NewID("att"), Pool: "planning",
 		ProfileName: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile),
 		Model: model, Client: client, System: system, Effort: effort, MaxSteps: s.profile.Master.MaxSteps,
-		Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
+		DisableContextBudget: !s.profile.Runtime.ContextBudgetEnabled(),
+		Cwd:                  s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
 		Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
 		OnMessage: func(msg domain.Message) {
 			streamed = true
@@ -553,6 +557,76 @@ func cleanupTaskCheckpoint(cwd, taskID string) {
 			_ = os.Remove(filepath.Join(root, entry.Name(), name))
 		}
 	}
+}
+
+// applyRunPolicy snapshots separate optional runtime policies into a new run.
+// Older runs without these fields keep the previous default (both enabled).
+func applyRunPolicy(run *domain.Run, profile config.Profile) {
+	applyRuntimePolicy(run, profile.Runtime, "")
+}
+
+func applyRuntimePolicy(run *domain.Run, runtime config.RuntimeConfig, reason string) {
+	if run == nil {
+		return
+	}
+	early := runtime.EarlyReviewEnabled()
+	budget := runtime.ContextBudgetEnabled()
+	run.PolicyVersion = runtime.PolicyVersion()
+	run.PolicyReason = reason
+	run.EarlyReview = &early
+	run.ContextBudget = &budget
+}
+
+// applyRunPolicyWithAutoDisable turns off optional runtime experiments for new
+// runs when the recent terminal runs in this session show a rising failure
+// rate (at least 2 failures among the newest 3 completed/failed/cancelled
+// runs). Completed runs are still included so a healthy streak re-enables
+// experiments later.
+func applyRunPolicyWithAutoDisable(run *domain.Run, st *store.Store, sessionID string, profile config.Profile) {
+	runtime := profile.Runtime
+	reason := ""
+	if st != nil && sessionID != "" && (runtime.EarlyReviewEnabled() || runtime.ContextBudgetEnabled()) {
+		if runs, err := st.ListRuns(context.Background(), sessionID, 12); err == nil {
+			terminal, failed := 0, 0
+			for _, candidate := range runs {
+				if candidate == nil {
+					continue
+				}
+				switch candidate.Phase {
+				case domain.RunCompleted, domain.RunCancelled:
+					terminal++
+				case domain.RunFailed:
+					terminal++
+					failed++
+				}
+				if terminal >= 3 {
+					break
+				}
+			}
+			if terminal >= 3 && failed*2 >= terminal {
+				off := false
+				if runtime.EarlyReviewEnabled() {
+					runtime.EarlyReview = &off
+				}
+				if runtime.ContextBudgetEnabled() {
+					runtime.ContextBudget = &off
+				}
+				reason = fmt.Sprintf("auto-disabled after %d failures in the last %d terminal runs", failed, terminal)
+			}
+		}
+	}
+	applyRuntimePolicy(run, runtime, reason)
+}
+
+func earlyReviewAllowed(run *domain.Run) bool {
+	return run == nil || run.EarlyReview == nil || *run.EarlyReview
+}
+
+func contextBudgetDisabled(run *domain.Run, profile config.Profile) bool {
+	if run != nil && run.ContextBudget != nil {
+		return !*run.ContextBudget
+	}
+	return !profile.Runtime.ContextBudgetEnabled()
 }
 
 func (s *Service) beginEarlyReview() {
@@ -1483,6 +1557,7 @@ func (s *Service) watchBatch(ctx context.Context, seq uint64) {
 		runID := s.run.ID
 		iteration := s.run.Iteration
 		maxIter := s.run.MaxIterations
+		earlyAllowed := earlyReviewAllowed(s.run)
 		s.mu.Unlock()
 		tasks, err := s.tasks.ByBatch(ctx, runID)
 		if err != nil {
@@ -1552,7 +1627,7 @@ func (s *Service) watchBatch(ctx context.Context, seq uint64) {
 			}
 		}
 		if !terminal {
-			if reviewReady {
+			if reviewReady && earlyAllowed {
 				s.beginEarlyReview()
 				reviewErr := s.reviewWithMasterMode(ctx, true)
 				if reviewErr == nil {
@@ -2165,7 +2240,9 @@ func (s *Service) reviewWithMasterMode(ctx context.Context, early bool) (err err
 			AgentID: "master-review", SessionID: s.sessionID, RunID: runID, AttemptID: domain.NewID("att"),
 			Pool: "review", ProfileName: s.profileLabel(), ProfileVersion: config.ProfileVersion(s.profile), RetryReason: retryReason,
 			Model: model, Client: client, System: prompt.ReviewSystem(s.cfg, s.run) + extra,
-			Effort: reviewEffort, MaxSteps: s.profile.Master.MaxSteps, Cwd: s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
+			Effort: reviewEffort, MaxSteps: s.profile.Master.MaxSteps,
+			DisableContextBudget: contextBudgetDisabled(s.run, s.profile),
+			Cwd:                  s.cwd, Mode: domain.ModePlan, Tools: reg, Events: s.bus,
 			Permissions: tools.Env{Cwd: s.cwd, Mode: domain.ModePlan, Permissions: s.cfg.Permissions},
 			OnMessage: func(msg domain.Message) {
 				streamed = true

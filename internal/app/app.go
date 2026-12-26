@@ -144,7 +144,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		st.Close()
 		return nil, err
 	}
-	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, ProfileName: profileName, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc})
+	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, ProfileName: profileName, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc, DisableContextBudget: !profile.Runtime.ContextBudgetEnabled()})
 	if sess == nil {
 		sess = &domain.Session{
 			ID: domain.NewID("ses"), Title: "New session", Cwd: abs,
@@ -796,6 +796,7 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 	effort := sess.Effort
 	profileName := a.profileName
 	profileVersion := config.ProfileVersion(a.profile)
+	disableContextBudget := !a.profile.Runtime.ContextBudgetEnabled()
 	a.mu.Unlock()
 	defer func() {
 		a.mu.Lock()
@@ -840,8 +841,9 @@ func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry 
 		AgentID: "main", SessionID: sess.ID, Pool: "chat", ProfileName: profileName, ProfileVersion: profileVersion,
 		Model: model, Client: client,
 		System: system, Effort: effort, Cwd: a.cwd, Mode: agentMode, Tools: reg,
-		Events:      a.bus,
-		Permissions: tools.Env{Cwd: a.cwd, Mode: agentMode, Permissions: a.cfg.Permissions},
+		DisableContextBudget: disableContextBudget,
+		Events:               a.bus,
+		Permissions:          tools.Env{Cwd: a.cwd, Mode: agentMode, Permissions: a.cfg.Permissions},
 	}
 	if !replacing {
 		// Commit complete tool batches, never individual deltas or half a
@@ -1398,6 +1400,7 @@ func (a *App) Queue() *board.Runner {
 		a.queue = board.New(board.Deps{
 			Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Tracker: a.track, Bus: a.bus,
 			Cwd: a.cwd, Client: a.clientUnlocked, Usage: a.usage, Questions: a.questions, MCP: a.mcpMgr,
+			DisableContextBudget: !a.profile.Runtime.ContextBudgetEnabled(),
 		})
 	}
 	return a.queue

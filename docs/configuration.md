@@ -215,6 +215,25 @@ limits:
 
 `max_iterations` controls how many Conclave task pools a run may execute.
 
+### Runtime policy switches
+
+Optional per-profile flags let new runs opt out of individual runtime policies
+without resetting old runs. Omitted flags default to `true`:
+
+```yaml
+runtime:
+  early_review: false     # disable early review of completed branches
+  context_budget: false   # keep full history; H2 compaction is skipped
+```
+
+Each new Team run snapshots `policy_version`, `policy_reason`, `early_review`
+and `context_budget` fields so its behavior remains explainable after a restart
+or profile change. If at least 2 of the newest 3 terminal runs in the session
+failed, optional experiments (`early_review`, `context_budget`) are automatically
+disabled for new runs with a recorded reason; a healthy streak re-enables them.
+Changing a profile affects only new runs/tasks; queued or resumed work keeps its
+saved run policy where applicable.
+
 ## Permissions
 
 ```yaml

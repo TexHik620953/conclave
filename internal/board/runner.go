@@ -31,17 +31,18 @@ import (
 type ClientFactory func(ref string) (llm.Client, llm.Model, error)
 
 type Deps struct {
-	Config      *config.Config
-	Profile     config.Profile
-	ProfileName string
-	Tracker     *tracker.Service
-	Bus         *event.Bus
-	Cwd         string
-	Client      ClientFactory
-	Usage       *usage.Service
-	Questions   *questions.Service
-	MCP         *mcp.Manager
-	ClaimScope  tracker.ClaimScope
+	Config               *config.Config
+	Profile              config.Profile
+	ProfileName          string
+	Tracker              *tracker.Service
+	Bus                  *event.Bus
+	Cwd                  string
+	Client               ClientFactory
+	Usage                *usage.Service
+	Questions            *questions.Service
+	MCP                  *mcp.Manager
+	ClaimScope           tracker.ClaimScope
+	DisableContextBudget bool
 }
 
 type Status struct {
@@ -56,6 +57,7 @@ type Status struct {
 
 type Runner struct {
 	deps          Deps
+	background    sync.WaitGroup
 	mu            sync.Mutex
 	run           bool
 	active        map[string]int
@@ -128,7 +130,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	r.mu.Unlock()
 	r.deps.Tracker.SetQueueRunning(context.Background(), true)
 	r.publish("queue.changed", "queue started")
-	go r.loop(runCtx)
+	r.background.Go(func() { r.loop(runCtx) })
 	return nil
 }
 
@@ -331,7 +333,7 @@ func (r *Runner) tryDispatch(ctx context.Context) bool {
 		r.setWaiting("")
 		r.clearError()
 		r.publish("queue.changed", "task claimed: "+task.ID)
-		go r.execute(ctx, *task, w, attemptWorker, client, model, model.Provider)
+		r.background.Go(func() { r.execute(ctx, *task, w, attemptWorker, client, model, model.Provider) })
 		return true
 	}
 	r.setWaiting(waiting)
@@ -527,7 +529,8 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 		AgentID: agentID, SessionID: task.OriginSessionID, RunID: runID, AttemptID: attempt.ID, Pool: "board", TaskID: task.ID,
 		ProfileName: r.profileLabel(), ProfileVersion: profileVersion,
 		Model: model, Client: client, System: system, Effort: attemptWorker.Effort, MaxSteps: attemptWorker.MaxSteps,
-		Cwd: dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config, r.deps.MCP, attemptWorker, dir), Events: r.deps.Bus,
+		DisableContextBudget: r.deps.DisableContextBudget,
+		Cwd:                  dir, Mode: domain.ModeBuild, Tools: boardTools(r.deps.Tracker, r.deps.Questions, r.deps.Config, r.deps.MCP, attemptWorker, dir), Events: r.deps.Bus,
 		Permissions: tools.Env{Cwd: dir, Mode: domain.ModeBuild, Permissions: r.deps.Config.Permissions, WriteScope: task.WriteScope, ReadOnly: readOnly},
 		OnEvent: func(ev domain.Event) {
 			r.logEvent(attempt.ID, task.ID, ev)
@@ -540,7 +543,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 	taskCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	heartbeat := make(chan struct{})
-	go func() {
+	r.background.Go(func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -556,7 +559,7 @@ func (r *Runner) execute(ctx context.Context, task tracker.Task, w config.Worker
 				return
 			}
 		}
-	}()
+	})
 	defer close(heartbeat)
 	res, runErr := rt.Run(taskCtx, history)
 	current, err := r.deps.Tracker.Get(context.Background(), task.ID)

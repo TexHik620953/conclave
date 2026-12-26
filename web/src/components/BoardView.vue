@@ -5,6 +5,7 @@ import { api } from '../api'
 import { highlight } from '../highlight'
 import { store, toast, refreshBoard, refreshState, conclaveAction, openSession, readSignal } from '../store'
 import { modeLabel, titleOf } from '../conversations'
+import { useTaskLogs } from '../useTaskLogs'
 import AppSelect from './AppSelect.vue'
 import AppDialog from './AppDialog.vue'
 
@@ -116,8 +117,13 @@ const formOpen = ref(false)
 const editing = ref(null)
 const detail = ref(null)
 const detailTab = ref('overview')
-const logs = ref([])
 const selectedAttempt = ref('')
+const taskLogs = useTaskLogs({
+  task: () => detail.value?.task,
+  attempt: () => selectedAttempt.value,
+  active: () => detailTab.value === 'logs' && detailActive.value,
+})
+const logs = taskLogs.logs
 const taskStatusOptions = [
   { value: 'backlog', label: 'Backlog — triage later' },
   { value: 'ready', label: 'Ready — available to AI queue' },
@@ -144,7 +150,6 @@ const formError = ref('')
 const titleInput = ref(null)
 let suppressClick = false
 let suppressTimer = null
-let logTimer = null
 let detailRefreshTimer = null
 const comment = ref('')
 const form = reactive({ title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status: 'backlog', requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
@@ -226,10 +231,9 @@ function tasksFor(status) {
 }
 let detailVersion = 0
 watch(() => store.openTaskId, id => {
-  stopLogPolling()
+  taskLogs.reset()
   detail.value = null
   detailTab.value = 'overview'
-  logs.value = []
   selectedAttempt.value = ''
   comment.value = ''
   detailMoreOpen.value = false
@@ -440,13 +444,13 @@ async function loadDetail(id, keepTab = false) {
     const attempts = data.attempts || []
     if (!keepTab) {
       detailTab.value = 'overview'
+      taskLogs.stop()
       logs.value = []
       selectedAttempt.value = attempts.at(-1)?.id || ''
-      stopLogPolling()
     } else if (detailTab.value === 'logs') {
       selectedAttempt.value = attempts.some(a => a.id === previousAttempt) ? previousAttempt : (attempts.at(-1)?.id || '')
-      await loadLogs()
-      startLogPolling()
+      await taskLogs.load()
+      taskLogs.start()
     } else {
       selectedAttempt.value = attempts.some(a => a.id === previousAttempt) ? previousAttempt : (attempts.at(-1)?.id || '')
     }
@@ -456,42 +460,13 @@ async function loadDetail(id, keepTab = false) {
     closeDetail()
   }
 }
-let logFailures = 0
-async function loadLogs() {
-  if (!detail.value?.task?.id || !selectedAttempt.value) { logs.value = []; return true }
-  try {
-    logs.value = (await api.taskLogs(store.workspace.id, detail.value.task.id, selectedAttempt.value, { signal: readSignal() })).logs || []
-    logFailures = 0
-    return true
-  } catch (e) {
-    logFailures++
-    if (!document.hidden) toast(e.message, 'error')
-    return false
-  }
-}
 function setDetailTab(tab) {
   detailTab.value = tab
-  if (tab === 'logs') { loadLogs(); startLogPolling() } else stopLogPolling()
+  if (tab === 'logs') { taskLogs.refresh(); taskLogs.start() } else taskLogs.stop()
 }
-function scheduleLogPolling(delay = 2000) {
-  if (logTimer) { clearTimeout(logTimer); logTimer = null }
-  if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
-  logTimer = setTimeout(async () => {
-    logTimer = null
-    if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
-    const ok = await loadLogs()
-    if (document.hidden || detailTab.value !== 'logs' || !store.openTaskId || !detailActive.value) return
-    scheduleLogPolling(ok ? 2000 : Math.min(2000 * 2 ** Math.min(logFailures, 4), 30000))
-  }, delay)
-}
-function startLogPolling() {
-  if (document.hidden || !detailActive.value) { stopLogPolling(); return }
-  scheduleLogPolling()
-}
-function stopLogPolling() { if (logTimer) { clearTimeout(logTimer); logTimer = null } }
 function onLogVisibility() {
-  if (document.hidden) { stopLogPolling(); return }
-  if (detailTab.value === 'logs' && store.openTaskId) { loadLogs(); startLogPolling() }
+  if (document.hidden) { taskLogs.stop(); return }
+  if (detailTab.value === 'logs' && store.openTaskId) taskLogs.start()
 }
 function closeDetail() {
   detailMoreOpen.value = false
@@ -506,7 +481,7 @@ function onEscape(event) {
 }
 onBeforeUnmount(() => {
   detailVersion++
-  stopLogPolling()
+  taskLogs.stop()
   clearTimeout(detailRefreshTimer)
   clearTimeout(suppressTimer)
 })
@@ -1132,7 +1107,7 @@ const stats = computed(() => {
 
             <div v-else-if="detailTab === 'logs'" class="logs-pane">
               <div class="log-toolbar">
-                <AppSelect v-model="selectedAttempt" :options="attemptOptions" aria-label="Execution attempt" @change="loadLogs" />
+                <AppSelect v-model="selectedAttempt" :options="attemptOptions" aria-label="Execution attempt" @change="taskLogs.refresh" />
                 <span class="log-count">{{ logs.length }} entries</span>
                 <span class="log-live"><i></i>Live</span>
               </div>

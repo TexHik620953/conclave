@@ -1,12 +1,16 @@
 package conclave
 
 import (
+	"context"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/store"
 )
 
 func git(t *testing.T, dir string, args ...string) {
@@ -15,6 +19,62 @@ func git(t *testing.T, dir string, args ...string) {
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func TestApplyRunPolicyRecordsFlagsAndControlsEarlyReview(t *testing.T) {
+	disabled := false
+	profile := config.Profile{Runtime: config.RuntimeConfig{EarlyReview: &disabled}}
+	run := &domain.Run{ID: "run_policy"}
+	applyRunPolicy(run, profile)
+	if run.PolicyVersion != "runtime-v1:early-review=off,context-budget=on" || run.EarlyReview == nil || *run.EarlyReview || run.ContextBudget == nil || !*run.ContextBudget {
+		t.Fatalf("run policy = %+v", run)
+	}
+	if earlyReviewAllowed(run) {
+		t.Fatal("early review allowed when disabled")
+	}
+	if contextBudgetDisabled(run, profile) {
+		t.Fatal("context budget disabled unexpectedly")
+	}
+	// Legacy runs without policy fields keep previous defaults.
+	legacy := &domain.Run{ID: "run_legacy"}
+	if !earlyReviewAllowed(legacy) || contextBudgetDisabled(legacy, config.Profile{}) {
+		t.Fatal("legacy run defaults changed")
+	}
+}
+
+func TestRuntimePolicyAutoDisablesAfterRecentFailures(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "policy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	save := func(id string, phase domain.RunPhase) {
+		if err := st.SaveRun(ctx, &domain.Run{ID: id, SessionID: "ses_auto", Phase: phase, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("run_old", domain.RunCompleted)
+	save("run_fail1", domain.RunFailed)
+	save("run_fail2", domain.RunFailed)
+	svc := New(Deps{Store: st, SessionID: "ses_auto", Profile: config.Profile{}})
+	run := svc.Snapshot().Run
+	if run.EarlyReview == nil || *run.EarlyReview || run.ContextBudget == nil || *run.ContextBudget {
+		t.Fatalf("runtime experiments should auto-disable: %+v", run)
+	}
+	if !strings.Contains(run.PolicyReason, "2 failures in the last 3") || !strings.Contains(run.PolicyVersion, "early-review=off") {
+		t.Fatalf("policy metadata = %q %q", run.PolicyVersion, run.PolicyReason)
+	}
+	// A newer healthy streak re-enables experiments for later new runs.
+	save("run_ok1", domain.RunCompleted)
+	save("run_ok2", domain.RunCompleted)
+	save("run_ok3", domain.RunCompleted)
+	healthy := New(Deps{Store: st, SessionID: "ses_auto", Profile: config.Profile{}})
+	next := healthy.Snapshot().Run
+	if next.EarlyReview == nil || !*next.EarlyReview || next.ContextBudget == nil || !*next.ContextBudget || next.PolicyReason != "" {
+		t.Fatalf("healthy streak should not auto-disable: %+v", next)
 	}
 }
 

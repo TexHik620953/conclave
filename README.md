@@ -405,6 +405,7 @@ conclave models                list configured models
 conclave sessions              list recent sessions
 conclave metrics export        export anonymized local metrics offline
 conclave backup --out file     verified consistent SQLite snapshot (WAL-safe)
+conclave cleanup [--apply]     list or remove merged clean Board worktrees
 conclave bench report          summarize A/B observations as Markdown
 conclave version               print version
 conclave help                  show help

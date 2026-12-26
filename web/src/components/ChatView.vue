@@ -9,6 +9,9 @@ import Mark from './Mark.vue'
 import MarkdownMessage from './MarkdownMessage.vue'
 import QuestionPrompt from './QuestionPrompt.vue'
 import AppDialog from './AppDialog.vue'
+import ChatRecovery from './ChatRecovery.vue'
+import ChatComposer from './ChatComposer.vue'
+import TeamRunPanel from './TeamRunPanel.vue'
 import { api } from '../api'
 import {
   store, chatDrafts, applyPayload, sendMessage, sendToTeam, openSession, conclaveAction, cancelRequest, openLogs, revertTo, forkAt,
@@ -20,7 +23,7 @@ const input = computed({
   get: () => chatDrafts.get(draftKey.value) || '',
   set: text => text ? chatDrafts.set(draftKey.value, text) : chatDrafts.delete(draftKey.value),
 })
-const editor = ref(null)
+const composerRef = ref(null)
 const revertDialog = ref(null)
 const compactDialog = ref(null)
 const confirmRevert = ref(null)
@@ -52,7 +55,7 @@ async function setPlanning(value) {
   switching.value = true
   try { if (!await switchPlanOnly(value)) return false }
   finally { switching.value = false }
-  editor.value?.focus()
+  composerRef.value?.focus()
 }
 const starters = [
   [FileCode2, 'Explore the code', 'How this project works', 'Explain how this project works. Start with the entry points and the most important files.'],
@@ -62,7 +65,7 @@ const starters = [
 async function draft(text, planOnly) {
   if (planOnly && !planning.value && await setPlanning(true) === false) return
   input.value = text
-  nextTick(() => editor.value?.focus())
+  nextTick(() => composerRef.value?.focus())
 }
 const scroller = ref(null)
 const liveSeconds = ref(0)
@@ -80,15 +83,15 @@ watch(() => store.busy, (busy) => {
     clock = setInterval(() => { liveSeconds.value++ }, 1000)
   }
 }, { immediate: true })
-function focusComposer() { editor.value?.focus() }
+function focusComposer() { composerRef.value?.focus() }
 async function confirmRevertToInput() {
   const index = confirmRevert.value
   const text = [confirmRevertText.value, input.value].filter(Boolean).join('\n\n')
   revertDialog.value?.close()
   if (!await revertTo(index, text)) return
   await nextTick()
-  editor.value?.focus()
-  requestAnimationFrame(() => editor.value?.focus())
+  composerRef.value?.focus()
+  requestAnimationFrame(() => composerRef.value?.focus())
 }
 onMounted(async () => {
   window.addEventListener('conclave-focus-composer', focusComposer)
@@ -98,7 +101,7 @@ onMounted(async () => {
     scroller.value.scrollTop = scroller.value.scrollHeight
   }
   if (!store.chat.length && window.matchMedia('(min-width: 701px) and (pointer: fine)').matches) {
-    editor.value?.focus()
+    composerRef.value?.focus()
   }
 })
 onBeforeUnmount(() => {
@@ -112,92 +115,14 @@ const liveInAssistant = computed(() => {
   const last = store.chat.at(-1)
   return store.busy && last?.kind === 'assistant' && last.streaming
 })
-const menuIndex = ref(0)
-const menuClosedFor = ref('')
-const showCommands = computed(() => /^\/[a-z]*$/i.test(input.value) && menuClosedFor.value !== input.value)
-const commands = [
-  ['/models', team.value ? 'Open team settings' : 'Choose provider and model', Cpu],
-  ['/board', 'Open project board', Kanban],
-  ['/usage', 'Token usage by model', ChartNoAxesColumn],
-  ['/new', team.value ? 'Start a new team session' : 'Start a new chat', Plus],
-  ['/compact', 'Compact context', Minimize2],
-  ['/help', 'Keyboard shortcuts', CircleHelp],
-]
-const filtered = computed(() => {
-  const q = input.value.slice(1).split(/\s/)[0].toLowerCase()
-  return commands.filter(c => (!team.value || c[0] !== '/compact') && c[0].slice(1).startsWith(q))
-})
-const commandEls = ref({})
-function setCommandRef(i, el) { if (el) commandEls.value[i] = el; else delete commandEls.value[i] }
-function scrollCommandIntoView() {
-  nextTick(() => commandEls.value[menuIndex.value]?.scrollIntoView({ block: 'nearest' }))
-}
-watch(() => input.value, value => {
-  if (menuClosedFor.value !== value) menuClosedFor.value = ''
-  menuIndex.value = 0
-})
-watch(filtered, list => {
-  if (menuIndex.value >= list.length) menuIndex.value = Math.max(0, list.length - 1)
-  scrollCommandIntoView()
-})
-watch(menuIndex, scrollCommandIntoView)
-
-async function submit(value) {
-  const text = (typeof value === 'string' ? value : input.value).trim()
-  if (!text || store.busy || store.compacting || switching.value) return
-  if (commands.some(([name]) => name === text) && !(team.value && text === '/compact')) {
-    input.value = ''
-    if (text === '/compact') return requestCompact()
-    window.dispatchEvent(new CustomEvent('conclave-command', { detail: text }))
-    return
-  }
+async function submitMessage(text) {
   const key = draftKey.value
-  input.value = ''
   jumpBottom(false)
   if (await sendMessage(text) === false) {
     const next = chatDrafts.get(key)
     chatDrafts.set(key, next ? `${text}\n\n${next}` : text)
   }
 }
-
-function moveCommand(step) {
-  if (!filtered.value.length) return
-  menuIndex.value = (menuIndex.value + step + filtered.value.length) % filtered.value.length
-  scrollCommandIntoView()
-}
-function onKey(e) {
-  if (e.isComposing || e.keyCode === 229) return
-  if (showCommands.value && filtered.value.length) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); moveCommand(1); return }
-    if (e.key === 'ArrowUp') { e.preventDefault(); moveCommand(-1); return }
-    if (e.key === 'Home') { e.preventDefault(); menuIndex.value = 0; scrollCommandIntoView(); return }
-    if (e.key === 'End') { e.preventDefault(); menuIndex.value = filtered.value.length - 1; scrollCommandIntoView(); return }
-    if (e.key === 'Escape') { e.preventDefault(); menuClosedFor.value = input.value; return }
-    if (e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); pickCommand(filtered.value[menuIndex.value], false); return }
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault()
-      pickCommand(filtered.value[menuIndex.value])
-      return
-    }
-  }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-    e.preventDefault()
-    submit()
-  }
-}
-
-function pickCommand(c, run = true) {
-  if (!c) return
-  if (!run) {
-    menuClosedFor.value = c[0]
-    input.value = c[0]
-    nextTick(() => editor.value?.focus())
-    return
-  }
-  input.value = c[0]
-  submit(c[0])
-}
-
 watch(() => [store.chat.length, store.chat.at(-1)?.content, store.chat.at(-1)?.reasoning, store.phase], async () => {
   await nextTick()
   stickThinkingToBottom()
@@ -366,10 +291,6 @@ function isLastTurn(t) { return t === turns.value.length - 1 }
 
 const conclave = computed(() => team.value ? store.conclave : null)
 const reconcile = computed(() => team.value ? store.reconcile : null)
-function canAction(action) {
-  const allowed = reconcile.value?.allowed_actions
-  return !Array.isArray(allowed) || !allowed.length || allowed.includes(action)
-}
 const run = computed(() => conclave.value?.run)
 // After planning, the run owns recovery. Its last message may legitimately
 // be a tool result (finish_run, submit_plan, review_results).
@@ -581,82 +502,28 @@ async function confirmApply() {
       </article>
       <QuestionPrompt v-if="store.pendingQuestion" :key="store.pendingQuestion.id" :set="store.pendingQuestion"/>
 
-      <div v-if="store.lastError" class="error-panel" role="alert">
-        <div class="panel-copy">
-          <span class="panel-icon"><AlertTriangle/></span>
-          <div>
-            <b>Request failed</b>
-            <p>{{ modelErrorMessage(store.lastError) }}</p>
-            <details v-if="modelErrorMessage(store.lastError) !== store.lastError">
-              <summary>Technical details</summary>
-              <p>{{ store.lastError }}</p>
-            </details>
-          </div>
-        </div>
-        <div class="panel-actions">
-          <button v-if="canRecoverTurn && lastMessage && lastMessage.role !== 'user'" class="btn" @click="continueChat">Continue</button>
-          <button v-if="canRecoverTurn && lastMessage" class="btn" @click="regenerate()">Retry</button>
-          <button class="btn ghost" @click="openLogs">Logs</button>
-          <button class="btn ghost" @click="store.lastError = ''">Dismiss</button>
-        </div>
-      </div>
-      <div v-else-if="interrupted" class="error-panel recovery-panel" role="status">
-        <div class="panel-copy">
-          <span class="panel-icon"><RotateCcw/></span>
-          <div v-if="forkPrompt"><b>Prompt ready</b><p>Generate a reply here or add more context below.</p></div>
-          <div v-else>
-            <b>{{ stopped ? 'Response stopped' : 'Last run was interrupted' }}</b>
-            <p>{{ lastMessage?.role === 'user' ? 'Retry your prompt or write a new message.' : 'Continue from here or retry the last response.' }}</p>
-          </div>
-        </div>
-        <div class="panel-actions">
-          <button v-if="lastMessage?.role !== 'user'" class="btn" @click="continueChat">Continue</button>
-          <button class="btn ghost" @click="regenerate()">{{ forkPrompt ? 'Generate reply' : 'Retry last turn' }}</button>
-        </div>
-      </div>
+      <ChatRecovery
+        :last-error="store.lastError"
+        :interrupted="interrupted"
+        :stopped="stopped"
+        :fork-prompt="forkPrompt"
+        :last-message="lastMessage"
+        :can-recover-turn="canRecoverTurn"
+        @continue="continueChat"
+        @retry="regenerate()"
+        @logs="openLogs"
+        @dismiss="store.lastError = ''"
+      />
 
-      <div v-if="run && (run.goal || plan || conclave.running || run.phase !== 'planning')" class="conclave-banner">
-        <div class="conclave-status">
-          <span class="conclave-orb">◆</span>
-          <div class="conclave-status-text">
-            <b>Team coordinator</b>
-            <small v-if="run.goal">{{ run.goal }}</small>
-          </div>
-          <span class="conclave-phase" role="status" aria-live="polite">{{ conclave.run?.phase || 'planning' }}</span>
-        </div>
-        <div v-if="plan" class="plan-box">
-          <p>{{ plan.goal }}</p>
-          <p v-if="plan.independent_branches || plan.available_slots || plan.sequential_review_stages" class="plan-stats">
-            Independent branches: <b>{{ plan.independent_branches || 1 }}</b> · available slots: <b>{{ plan.available_slots || '—' }}</b> · sequential review stages: <b>{{ plan.sequential_review_stages || 1 }}</b>
-          </p>
-          <p v-if="plan.recommend_chat" class="plan-chat-hint">This is a small package. Chat is usually faster than a Team run; approving still runs it with Team.</p>
-          <div v-for="task in plan.tasks" :key="task.id" class="plan-task">
-            <span>{{ task.id }}</span><b>{{ task.title }}</b><em>C{{ task.complexity || 3 }} · {{ task.worker }} · {{ conclave.worker_access?.[task.worker] || 'unassigned' }}</em>
-          </div>
-          <p>Inspect reads files without a shell. Verify can run listed checks. Write can edit scoped files and use enabled tools. Approve only trusted projects: checks and shell commands run with your system access.</p>
-        </div>
-        <div v-if="run.phase === 'completed'" class="run-outcome" role="status" aria-live="polite">
-          <span v-if="run.tasks?.length">{{ taskSummary }}</span>
-          <span :class="['verify-state', run.integration_verify_status || 'none']">Integration checks: {{ run.integration_verify_status || 'not recorded' }}</span>
-          <span v-if="run.integration_branch">Integration branch: <code>{{ run.integration_branch }}</code></span>
-          <span v-if="run.applied_at">Applied: <code>{{ (run.applied_sha || '').slice(0, 8) }}</code></span>
-          <span v-else>Changes not applied yet</span>
-        </div>
-        <div v-else-if="run.error && ['paused', 'failed'].includes(run.phase)" class="run-outcome" role="status" aria-live="polite">{{ run.error }}</div>
-        <div v-else-if="run.phase === 'planning' && !conclave.running" class="conclave-hint">
-          The coordinator can draft tasks on the Board. Workers start after you approve the plan.
-        </div>
-        <div v-if="reconcile?.reason && reconcile.reason !== run.error && !['review', 'finish', 'completed', 'cancelled'].includes(reconcile.code)" class="reconcile-note" role="status" aria-live="polite">{{ reconcile.reason }}</div>
-        <div v-if="plan || conclave.running || ['paused', 'failed'].includes(run.phase) || run.phase === 'completed'" class="banner-actions">
-          <button v-if="plan && canAction('approve')" class="btn primary" :disabled="store.busy || conclave.busy" @click="conclaveAction('approve')">{{ (store.busy || conclave.busy) ? 'Coordinator is finishing…' : `Approve & start (${plan.tasks?.length || 0})` }}</button>
-          <button v-if="conclave.running && canAction('pause')" class="btn ghost" @click="conclaveAction('pause')">Pause run</button>
-          <button v-if="conclave.run?.phase === 'paused' && canAction('resume')" class="btn" @click="conclaveAction('resume')">Resume run</button>
-          <button v-if="conclave.run?.phase === 'failed' && canAction('retry_review')" class="btn" :disabled="conclave.busy" @click="conclaveAction('retry_review')">Retry review</button>
-          <button v-if="(conclave.running || conclave.run?.phase === 'paused') && canAction('cancel')" class="btn ghost" @click="conclaveAction('cancel')">Cancel run</button>
-          <button v-if="run.phase === 'completed'" class="btn primary" @click="openApplyPreview">Preview &amp; apply</button>
-        </div>
-      </div>
-
+      <TeamRunPanel
+        :run="run"
+        :conclave="conclave"
+        :reconcile="reconcile"
+        :plan="plan"
+        :task-summary="taskSummary"
+        @action="conclaveAction"
+        @preview="openApplyPreview"
+      />
       <div v-if="store.busy && !liveInAssistant && !store.pendingQuestion" class="thinking" role="status">
         <span class="spinner"></span>
         <span class="thinking-phase">{{ store.phase || 'thinking…' }}</span>
@@ -756,66 +623,25 @@ async function confirmApply() {
       </div>
     </dialog>
 
-    <div class="composer-wrap">
-      <button v-if="!atBottom" class="jump-bottom" aria-label="Jump to latest message" @click="jumpBottom()">
-        <ArrowDown/><span>Latest</span><i v-if="unread"></i>
-      </button>
-      <div v-if="showCommands && filtered.length" class="command-menu" role="listbox" aria-label="Commands">
-        <div class="command-menu-head"><span>Commands</span><kbd>Esc</kbd></div>
-        <div class="command-menu-list">
-          <button v-for="(c, ci) in filtered" :key="c[0]" :ref="el => setCommandRef(ci, el)" type="button" role="option"
-            :aria-selected="ci === menuIndex" :class="{ active: ci === menuIndex }" @mouseenter="menuIndex = ci" @click="pickCommand(c)">
-            <span class="command-icon"><component :is="c[2]"/></span>
-            <span class="command-copy"><b>{{ c[0] }}</b><small>{{ c[1] }}</small></span>
-            <kbd class="command-enter">Enter</kbd>
-          </button>
-        </div>
-        <div class="command-menu-foot">
-          <span><kbd>↑</kbd> <kbd>↓</kbd> navigate</span>
-          <span><kbd>Tab</kbd> complete</span>
-          <span><kbd>Enter</kbd> run</span>
-        </div>
-      </div>
-      <div class="composer">
-        <div v-if="team && store.state.session.source_session_id" class="permission-row">
-          <button class="btn small ghost" :disabled="store.busy" @click="openSession(store.state.session.source_session_id, 'build')">Open source chat</button>
-          <small v-if="!store.chat.length">Review this draft before sending it to the coordinator.</small>
-        </div>
-        <div v-if="!team" class="permission-row">
-          <div class="permission-switch" role="group" aria-label="Chat permissions">
-            <button :aria-pressed="!planning" :disabled="switching || store.busy" @click="setPlanning(false)"><PencilLine/>Act</button>
-            <button :aria-pressed="planning" :disabled="switching || store.busy" @click="setPlanning(true)"><ListChecks/>Plan</button>
-          </div>
-          <small class="permission-hint"><i :class="['perm-dot', { plan: planning }]"></i>{{ planning ? 'Read-only · No file edits' : 'Can edit files and run commands' }}</small>
-          <span class="composer-keys"><kbd>Enter</kbd> to send <i>·</i> <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span>
-        </div>
-        <textarea
-          ref="editor"
-          aria-label="Message"
-          v-model="input"
-          rows="1"
-          :placeholder="startsNextRun ? 'Describe a goal for the next run…' : team ? 'Describe a goal for the team…' : planning ? 'Describe what you want to plan…' : 'Ask a question, describe a change, or type / for commands…'"
-          @keydown="onKey"
-        ></textarea>
-        <div class="composer-tools">
-          <slot/>
-          <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !input.trim()" @click="submit()" :title="startsNextRun ? 'Start next run (Enter)' : 'Send (Enter)'" :aria-label="startsNextRun ? 'Start next run' : 'Send'"><ArrowUp/></button>
-          <button v-else class="send-btn stop-btn" :disabled="store.phase === 'Stopping…'" @click="cancelRequest" title="Stop request" aria-label="Stop request">
-            <span class="stop-glyph"></span>
-          </button>
-        </div>
-      </div>
-      <div class="composer-meta">
-        <slot name="status"/>
-        <span v-if="!team && contextLimit" class="context-meter" :class="{ high: percent >= 80 }" :title="`Last prompt size, including instructions and tools. Output shares this context window (${percent}% used).`">
-          <meter :value="contextUsed" :max="contextLimit" aria-label="Context used"/>
-          {{ number.format(contextUsed) }} / {{ number.format(contextLimit) }} context
-        </span>
-        <button v-if="!team && (canCompact || contextUsed > 0)" class="compact-btn" :class="{ busy: store.compacting }" :aria-busy="store.compacting" :disabled="store.busy || switching || store.compacting || !canCompact"
-          :title="store.compacting ? 'Compacting context…' : !canCompact ? 'Compaction becomes available after at least 4 messages' : 'Compact context'" aria-label="Compact context" @click="requestCompact">
-          <span v-if="store.compacting" class="spinner compact-spinner"></span><Minimize2 v-else/><span>{{ store.compacting ? 'Compacting…' : 'Compact' }}</span>
-        </button>
-      </div>
-    </div>
-  </section>
+    <ChatComposer
+      ref="composerRef"
+      v-model="input"
+      :team="team"
+      :planning="planning"
+      :switching="switching"
+      :context-limit="contextLimit"
+      :context-used="contextUsed"
+      :can-compact="canCompact"
+      :starts-next-run="startsNextRun"
+      :at-bottom="atBottom"
+      :unread="unread"
+      @send="submitMessage"
+      @compact="requestCompact"
+      @set-planning="setPlanning"
+      @cancel="cancelRequest"
+      @jump-bottom="jumpBottom()"
+    >
+      <template #status><slot name="status"/></template>
+      <slot/>
+    </ChatComposer>  </section>
 </template>

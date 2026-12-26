@@ -16,8 +16,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/board"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/gitx"
 	"github.com/texhik/conclave/internal/harness"
 	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/store"
@@ -68,6 +70,8 @@ func run() error {
 		return metricsCmd(cwd, args)
 	case "backup":
 		return backupCmd(cwd, args)
+	case "cleanup":
+		return cleanupCmd(cwd, args)
 	case "bench":
 		return benchCmd(args)
 	case "serve":
@@ -419,6 +423,92 @@ func backupCmd(cwd string, args []string) error {
 	return nil
 }
 
+func cleanupCmd(cwd string, args []string) error {
+	apply, asJSON := false, false
+	for _, arg := range args {
+		switch arg {
+		case "--apply", "--confirm":
+			apply = true
+		case "--json":
+			asJSON = true
+		case "-h", "--help":
+			fmt.Println("usage: conclave cleanup [--apply] [--json]")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave cleanup [--apply] [--json]")
+		}
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	protected := activeTeamRuns(ctx, abs)
+	var all []board.CleanupCandidate
+	for _, repoDir := range gitx.DiscoverRepos(ctx, abs) {
+		candidates, err := board.PlanWorktreeCleanup(ctx, repoDir, abs, protected...)
+		if err != nil {
+			return err
+		}
+		all = append(all, candidates...)
+	}
+	if asJSON {
+		raw, _ := json.MarshalIndent(all, "", "  ")
+		fmt.Println(string(raw))
+	} else {
+		for _, candidate := range all {
+			state := "SKIP"
+			if candidate.Safe {
+				state = "SAFE"
+			}
+			fmt.Printf("%s %s [%s]: %s\n", state, candidate.Path, candidate.Branch, candidate.Reason)
+		}
+		if len(all) == 0 {
+			fmt.Println("No Conclave Board worktrees to clean.")
+		}
+	}
+	if !apply {
+		return nil
+	}
+	removed, err := board.ApplyWorktreeCleanup(ctx, abs, all, protected...)
+	for _, path := range removed {
+		fmt.Println("removed", path)
+	}
+	return err
+}
+
+// activeTeamRuns returns short run directory names whose runs must not be
+// cleaned: only completed/cancelled runs are safe to remove worktrees from.
+func activeTeamRuns(ctx context.Context, workspaceRoot string) []string {
+	dbPath := filepath.Join(workspaceRoot, ".conclave", "conclave.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil
+	}
+	defer st.Close()
+	rows, err := st.DB().QueryContext(ctx, `SELECT id FROM runs WHERE phase NOT IN (?,?)`, string(domain.RunCompleted), string(domain.RunCancelled))
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		short := strings.TrimPrefix(id, "run_")
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		out = append(out, short)
+	}
+	return out
+}
+
 func benchCmd(args []string) error {
 	if len(args) == 0 || args[0] != "report" {
 		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
@@ -591,6 +681,7 @@ Usage:
   conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
   conclave metrics export [--db path] [--out file]  export anonymized timing/token metrics
   conclave backup [--db path] --out backup.db       verified consistent SQLite snapshot
+  conclave cleanup [--apply]                         list or remove merged clean Board worktrees
   conclave bench report --input file [--out file]   summarize A/B experiment observations
   conclave version
 

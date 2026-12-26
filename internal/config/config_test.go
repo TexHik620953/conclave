@@ -330,3 +330,40 @@ verification:
 		t.Fatal("invalid retry_effort accepted")
 	}
 }
+
+func TestRuntimePolicyFlagsAndVersion(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	raw := `version: 1
+default_profile: default
+providers:
+  fake:
+    base_url: http://127.0.0.1:1/v1
+    models:
+      m: {context: 8192}
+profiles:
+  default:
+    agent: {model: fake/m, effort: medium}
+    runtime:
+      early_review: false
+      context_budget: true
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Profiles["default"]
+	if p.Runtime.EarlyReviewEnabled() || !p.Runtime.ContextBudgetEnabled() {
+		t.Fatalf("runtime flags = %+v", p.Runtime)
+	}
+	if p.Runtime.PolicyVersion() != "runtime-v1:early-review=off,context-budget=on" {
+		t.Fatalf("policy version = %q", p.Runtime.PolicyVersion())
+	}
+	defaults := Profile{}
+	if !defaults.Runtime.EarlyReviewEnabled() || !defaults.Runtime.ContextBudgetEnabled() {
+		t.Fatal("omitted runtime flags must default to enabled")
+	}
+}

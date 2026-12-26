@@ -159,6 +159,32 @@ func (c *contextThenOKClient) Stream(ctx context.Context, model llm.Model, req l
 	return sink(llm.Event{Type: llm.EventDone})
 }
 
+func TestRuntimeCanDisableContextBudgetSeparately(t *testing.T) {
+	client := &contextThenOKClient{}
+	long := strings.Repeat("large history ", 300)
+	rt := New(Config{
+		AgentID: "test", Model: llm.Model{Ref: "fake/model", Provider: "fake", ID: "model", Context: 1000, MaxOutput: 256},
+		Client: client, System: "system", Cwd: t.TempDir(), Mode: domain.ModeBuild, Tools: tools.NewRegistry(), MaxSteps: 2,
+		DisableContextBudget: true,
+	})
+	res, err := rt.Run(context.Background(), []domain.Message{{Role: domain.RoleUser, Content: long}})
+	if err != nil {
+		t.Fatalf("disabled context budget run: %v", err)
+	}
+	if client.calls != 1 || len(res.Records) != 1 {
+		t.Fatalf("calls=%d records=%d", client.calls, len(res.Records))
+	}
+	found := false
+	for _, msg := range client.lastReq.Messages {
+		if msg.Role == domain.RoleUser && msg.Content == long {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("disabled context budget still compacted the message: %#v", client.lastReq.Messages)
+	}
+}
+
 func TestRuntimeRebuildsContextOnceAndRecordsReason(t *testing.T) {
 	client := &contextThenOKClient{contextFail: 1}
 	rt := New(Config{

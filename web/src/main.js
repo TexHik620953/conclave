@@ -2,8 +2,10 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import '@fontsource-variable/inter'
 import './tokens.css'
+import './base.css'
 import './style.css'
-import './product.css'
+import './primitives.css'
+import './features.css'
 
 // Warm the variable font before first paint so headings do not reflow when it swaps in.
 if (document.fonts) {
