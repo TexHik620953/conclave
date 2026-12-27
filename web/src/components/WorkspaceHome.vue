@@ -31,7 +31,6 @@ const sortOptions = [
   { value: 'name', label: 'Name A–Z' },
 ]
 const empty = {
-  pinned: ['No pinned projects', 'Pin a project in All projects to keep it at the top of the list.'],
   running: ['Nothing running', 'Projects with a running agent, team or queue appear here.'],
   questions: ['No pending questions', 'Projects waiting for your input appear here.'],
 }
@@ -40,7 +39,6 @@ const pinned = ws => pins.value.includes(ws.id)
 const rows = computed(() => {
   const q = needle.value
   const matches = props.records.filter(ws => {
-    if (props.filter === 'pinned' && !pinned(ws)) return false
     if (props.filter === 'running' && !ws.active && !ws.running_agents) return false
     if (props.filter === 'questions' && !ws.pending_questions) return false
     return !q || [ws.name, ws.key, ws.path].some(s => s?.toLowerCase().replaceAll('\\', '/').includes(q))
@@ -123,11 +121,10 @@ function searchKey(event) {
     else focusRow(0)
   }
 }
-async function togglePin(ws, index, button) {
+async function togglePin(ws, button) {
   pin(ws.id)
   await nextTick()
-  if (button.isConnected) button.focus()
-  else focusRow(Math.min(index, rows.value.length - 1))
+  button.focus()
 }
 onMounted(() => window.addEventListener('keydown', shortcut))
 onUnmounted(() => window.removeEventListener('keydown', shortcut))
@@ -163,7 +160,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
         <button class="icon-btn refresh" title="Refresh workspaces" aria-label="Refresh workspaces" :disabled="loading" @click="emit('refresh')"><RefreshCw/></button>
       </div>
       <div v-if="!rows.length" class="blank" role="status">
-        <SearchX v-if="needle"/><Pin v-else-if="filter === 'pinned'"/><CircleHelp v-else-if="filter === 'questions'"/><Bot v-else/>
+        <SearchX v-if="needle"/><CircleHelp v-else-if="filter === 'questions'"/><Bot v-else/>
         <h3>{{ needle ? 'No matching projects' : empty[filter]?.[0] }}</h3>
         <p>{{ needle ? 'Try another project name, key or folder path.' : empty[filter]?.[1] }}</p>
         <button v-if="needle" class="btn ghost" @click="clearSearch(); search.focus()">Clear search</button>
@@ -199,7 +196,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
             <time :datetime="ws.last_opened" :title="new Date(ws.last_opened).toLocaleString()">{{ timestamp(ws.last_opened) }}</time>
             <a class="board" :href="routePath({ workspace: ws, view: 'board' })" :aria-label="`${ws.name}: Board`" @click="visit($event, ws, 'board')"><Kanban/>Board</a>
             <div class="actions">
-              <button class="icon-btn pin" :aria-pressed="pinned(ws)" :aria-label="`Pin ${ws.name}`" :title="pinned(ws) ? 'Unpin' : 'Pin to top'" @click="togglePin(ws, index, $event.currentTarget)"><Pin/></button>
+              <button class="icon-btn pin" :aria-pressed="pinned(ws)" :aria-label="`Pin ${ws.name}`" :title="pinned(ws) ? 'Unpin' : 'Pin to top'" @click="togglePin(ws, $event.currentTarget)"><Pin/></button>
               <WorkspaceActions :workspace="ws" :busy="!!busy" @remove="askRemove(ws, $event)" @open="(event, mode) => visit(event, ws, 'chat', mode)"/>
             </div>
           </li>

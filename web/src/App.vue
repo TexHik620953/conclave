@@ -1,6 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { Activity, Bell, Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, FolderOpen, FolderPlus, Folders, History, Kanban, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Pin, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
+import { Activity, Bell, Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, FolderOpen, FolderPlus, Folders, History, Kanban, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
 import Notifications from './components/Notifications.vue'
@@ -34,7 +34,6 @@ const notifications = ref(null)
 const home = ref(null)
 const homeFilters = [
   { key: 'all', label: 'All projects', icon: Folders },
-  { key: 'pinned', label: 'Pinned', icon: Pin },
   { key: 'running', label: 'Running', icon: Activity },
   { key: 'questions', label: 'Questions', icon: CircleHelp },
 ]
@@ -241,14 +240,12 @@ function openModels() {
       </div>
       <nav v-if="!store.workspace" class="nav home-nav" aria-label="Workspaces" @click="closeMenu">
         <span class="nav-group"><span>Workspaces</span></span>
-        <template v-for="item in homeFilters" :key="item.key">
-          <span v-if="item.key === 'running'" class="nav-group"><span>Activity</span></span>
-          <button :class="{ active: !globalConfigOpen && homeFilter.key === item.key }" :aria-pressed="!globalConfigOpen && homeFilter.key === item.key"
-            :title="item.label" @click="selectHomeFilter(item)">
-            <component :is="item.icon"/><span>{{ item.label }}</span>
-            <em v-if="item.key === 'questions' && workspaceRecords.some(ws => ws.pending_questions)" class="live" aria-label="Pending questions"></em>
-          </button>
-        </template>
+        <button v-for="item in homeFilters" :key="item.key"
+          :class="{ active: !globalConfigOpen && homeFilter.key === item.key }" :aria-pressed="!globalConfigOpen && homeFilter.key === item.key"
+          :title="item.label" @click="selectHomeFilter(item)">
+          <component :is="item.icon"/><span>{{ item.label }}</span>
+          <em v-if="item.key === 'questions' && workspaceRecords.some(ws => ws.pending_questions)" class="live" aria-label="Pending questions"></em>
+        </button>
       </nav>
       <nav v-else class="nav" aria-label="Workspace" @click="closeMenu">
         <template v-for="[group, keys] in groups" :key="group">
