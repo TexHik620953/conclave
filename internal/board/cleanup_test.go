@@ -22,8 +22,18 @@ func cleanupGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func cleanupTestRoot(t *testing.T) string {
+	t.Helper()
+	// Git expands Windows 8.3 aliases when listing registered worktrees.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestPlanAndApplyWorktreeCleanupOnlyRemovesSafeMergedWorktrees(t *testing.T) {
-	root := t.TempDir()
+	root := cleanupTestRoot(t)
 	cleanupGit(t, root, "init", "-q")
 	cleanupGit(t, root, "config", "user.email", "cleanup@example.com")
 	cleanupGit(t, root, "config", "user.name", "cleanup")

@@ -15,7 +15,11 @@ import (
 )
 
 func TestWorkspaceTrash(t *testing.T) {
-	root := testHome(t)
+	// Use a real directory, even when the runner's temp path is an 8.3 alias.
+	root, err := filepath.EvalSymlinks(testHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := NewServer()
 	defer closeTestServer(s)
 	h := s.Handler()

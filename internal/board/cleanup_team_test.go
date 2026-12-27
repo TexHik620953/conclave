@@ -11,7 +11,7 @@ import (
 )
 
 func TestCleanupTeamRunWorktreesHonoursProtectionAndIntegration(t *testing.T) {
-	root := t.TempDir()
+	root := cleanupTestRoot(t)
 	cleanupGit(t, root, "init", "-q")
 	cleanupGit(t, root, "config", "user.email", "cleanup@example.com")
 	cleanupGit(t, root, "config", "user.name", "cleanup")
