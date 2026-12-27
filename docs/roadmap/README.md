@@ -6,6 +6,7 @@
 
 | Дата | Задача | Результат |
 |---|---|---|
+| 27.12.2026 | [Повторный аудит UI](../ui-ux-audit.md) | Проверены конфликты Apply, повторное одобрение, фокус диалогов и адаптивность. Устранена потеря раннего ответа в Chat. Общая подготовка тестов вынесена в фикстуры. |
 | 26.12.2026 | [B3](02-backend.md) · ✅ закрыта | Версия состояния, транзакционная финализация, защита от поздней попытки, восстановление Git-намерения и аудит старых записей проверены. |
 | 26.12.2026 | [B4](02-backend.md) · ✅ закрыта | Членство в запуске, явные замены failed-задач, неизменные цель и история планов, пауза при needs_planning и атомарная проверка review-решений реализованы. |
 | 26.12.2026 | [B5](02-backend.md) · ✅ закрыта | Reconcile, восстановление после рестарта, benign already-running, слоты по фактической модели попытки и видимость missing model реализованы и проверены. |
@@ -23,7 +24,7 @@
 | 27.12.2026 | [W1](05-web.md) · расширено | `operation_id` для JSON-команд с идемпотентным replay/409, `session_version` в state и проверке команд диалога, Web refresh после 409; обязательность ID вне Board transition остаётся открытой. |
 | 27.12.2026 | [W4](05-web.md) · ✅ закрыт | `highlight.js/lib/core`, ленивые Go/другие грамматики, fallback на исходный текст, `TestWebBundleBudget`, `TestW4Browser`; `style.css` удалён, legacy-правила перенесены в `primitives.css` перед shared-блоком, порядок импорта `tokens → base → primitives → features`; устаревшие синие/красные mode-palettes удалены, возвращены прежние цвета Chat/Team. |
 | 27.12.2026 | [D1](06-delivery.md) · ✅ CI | Go test/vet Linux+Windows, race job, web test/build/dist diff, Chrome browser job с проверкой PASS/без SKIP и артефактами сбоя, синтетическая P0-фикстура добавлены; workflow на GitHub не запускался; macOS smoke не требуется по решению проекта. |
-| 27.12.2026 | Легаси · выпилено | Удалены legacy-импорт глобальной БД, старые ?workspace=//conclave/ URL, поддержка mixed Chat/Team сессий и has_chat/has_team, esolveLegacyPending, checkpoint v0, миграция project-providers в config, неиспользуемые equest_decomposition/pprove_result/eject_result; добавлен conclave bench collect для сбора A/B-наблюдений из реальных run. |
+| 27.12.2026 | Удалены устаревшие механизмы | Удалены импорт глобальной БД, адреса `?workspace=` и `/conclave/…`, смешанные сессии Chat/Team, `has_chat`/`has_team`, `resolveLegacyPending`, checkpoint v0, миграция провайдеров проекта и инструменты `request_decomposition`, `approve_result`, `reject_result`. `conclave bench collect` собирает наблюдения из запусков Team. |
 | 27.12.2026 | [W2](05-web.md) · ✅ закрыт | `/api/state` без transcript, страницы `/api/transcript` со стабильным курсором, компактный `/api/board`, `server.generation`/ревизии ресурсов, объединение событий с одним in-flight + deferred, stale-баннер и восстановление после reconnect/visibility проверены Go, Node и Chrome. |
 | 26.12.2026 | [B1](02-backend.md) · ✅ закрыта | Наследование прав, источники и конфликты в Profiles, сохранение через Web и повторное открытие на новом сервере проверены. |
 | 26.12.2026 | [U1, U2, U3](04-ux.md) · этап 2 | Закрыты ложное прерывание завершённого Team и показ решённых блокировок. Добавлена сводка integration. Полная поставка и навигация доски остаются открытыми. |

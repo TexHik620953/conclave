@@ -106,6 +106,15 @@ func TestGlobalSearchAndServerValidation(t *testing.T) {
 	if cfg.Search.APIKey != "secret" || cfg.Search.MaxResults != 7 {
 		t.Fatalf("search = %#v", cfg.Search)
 	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "brave"}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadGlobalRaw(); err != nil || cfg.Search.APIKey != "" {
+		t.Fatalf("changed provider inherited the previous key: %v", err)
+	}
+	if err := SetGlobalSearch(SearchConfig{Provider: "brave", APIKey: "replacement"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := ClearGlobalSearchKey(); err != nil {
 		t.Fatal(err)
 	}
@@ -148,36 +157,42 @@ func TestGlobalSearchAndServerValidation(t *testing.T) {
 	}
 }
 
-func TestDeleteLastProviderReassignsProfiles(t *testing.T) {
+func TestDeleteRequiresExplicitReassignmentIncludingRetries(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if _, err := Seed(dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := DeleteGlobalProvider("openrouter"); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := cfg.Providers["openrouter"]; ok {
-		t.Fatal("openrouter still exists")
+	if err := DeleteGlobalProvider("openrouter"); err == nil {
+		t.Fatal("removing a provider silently changed the default profile")
 	}
 	p := cfg.Profiles["default"]
-	if !strings.HasPrefix(p.Agent.Model, "ollama/") {
-		t.Fatalf("agent model = %s", p.Agent.Model)
+	_, model, _ := strings.Cut(p.Agent.Model, "/")
+	p.Workers[0].RetryModel = p.Agent.Model
+	p.Agent.Model, p.Master.Model = "ollama/qwen3.5:9b", ""
+	for i := range p.Workers {
+		p.Workers[i].Model = p.Agent.Model
 	}
-	if !strings.HasPrefix(p.Master.Model, "ollama/") {
-		t.Fatalf("master model = %s", p.Master.Model)
+	if err := UpsertGlobalProfile("default", p); err != nil {
+		t.Fatal(err)
 	}
-	for _, w := range p.Workers {
-		if !strings.HasPrefix(w.Model, "ollama/") {
-			t.Fatalf("worker %s model = %s", w.ID, w.Model)
-		}
+	if DeleteGlobalModel("openrouter", model) == nil || DeleteGlobalProvider("openrouter") == nil {
+		t.Fatal("deleted a model referenced only by retry_model")
+	}
+	p.Workers[0].RetryModel = ""
+	if err := UpsertGlobalProfile("default", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteGlobalProvider("openrouter"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(dir)
+	if err != nil || cfg.Profiles["default"].Agent.Model != p.Agent.Model || cfg.Providers["openrouter"].BaseURL != "" {
+		t.Fatalf("explicit reassignment failed: %v", err)
 	}
 }
 
@@ -283,6 +298,9 @@ func TestGlobalProviderAuthPersists(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	if err := UpsertGlobalProvider("openai", Provider{BaseURL: "https://api.openai.com/v1", Auth: "chatgpt", MaxParallel: 4}); err != nil {
 		t.Fatal(err)
+	}
+	if err := UpsertGlobalProvider("openai", Provider{BaseURL: "https://other.example/v1"}); err == nil {
+		t.Fatal("ChatGPT credentials would be sent to a different endpoint")
 	}
 	if err := UpsertGlobalModel("openai", "gpt-test", Model{Context: 1050000, MaxOutput: 131072, Capabilities: Capabilities{Tools: true, Reasoning: true, Effort: true}}); err != nil {
 		t.Fatal(err)

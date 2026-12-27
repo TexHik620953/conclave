@@ -129,16 +129,7 @@ func (c *ChatGPT) buildRequest(model Model, req Request) ([]byte, error) {
 		out.Temperature = &t
 	}
 	if req.Effort != "" && model.Capabilities.Effort {
-		effort := req.Effort
-		if model.EffortMap != nil {
-			if v, ok := model.EffortMap[effort]; ok {
-				effort = v
-			}
-		}
-		if effort == "ultra" {
-			effort = "high"
-		}
-		out.Reasoning = &responsesReasoning{Effort: effort}
+		out.Reasoning = &responsesReasoning{Effort: ProviderEffort(req.Effort, model.EffortMap)}
 	}
 	return json.Marshal(out)
 }

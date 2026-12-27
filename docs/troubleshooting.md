@@ -12,7 +12,7 @@ Then provide a provider key:
 
 ```bash
 export OPENROUTER_API_KEY=...
-# or edit the global config / Web UI → Config
+# or edit the global config / Web UI → Settings → Models
 # Linux/macOS: ~/.config/conclave/config.yaml
 # Windows: %AppData%\conclave\config.yaml
 ```
@@ -26,7 +26,7 @@ Check:
 - the provider base URL is correct;
 - the model is enabled under that provider.
 
-The Web UI Config view masks stored keys but can replace or clear them.
+**Settings → Models** masks stored keys and lets you replace or clear them.
 
 ## `provider timeout: no response from model`
 
@@ -41,7 +41,7 @@ export CONCLAVE_LLM_IDLE_TIMEOUT=300s
 ./conclave serve --addr 127.0.0.1:8787
 ```
 
-Or set them per profile in **Config → Profiles**:
+Or set them per profile in **Settings → Profiles → Limits and timeouts**:
 
 ```yaml
 profiles:
@@ -56,7 +56,7 @@ retry can continue from the existing worktree and conversation.
 
 ## `web_search` returns key/configuration errors
 
-Configure a search provider in **Config → MCP & search** or in YAML:
+Configure a search provider in **Settings → Web search** or in YAML:
 
 ```yaml
 search:
@@ -76,7 +76,7 @@ local environments.
 - Check the server is enabled.
 - For `stdio`, verify the command exists and starts manually.
 - For `http`, verify the URL and headers.
-- Use **Config → MCP & search** to re-save; open workspaces reload MCP after
+- Use **Settings → MCP servers** to re-save; open workspaces reload MCP after
   configuration changes.
 - `${ENV_VAR}` placeholders in command, environment, headers and URL are
   expanded before launch.
@@ -191,20 +191,16 @@ If a task still hits `maximum steps`, inspect its execution logs:
 
 - many one-call turns mean the model is not batching;
 - parallelizable shell commands can be classified as read-only by the runtime;
-- `MaxSteps` can be increased per profile in Config → Profiles.
+- Max steps can be increased per role in **Settings → Profiles**.
 
 A retried task resumes from its checkpoint with a fresh step budget.
 
 ## Review tasks do not move to Done
 
-The Conclave master performs review, not the human. If a review run failed
-before the master could decide results, the run stays `failed` and tasks remain
-in Review.
-
-Open the Team conversation and click **Retry review**. Conclave resumes review,
-keeps tasks owned by the current run, adopts orphan review tasks only through
-the explicit recovery action, and shows them to the coordinator. The coordinator
-then calls `review_results` with approve/reject decisions.
+If the coordinator failed before deciding on the results, open the Team
+conversation and click **Retry review**. The coordinator reviews only tasks
+belonging to this run and records decisions with `review_results`. Check the
+**Result** tab for individual reports and manual review actions.
 
 If the run failed with provider authentication or a key-limit error, fix the
 provider key first.
@@ -214,8 +210,8 @@ provider key first.
 - Workers no longer create tasks directly; they only record `suggest_task`
   suggestions.
 - The master reviews result versions and approves or rejects them.
-- A new Conclave task pool closes previous Review tasks before dispatching only
-  the new pending tasks.
+- Check the run filter: each Team queue handles only its own tasks. A completed
+  task can be reviewed while unrelated workers are still running.
 - If the run failed before master review, fix the run error (for example provider
   auth) and retry the review.
 
@@ -229,8 +225,9 @@ small **FAILED** badge. Its worktree and conversation checkpoint remain on disk.
 Move the task to **Ready** when you want to resume. The next attempt continues
 from the checkpoint instead of starting over.
 
-**Blocked** is reserved for questions, dependencies or other cases that require
-human/external input.
+**Blocked** can also appear earlier: check the latest attempt for a context
+budget error, a write restriction, provider unavailability or repeated
+verification failures with no changes. Fix the cause before retrying.
 
 ## Queue does not claim a task
 

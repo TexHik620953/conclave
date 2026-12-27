@@ -36,7 +36,6 @@ export const store = reactive({
   pendingQuestion: null,
   toasts: [],
   connected: false,
-  logs: [],
   logsOpen: false,
   globalDisconnect: null,
   workspaceNames: {},

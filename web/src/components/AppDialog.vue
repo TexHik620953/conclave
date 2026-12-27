@@ -62,7 +62,7 @@ function onKeydown(event) {
 
 function syncInert() {
   const inert = dialogStack.length > 0
-  document.querySelectorAll('.app-shell').forEach(el => {
+  document.querySelectorAll('.app-shell, .global-config-page').forEach(el => {
     if (inert) el.setAttribute('inert', '')
     else el.removeAttribute('inert')
   })
@@ -108,7 +108,11 @@ watch(() => props.open, async open => {
   }
 }, { flush: 'post', immediate: true })
 
-onBeforeUnmount(detach)
+onBeforeUnmount(() => {
+  if (!listening) return
+  detach()
+  restoreFocus()
+})
 
 function onBackdrop(event) {
   if (props.closeOnBackdrop && event.target === event.currentTarget) emit('close')

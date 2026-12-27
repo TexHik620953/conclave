@@ -3,11 +3,8 @@ package web
 import (
 	"context"
 	"embed"
-	"fmt"
-	"log"
 	"net/http"
 	"sync"
-	"time"
 
 	"github.com/texhik/conclave/internal/app"
 	"github.com/texhik/conclave/internal/domain"
@@ -24,8 +21,7 @@ type Server struct {
 	registry   *workspaceRegistry
 	global     *event.Bus
 	generation string
-	logMu      sync.Mutex
-	logs       []string
+	journal    serverJournal
 	openaiMu   sync.Mutex
 	openaiAuth *llm.ChatGPTLogin
 	pending    bool
@@ -50,7 +46,7 @@ type workspace struct {
 }
 
 func NewServer() *Server {
-	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), logs: []string{}, operations: map[string]*operationEntry{}}
+	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), operations: map[string]*operationEntry{}}
 }
 
 func (ws *workspace) noteEvent(ev domain.Event) {
@@ -161,16 +157,5 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/ws", s.websocket)
 	mux.HandleFunc("/ws/global", s.globalWebsocket)
 	mux.Handle("/", spaHandler())
-	return mux
-}
-
-func (s *Server) logf(format string, args ...any) {
-	line := time.Now().Format("15:04:05") + " " + fmt.Sprintf(format, args...)
-	log.Print(line)
-	s.logMu.Lock()
-	s.logs = append(s.logs, line)
-	if len(s.logs) > 500 {
-		s.logs = s.logs[len(s.logs)-500:]
-	}
-	s.logMu.Unlock()
+	return s.journal.observeAPI(mux)
 }

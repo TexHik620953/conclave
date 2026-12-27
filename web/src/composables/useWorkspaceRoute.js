@@ -16,6 +16,7 @@ export function useWorkspaceRoute({
   historyPanel,
   closeMenu,
   closeWorkspaceMenu,
+  canLeaveSettings,
   loadRecent,
   workspaceRecords,
   recentError,
@@ -25,21 +26,36 @@ export function useWorkspaceRoute({
   const ready = ref(false)
   let navigating = false
   let restorePending = false
+  let position = history.state?.position ?? 0
   const session = computed(() => store.state?.session)
 
   function syncRoute(replace = false) {
     const path = routePath(store, globalConfigOpen.value)
-    if (path === location.pathname + location.search + location.hash) return
-    if (replace) history.replaceState(null, '', path)
+    if (path === location.pathname + location.search + location.hash && history.state?.position === position) return
+    if (replace) history.replaceState({ position }, '', path)
     else {
       const parent = location.pathname + location.search
-      history.pushState(opensDetail(parent, path) ? { parent } : null, '', path)
+      const state = { position: ++position }
+      if (opensDetail(parent, path)) state.parent = parent
+      history.pushState(state, '', path)
     }
   }
 
   async function restoreRoute() {
     if (navigating) { restorePending = true; return }
+    if (ready.value && history.state?.position === position && routePath(store, globalConfigOpen.value) === location.pathname + location.search + location.hash) return
     navigating = true
+    // Undo a cancelled traversal in place. Pushing a new entry here would
+    // erase Forward history and duplicate the editor in the Back list.
+    if (ready.value && !await canLeaveSettings()) {
+      navigating = false
+      restorePending = false
+      const delta = position - history.state?.position
+      if (delta) history.go(delta)
+      else syncRoute(true)
+      return
+    }
+    position = history.state?.position ?? 0
     restoring.value = true
     const route = readRoute(new URL(location.href))
     modelPicker.value?.close()

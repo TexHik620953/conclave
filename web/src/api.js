@@ -49,7 +49,7 @@ function chatAction(path, id, session, fields = {}) {
 
 export const api = {
   health: () => request('/api/health'),
-  logs: () => request('/api/logs'),
+  logs: (params, signal) => request('/api/logs?' + new URLSearchParams(params), { signal }),
   questions: (id, status = '', opts = {}) => request('/api/questions?id=' + encodeURIComponent(id) + '&status=' + encodeURIComponent(status), opts),
   deleteQuestion: (id, setId) => request('/api/questions?id=' + encodeURIComponent(id) + '&set_id=' + encodeURIComponent(setId) + '&operation_id=' + encodeURIComponent(newOperationId()), { method: 'DELETE' }),
   answerQuestions: (id, setId, answers) => request('/api/questions/answer', { method: 'POST', body: JSON.stringify({ id, set_id: setId, answers }) }),

@@ -1,22 +1,24 @@
 # Terminology and command boundaries
 
-Conclave keeps a few historical identifiers for compatibility with stored
-sessions, URLs and TUI commands. The Web UI uses the clearer Chat/Team names.
+The Web UI uses **Chat** and **Team**. The TUI and stored sessions keep the
+mode names `build` and `conclave`. Each session has a single mode.
 
-  Visible Web label   TUI command / legacy name   Internal mode / id   Meaning and boundary  
- --- --- --- --- 
-  **Chat** · **Act**   Build mode, `/mode build`   `mode=build`, `plan_only=false`   One coding agent with file, shell, git and web tools. Its transcript is `state.session.messages` / `/api/transcript`.  
-  **Chat** · **Plan**   Read-only Plan mode, `/plan`   `mode=build`, `plan_only=true`   The same Chat turn with read-only tools and Plan instructions; it does not edit files.  
-  **Team**   Conclave mode, `/mode conclave` (older links `/conclave/…`)   `mode=conclave`, `run_*`, `master` / `master-review`   A coordinator plans a task DAG; workers run on the persistent Board. The Team transcript is the coordinator conversation, not a worker log.  
-  **Approve & start**   `/approve`   `pending_plan` → approved plan   Sends the reviewed plan to the Board and starts workers. The user must approve explicitly; `submit_plan` alone does not start work.  
-  **Pause run** / **Resume run**   `/pause` / `/resume`   `RunPaused`   Pauses the Team watcher/queue; Resume continues the same run from worktrees, checkpoints and the existing plan.  
-  **Retry review**   `/resume` after a failed review or `Retry review` action in Web   `RetryReview`   Restarts coordinator review for a failed/paused Team run and starts the queue for Ready work. It does not silently approve Review tasks.  
-  **Start queue** / **Pause queue**   `/queue start`, `/queue pause`, `/queue status`   `queue running`   The project-wide Board queue claims Ready tasks (manual and Team tasks) within worker/provider slots. A Team run reuses this queue for its batch.  
-  **Preview & apply**   `/apply`, `/apply confirm [unverified]`, `/apply reverify`   `Apply` / `Reverify`   Explicitly merges the verified integration branch into the target branch using the previewed SHAs. It is available only after a completed/validated run; unverified results need explicit confirmation.  
-  **Board** task statuses   `/board`, `/tasks`, `/newtask`   `backlog`, `ready`, `claimed`, `in_progress`, `review`, `done`, `blocked`, `cancelled`, `needs_planning`   Board status is the source of truth for tasks; `Review` is a task awaiting a decision, while `Completed` is a whole run state.  
-  **Questions**   TUI question dialog / `ask_user` tool   question set `pending_answer`, `pending_master`, `answered`   Questions ask the user or coordinator for input; answering a task question unblocks the linked task.  
-  **Remove from list**   Workspace picker removal (historically **Forget**)   `DELETE /api/workspace?mode=forget`   Removes the workspace from this server's registry only. Files, Git repositories, conversations, tasks and `.conclave/` data stay on disk.  
-  **Retry / Regenerate / Continue** in Chat   `/compact`, session actions   `last_message_id`, `session_version`   Chat-only recovery/continuation operations on the active Chat transcript; Team recovery is driven by the run phase instead.  
+| Web label | TUI command or API | Meaning |
+|---|---|---|
+| **Chat · Act** | `/mode build`, `plan_only=false` | One agent can use file, shell, Git and web tools subject to permissions. |
+| **Chat · Plan** | `/plan`, `plan_only=true` | Read-only Chat turn. |
+| **Retry / Regenerate / Continue** | `/api/chat/regenerate`, `/api/chat/continue` | Retry a saved turn or continue a partial response. Commands target the active conversation. |
+| **Team** | `/mode conclave` | A coordinator (`master`) plans dependent tasks. The conversation shows coordinator messages. Each worker attempt has its own log on Board. |
+| **Approve & start** | `/approve` | `submit_plan` creates a preview in Backlog. Approval releases tasks to the Board queue. |
+| **Pause run / Resume run** | `/pause`, `/resume` | Stop scheduling and interrupt active work, or continue the run from its worktrees, checkpoints and plan. |
+| **Retry review** | `/resume` after a failed review | Restart coordinator review. Tasks in Review still require a decision. |
+| **Start queue / Pause queue** | `/queue start`, `/queue pause`, `/queue status` | Schedule Ready tasks within the worker and provider limits. Team uses the same project queue. |
+| **Preview & apply** | `/apply`, `/apply reverify`, `/apply confirm [unverified]` | A completed run can be merged into the target branch after reviewing its commits. Unverified results require separate confirmation for that preview. |
+| **Board** | `/board`, `/tasks`, `/newtask` | A task can be in Backlog, Ready, Claimed, In Progress, Review, Done, Blocked, Cancelled or Needs Planning. A completed run may still await Apply. |
+| **Questions** | TUI question dialog, `ask_user` | The user or coordinator answers a question. A task can proceed when all blockers clear. |
+| **Remove from list** | `DELETE /api/workspace?id=…` | Removes the registry entry. The repository, conversations, tasks and `.conclave/` stay on disk. |
+| **For this project / Global profile** | `/api/config/profile` | Save a project override or edit a shared profile. **Global default profile** independently selects the fallback. |
+| **Usage by run** | `/usage?group=runs` within a workspace | Inspect tasks, attempts, models, timings and retries for a run. |
 
 ## Headless commands
 

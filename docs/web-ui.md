@@ -53,7 +53,9 @@ Project links start with `/workspaces/<slug>` and support:
 
 Copy the address bar to reopen a detail after a reload. Links resolve
 through the server's workspace registry and omit the local folder path.
-Older `/w/<id>`, `/conclave/` conversation and `?workspace=` links still work.
+Bookmarks beginning with `/w/<workspace-id>/` resolve through the same
+registry. Use `/team/<session>` for Team. The old `/conclave/<session>`
+and `?workspace=` routes have been removed.
 
 To run the browser checks, run `npm ci` and `npm run test:browser` from
 `web/` with Go and Chrome installed. Set `CHROME_BIN` to use a specific
@@ -69,8 +71,15 @@ The top bar shows the workspace, section and current conversation. Use
 - **Chat** opens a single coding agent. Set **Act** or **Plan**, the model
   and reasoning effort in the composer.
 - **Team** opens a coordinator. Describe a goal, review the proposed tasks,
+  check the worker, access, editable paths and dependencies for each task,
   then choose **Approve & start** to dispatch workers. **Team settings**
-  opens Profiles for coordinator and worker configuration.
+  opens Profiles for coordinator and worker configuration. Review the paths
+  relative to the repository root. Approve only trusted projects: checks
+  and shell commands run with your system access.
+
+During execution, Team shows the accepted task count, current work and
+reviews. **View tasks** opens Board filtered to this run. **Pause run**
+and **Cancel run** act on the run. You can draft a message while workers run.
 
 For a completed run **Preview & apply** opens the shared apply dialog. It shows
 target and integration SHAs, changed files, conflicts, diff, verification
@@ -78,6 +87,10 @@ evidence and whether the result was applied. **Reverify merged result** checks
 the merge against the current target base. When deterministic checks are not
 `passed`, apply requires an explicit **Apply without passed deterministic
 checks** confirmation. Conflicts and dirty worktrees cannot be overwritten.
+Confirmation applies to the current preview only. If the server returns
+`409`, the dialog explains the conflict, discards the old diff and reloads
+the preview. Review the new commits and confirm again if needed. If loading
+fails, choose **Retry preview** or **Close**.
 
 After planning, Team uses the saved run phase to show recovery actions.
 A completed run shows accepted and cancelled task counts, the recorded
@@ -87,7 +100,8 @@ failure or cancellation starts a new run in the same conversation.
 
 ### Workspace profile
 
-Workspace profile selection is persisted in:
+Select **Settings → Profiles → Active in …** to change the workspace
+profile. The selection is persisted in:
 
 ```text
 <workspace>/.conclave/config.yaml
@@ -124,7 +138,8 @@ conversation with expandable reasoning, tool results and highlighted code.
 received so far is saved. **Continue** adds a follow-up instruction after
 partial progress. **Retry last turn** requests a new reply using the saved
 prompt and completed tool results. The model may request additional tools.
-If the provider fails, **Logs** opens server diagnostics.
+If the provider fails, **Retry** repeats the turn and **Logs** opens
+server diagnostics.
 
 Chat saves a new prompt before calling the model and checkpoints completed
 tool batches during the turn. The final session and usage records are
@@ -138,11 +153,11 @@ Chat and Team each remember the last conversation you opened in the workspace.
 Switching between them keeps their transcripts and draft text separate. Unsent
 text lives in browser memory. The first message saves a new session to disk.
 After a server restart, each section falls back to its most recently updated
-saved conversation. Existing `/chat/` and `/conclave/` links remain valid.
+saved conversation. Conversation URLs use `/chat/` or `/team/`.
 
-**History** filters conversations by **All**, **Chat** or **Team**. Older
-sessions with both transcripts appear as two **Linked** entries. They share
-one storage record, so the drawer disables independent rename and deletion.
+**History** filters conversations by type and model. Search by title, rename
+or delete a saved conversation, or select an entry to reopen it. Each saved
+session has one mode. The current unsaved conversation appears as a draft.
 
 Choose **Send to Team** on a Chat prompt or answer to copy just that message
 into an editable team draft. Review it before sending. **Open source chat**
@@ -170,8 +185,11 @@ branch/commit where available.
 The counters above the board are filters: **Active**, **Needs attention**,
 **Done** and **Cancelled**. A run filter narrows the board to one Team run or
 manual tasks. Both are stored in the URL (`?filter=…&run=…`) and restored by
-Back and reload. When active columns are empty, the board opens on the latest
-results. Switch between **Kanban** and **List** layout from the header; the
+Back and reload. Search narrows the current selection. Tasks waiting only
+on dependencies stay in **Active** and do not inflate **Needs attention**.
+When active columns are empty, the board opens on the latest results.
+At widths up to 740 CSS pixels, Board opens in **List** view. Switch
+between **Kanban** and **List** from the header. The
 card **Actions** menu offers only transitions returned by the API for the
 current task revision. A stale action receives `409`, refreshes the board and
 shows an explanation.
@@ -220,16 +238,22 @@ The task detail modal has a **Result** tab. Each successful worker attempt
 creates a result version containing the final assistant report.
 
 The coordinator normally approves or rejects results automatically. If a
-failed run needs to be resumed, Team shows **Retry review**. It adopts
-orphaned Review tasks and reruns the review without reopening completed
-work.
+failed run needs review, **Retry review** considers only tasks belonging
+to that run. To attach unowned Review tasks, check the intended run and
+use `conclave board adopt <run_id>` explicitly.
 
 The same actions remain available manually:
 
 - **Approve** marks the latest result `approved` and moves the task to Done.
 - **Reject** marks it `rejected` and returns the task to Ready.
 - A later attempt creates a new version; previous versions stay visible.
-- Execution logs remain available in the **Execution logs** tab.
+- **Execution logs** labels the running attempt of an active task **Live**
+  and past attempts **Recorded**. Select an earlier attempt to inspect it
+  while the task continues. Background updates preserve the selection.
+
+Reports and comments render Markdown. Literal HTML and image references
+are displayed as text. Press Escape to close an open menu or list before
+closing the task.
 
 ### Plan approval
 
@@ -242,7 +266,9 @@ Team plan awaiting approval
 
 Click **Approve & start** to move planned backlog tasks to Ready and start the
 queue. If the coordinator is still finishing its response, the button is disabled
-and shows **Coordinator is finishing…**.
+and shows **Coordinator is finishing…**. Team and Board share the pending
+approval state in the current client. An unsuccessful request unlocks the
+action for retry.
 
 ### Queue
 
@@ -275,6 +301,10 @@ Usage can be grouped by:
 - session;
 - run → task → attempt.
 
+The address bar preserves the grouping: `/usage` for models,
+`/usage?group=sessions` for sessions and `/usage?group=runs` for runs.
+**Usage by run** in Agents opens that last view.
+
 Model and session views show input/output tokens, cache/reasoning and request
 counts. **By run** expands each run into tasks and attempts, with calendar time,
 worker sum, union of active intervals, waiting, pause, unclassified time,
@@ -301,26 +331,33 @@ The Agents view is a live list of running model agents. Each row shows:
 Actions:
 
 - **Open task** switches to Board and opens the task detail modal.
-- **Profile** switches to Config → Profiles.
+- **Profile** switches to Settings → Profiles.
 - When no agent is running, **Last attempt** links to the latest task attempt
   and to Usage by run.
 
 The list is refreshed every two seconds while the view is open. Agents
 disappear when their run finishes or is cancelled.
 
-### Profile chain and scope
+## Settings
 
-Profiles shows the next-run chain **Chat → Coordinator → Workers → Retry** with
-the source of each value, configured worker slots versus `max_parallel`, and a
-warning when external providers receive code/context. **For this project**
-writes a workspace override; **Default for new projects** writes the global
-profile. Unsaved changes list the affected roles, and models recorded in history
-are shown separately from the next-run setting.
+### Profiles and scope
 
-## Global config
+Profiles shows the models and effort for Chat, the coordinator and each
+worker's first attempt and retry. The summary includes complexity ranges,
+worker slots, the `max_parallel` limit and providers that receive code.
+Unsaved changes list the affected roles. History shows previously used models.
 
-The Config view manages the global configuration and is accessible without
-opening a workspace:
+- **For this project** saves a copy in `.conclave/config.yaml`. **Remove
+  override** restores the global definition when one exists.
+- **Global profile** saves the form for all workspaces that inherit that
+  profile. A project override stays in place. If the form shows a project
+  copy, use global Settings from Workspaces to edit the original directly.
+- **Global default profile** selects the fallback for workspaces without
+  a profile selection. Saving a profile leaves this selection unchanged.
+
+### Global settings
+
+Open **Settings** from Workspaces to manage the global configuration:
 
 - providers and base URLs;
 - API keys;
@@ -332,7 +369,6 @@ opening a workspace:
 - native web search provider and keys;
 - global default profile;
 - web server listen address;
-- worker instances and complexity ranges;
 - per-profile LLM timeouts.
 
 See [configuration.md](configuration.md) for the YAML schema.
@@ -344,8 +380,10 @@ The server exposes:
 - `/ws?id=<workspace-id>` for workspace events;
 - `/ws/global` for events from all workspaces.
 
-Toasts show events from other workspaces with the source workspace name.
-The workspace list refreshes when global events arrive.
+New or escalated questions, finished tasks and completed or failed runs in
+other workspaces show a notification with the workspace name. Routine
+`board.changed` events refresh data silently. The workspace list updates
+its counters when global events arrive.
 
 ## Reload and reconnect behavior
 
@@ -378,7 +416,7 @@ Frontend:
 
 ```bash
 cd web
-npm install
+npm ci
 npm run dev
 ```
 

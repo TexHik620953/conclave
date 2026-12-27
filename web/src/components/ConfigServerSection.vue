@@ -1,59 +1,52 @@
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, inject, ref } from 'vue'
+import { Monitor, ShieldCheck, TriangleAlert } from '@lucide/vue'
 import { api } from '../api'
-import { toast } from '../store'
 
-const props = defineProps({
-  cfg: { type: Object, default: null },
-  reload: { type: Function, required: true },
-})
-const emit = defineEmits(['error'])
-
-const serverAddress = ref('')
-const savingServer = ref(false)
-watch(() => props.cfg?.server?.address, address => { serverAddress.value = address || '' }, { immediate: true })
-const serverDirty = computed(() => serverAddress.value.trim() !== (props.cfg?.server?.address || ''))
-
-async function saveServerConfig() {
-  if (savingServer.value) return
-  const address = serverAddress.value.trim()
-  const match = address.match(/^(\[[\dA-Fa-f:]+\]|[^\s:]*):(\d+)$/)
-  const port = match ? Number(match[2]) : 0
-  if (!match || !Number.isInteger(port) || port < 1 || port > 65535) {
-    emit('error', 'Enter a listen address as HOST:PORT, for example 127.0.0.1:8787.')
-    return
-  }
-  savingServer.value = true
-  emit('error', '')
-  try {
-    await api.saveServer({ address })
-    await props.reload()
-    await nextTick()
-    serverAddress.value = props.cfg?.server?.address || address
-    toast('Server address saved. Restart conclave serve to apply.')
-  } catch (e) { emit('error', e.message); toast(e.message, 'error') }
-  finally { savingServer.value = false }
+const props = defineProps({ cfg: Object })
+const { ask, update, error } = inject('settings')
+const origin = location.origin
+const localAddress = '127.0.0.1:8787'
+const saved = computed(() => props.cfg.server.address || localAddress)
+const address = ref(saved.value)
+const dirty = computed(() => address.value.trim() !== saved.value)
+const match = computed(() => address.value.trim().match(/^(\[[\da-f:]+\]|[a-z\d.-]*):(\d+)$/i))
+const valid = computed(() => match.value && Number(match.value[2]) > 0 && Number(match.value[2]) < 65536)
+const isLocal = computed(() => /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(match.value?.[1]))
+function reset() {
+  error('')
+  address.value = saved.value
 }
+async function save() {
+  if (!dirty.value) return
+  if (!valid.value) return error('Enter a listen address as HOST:PORT with a port from 1 to 65535, for example 127.0.0.1:8787.')
+  if (!isLocal.value && !await ask('Allow network access?', `Listening on ${address.value.trim()} could let others control your projects without signing in. Use this address only on a trusted network.`, 'Save address')) return
+  await update(() => api.saveServer({ address: address.value.trim() }), 'Server address saved. Restart conclave serve to apply.', reset)
+}
+defineExpose({ dirty })
 </script>
 
 <template>
-  <div class="config-grid">
-    <aside class="provider-side">
-      <div class="provider-item static active">
-        <span class="provider-name">Web server</span>
-        <small>Saved: {{ cfg?.server?.address || '127.0.0.1:8787' }}</small>
-      </div>
+  <div class="config-grid server-grid">
+    <aside class="server-status">
+      <h3><Monitor/>This connection</h3>
+      <code>{{ origin }}</code>
+      <h3>Saved listen address</h3>
+      <code>{{ saved }}</code>
     </aside>
-    <div class="config-editor">
-      <div class="editor-card">
-        <div class="editor-head"><div><h3>Web server</h3><p class="muted">Address used by <code>conclave serve</code></p></div></div>
-        <label class="field full"><span>Listen address</span><input v-model="serverAddress" :disabled="savingServer" placeholder="127.0.0.1:8787" /></label>
-        <div class="server-hint">
-          Use <code>127.0.0.1:8787</code> for local access. Other interfaces can expose this unauthenticated server to your network.
-        </div>
-        <div class="server-warning">Restart <code>conclave serve</code> to apply the new address.</div>
-        <div class="editor-actions"><button class="btn primary" :disabled="savingServer || !serverDirty" @click="saveServerConfig">{{ savingServer ? 'Saving…' : 'Save server address' }}</button></div>
+    <form class="editor-card" @submit.prevent="save">
+      <div class="editor-head"><div><h3>Listen address</h3><p>Restart <code>conclave serve</code> to apply changes. This connection stays open until then.</p></div></div>
+      <label class="field"><span>Host and port</span>
+        <input v-model="address" aria-label="Listen address" :placeholder="localAddress" spellcheck="false"/>
+      </label>
+      <div v-if="valid && isLocal" class="access-note"><ShieldCheck/>Only this computer can connect directly.</div>
+      <div v-else-if="valid" role="alert" class="access-note warning"><TriangleAlert/>Other devices may be able to access files and run commands. Conclave has no authentication.</div>
+      <p v-else class="config-note">Use HOST:PORT, for example {{ localAddress }}.</p>
+      <button v-if="address !== localAddress" type="button" class="link-btn" @click="address = localAddress; error('')">Use local default · {{ localAddress }}</button>
+      <div class="editor-actions save-actions">
+        <button class="btn primary" :disabled="!dirty">Save server address</button>
+        <button v-if="dirty" class="btn ghost" type="button" @click="reset">Discard</button>
       </div>
-    </div>
+    </form>
   </div>
 </template>

@@ -211,7 +211,9 @@ func serveCmd(args []string) error {
 			return nil
 		}
 	}
-	srv := &http.Server{Addr: addr, Handler: web.NewServer().Handler(), ReadHeaderTimeout: 10 * time.Second}
+	server := web.NewServer()
+	server.EnableServerLogs()
+	srv := &http.Server{Addr: addr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {

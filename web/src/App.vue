@@ -10,7 +10,6 @@ import ModelStatus from './components/ModelStatus.vue'
 import ModelPickerDialog from './components/ModelPickerDialog.vue'
 import EffortMenu from './components/EffortMenu.vue'
 import ProjectBindingDialog from './components/ProjectBindingDialog.vue'
-import ServerLogsDialog from './components/ServerLogsDialog.vue'
 import WorkspaceSwitcher from './components/WorkspaceSwitcher.vue'
 import { useRecentWorkspaces } from './composables/useRecentWorkspaces'
 import { useGlobalEvents } from './composables/useGlobalEvents'
@@ -23,12 +22,15 @@ import {
 const ChatView = defineAsyncComponent(() => import('./components/ChatView.vue'))
 const BoardView = defineAsyncComponent(() => import('./components/BoardView.vue'))
 const ConfigView = defineAsyncComponent(() => import('./components/ConfigView.vue'))
+const ServerLogsDialog = defineAsyncComponent(() => import('./components/ServerLogsDialog.vue'))
 const QuestionsView = defineAsyncComponent(() => import('./components/QuestionsView.vue'))
 const AgentsView = defineAsyncComponent(() => import('./components/AgentsView.vue'))
 const UsageView = defineAsyncComponent(() => import('./components/UsageView.vue'))
 
 const historyPanel = ref(null)
 const modelPicker = ref(null)
+const settings = ref(null)
+const canLeaveSettings = () => settings.value?.canLeave() ?? true
 const globalConfigOpen = ref(false)
 const { workspaceRecords, recentError, recentLoading, loadRecent, scheduleReload, dispose: disposeRecents } = useRecentWorkspaces()
 const pages = [
@@ -57,7 +59,7 @@ function closeWorkspaceMenu(restore = false) {
 }
 async function switchRecentWorkspace(ws, current) {
   closeMenu()
-  if (current) return
+  if (current || !await canLeaveSettings()) return
   try { await openWorkspace(ws.path, false) }
   catch (e) { toast(`${ws.name}: ${e.message}`, 'error') }
 }
@@ -78,7 +80,7 @@ const activePage = computed(() => store.view === 'chat' && isConclave.value ? 'c
 const changingPage = ref(false)
 const slowLoad = ref(false)
 const { ready, restoring, restoreRoute, isNavigating } = useWorkspaceRoute({
-  globalConfigOpen, modelPicker, historyPanel, closeMenu, closeWorkspaceMenu,
+  globalConfigOpen, modelPicker, historyPanel, closeMenu, closeWorkspaceMenu, canLeaveSettings,
   loadRecent, workspaceRecords, recentError, fontsReady,
 })
 const globalEvents = useGlobalEvents({ globalConfigOpen, isNavigating, scheduleRecentReload: scheduleReload })
@@ -101,6 +103,7 @@ watch(pendingShell, pending => {
 
 
 async function navigate(key) {
+  if (settings.value && !await canLeaveSettings()) return
   if (key !== 'chat' && key !== 'conclave') { store.view = key; return }
   const mode = key === 'chat' ? 'build' : 'conclave'
   if (session.value?.mode !== mode) {
@@ -152,7 +155,8 @@ function onConfigWarning(event) {
   }
 }
 
-function switchWorkspace() {
+async function switchWorkspace() {
+  if (settings.value && !await canLeaveSettings()) return
   closeWorkspaceMenu()
   globalConfigOpen.value = false
   closeWorkspace()
@@ -196,7 +200,7 @@ function openModels() {
         <span class="global-config-title"><Settings2/> Settings</span>
       </div>
     </header>
-    <ConfigView />
+    <ConfigView ref="settings" />
   </div>
 
   <WorkspaceHome v-else-if="!store.workspace" :records="workspaceRecords" :loading="recentLoading" :error="recentError"
@@ -222,8 +226,8 @@ function openModels() {
       </nav>
 
       <div class="side-bottom">
-        <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
         <button class="settings-link" :class="{ active: store.view === 'config' }" :aria-current="store.view === 'config' ? 'page' : undefined" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
+        <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
         <div class="connection" role="status" aria-live="polite"><span :class="{ dot: true, on: store.connected }"></span>{{ store.connected ? 'Server connected' : 'Server offline' }}</div>
       </div>
     </aside>
@@ -282,13 +286,13 @@ function openModels() {
         <QuestionsView v-else-if="store.view === 'questions'" />
         <UsageView v-else-if="store.view === 'usage'" />
         <AgentsView v-else-if="store.view === 'agents'" />
-        <ConfigView v-else />
+        <ConfigView ref="settings" v-else />
       </div>
     </main>
 
     <ChatHistory ref="historyPanel" />
     <ProjectBindingDialog :project-binding="projectBinding"/>
-    <ServerLogsDialog/>
+    <ServerLogsDialog v-if="store.logsOpen"/>
 
     <ModelPickerDialog ref="modelPicker" :current-model="effectiveModel"/>
   </div>

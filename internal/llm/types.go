@@ -58,6 +58,17 @@ func ModelFromRef(ref string, m config.ModelRef) Model {
 	}
 }
 
+// ProviderEffort is shared by the request encoders and the settings preview.
+func ProviderEffort(effort string, mapping map[string]string) string {
+	if mapped, ok := mapping[effort]; ok {
+		effort = mapped
+	}
+	if effort == "ultra" {
+		return "high"
+	}
+	return effort
+}
+
 // Client is the provider boundary. Implementations must be safe for concurrent use.
 type Client interface {
 	Stream(ctx context.Context, model Model, req Request, sink func(Event) error) error

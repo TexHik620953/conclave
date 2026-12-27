@@ -251,16 +251,7 @@ func (o *OpenAI) buildRequest(model Model, req Request) ([]byte, error) {
 	// The API expects function.parameters as an object, not a string. The
 	// custom marshaling below fixes this up without a second struct.
 	if req.Effort != "" && model.Capabilities.Effort {
-		effort := req.Effort
-		if model.EffortMap != nil {
-			if v, ok := model.EffortMap[effort]; ok {
-				effort = v
-			}
-		}
-		if effort == "ultra" {
-			effort = "high"
-		}
-		out.Reasoning = effort
+		out.Reasoning = ProviderEffort(req.Effort, model.EffortMap)
 	}
 	return json.Marshal(out)
 }

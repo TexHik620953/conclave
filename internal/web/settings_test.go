@@ -146,6 +146,7 @@ profiles:
 	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+ws.ID, nil))
 	var cfgResp struct {
 		Profiles    map[string]config.Profile  `json:"profiles"`
+		Originals   map[string]config.Profile  `json:"profile_originals"`
 		Overrides   []string                   `json:"workspace_overrides"`
 		Permissions []config.PermissionSetting `json:"permissions"`
 	}
@@ -157,6 +158,14 @@ profiles:
 	}
 	if len(cfgResp.Overrides) != 1 || cfgResp.Overrides[0] != "default" {
 		t.Fatalf("overrides = %v", cfgResp.Overrides)
+	}
+	if cfgResp.Originals["default"].Agent.Model != "fake/model" {
+		t.Fatal("project override hid the global profile editor's source")
+	}
+	w = httptest.NewRecorder()
+	s.configModel(w, httptest.NewRequest(http.MethodDelete, "/api/config/model?provider=fake&model=other", nil))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "default") {
+		t.Fatalf("deleting a project-only model: %d %s", w.Code, w.Body)
 	}
 	updated := cfgResp.Profiles["default"]
 	updated.Agent.Effort = "high"

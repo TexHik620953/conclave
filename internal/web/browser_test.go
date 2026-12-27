@@ -256,11 +256,13 @@ providers:
       model:
         context: 8192
         max_output: 1024
-        capabilities: {tools: true}
+        capabilities: {tools: true, effort: true}
+        effort_map: {ultra: xhigh}
 profiles:
   default:
-    agent: {model: fake/model, effort: medium}
+    agent: {model: fake/model, effort: medium, temperature: 0.2}
     master: {model: fake/model, effort: high}
+    runtime: {early_review: false}
     workers:
       - id: coder
         model: fake/model
@@ -269,6 +271,8 @@ profiles:
         complexity: [1, 2, 3]
         instances: 2
     limits: {max_parallel: 8, max_iterations: 6}
+  local:
+    agent: {model: ollama/qwen3.5:9b, effort: medium}
 mcp:
   local:
     type: stdio

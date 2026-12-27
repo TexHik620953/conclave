@@ -20,32 +20,88 @@ export function splitCommand(raw) {
   const args = []
   let current = ''
   let quote = ''
-  let escaped = false
-  for (const ch of String(raw || '').trim()) {
-    if (escaped) { current += ch; escaped = false; continue }
-    if (ch === '\\' && quote !== "'") { escaped = true; continue }
+  let started = false
+  const text = String(raw || '').trim()
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    // Keep Windows paths intact. Escape only a separator or quote.
+    if (ch === '\\' && (!quote && /[\s'"]/.test(text[i + 1]) || quote === '"' && text[i + 1] === '"')) {
+      current += text[++i]
+      started = true
+      continue
+    }
     if (quote) {
       if (ch === quote) quote = ''
       else current += ch
       continue
     }
-    if (ch === '"' || ch === "'") { quote = ch; continue }
+    if (ch === '"' || ch === "'") { quote = ch; started = true; continue }
     if (/\s/.test(ch)) {
-      if (current) { args.push(current); current = '' }
+      if (started) { args.push(current); current = ''; started = false }
       continue
     }
     current += ch
+    started = true
   }
   if (quote) throw new Error('Command has an unclosed quote.')
-  if (escaped) current += '\\'
-  if (current) args.push(current)
+  if (started) args.push(current)
   return args
+}
+
+export function formatCommand(args = []) {
+  return args.map(arg => !arg || /[\s'"\\]/.test(arg) ? `'${arg.replaceAll("'", "'\\''")}'` : arg).join(' ')
+}
+
+export function workerCapacity(profile, providers) {
+  const slots = new Map()
+  const limit = Number(profile.limits.max_parallel) || 0
+  for (const w of profile.workers) {
+    const id = w.model.split('/')[0]
+    slots.set(id, (slots.get(id) || 0) + Math.max(1, Number(w.instances) || 1))
+  }
+  let total = 0, available = 0
+  const capped = []
+  for (const [id, count] of slots) {
+    const cap = providers[id]?.max_parallel || limit
+    total += count
+    available += Math.min(count, cap)
+    if (cap < count && cap < limit) capped.push(`${id}: ${cap}`)
+  }
+  return { total, limit, concurrent: Math.max(0, Math.min(available, limit)), capped }
+}
+
+export function effortLabel(model, value) {
+  if (!model?.effort) return 'Not used'
+  const sent = model.effort_levels?.[value] ?? value
+  return sent === value ? value : `${value} → ${sent || 'default'}`
+}
+
+export function modelAssignments(cfg) {
+  const assignments = new Map()
+  function collect(name, profile, project) {
+    function add(model, role, field, worker) {
+      if (!model) return
+      if (!assignments.has(model)) assignments.set(model, [])
+      assignments.get(model).push({ name, project, role, field, worker })
+    }
+    add(profile.agent.model, 'Chat', 'agent')
+    add(profile.master.model || profile.agent.model, 'Coordinator', 'master')
+    for (const worker of profile.workers || []) {
+      add(worker.model, worker.id, 'model', worker.id)
+      add(worker.retry_model, `${worker.id} retry`, 'retry_model', worker.id)
+    }
+  }
+  for (const [name, profile] of Object.entries(cfg.profiles)) {
+    collect(name, profile, cfg.workspace_overrides.includes(name))
+  }
+  for (const [name, profile] of Object.entries(cfg.profile_originals || {})) collect(name, profile, false)
+  return assignments
 }
 
 export function optionalInt(value) {
   if (value === '' || value === null || value === undefined) return undefined
   const n = Number(value)
-  return Number.isFinite(n) ? Math.trunc(n) : value
+  return Number.isInteger(n) ? n : value
 }
 
 export function validDuration(text) {
@@ -76,17 +132,11 @@ export function profilePayload(form) {
     profile.timeouts[field] = String(profile.timeouts[field] || '').trim()
   }
   profile.workers = (profile.workers || []).map(w => {
-    const min = Number(w._min || 1)
-    const max = Number(w._max || 5)
-    const complexity = []
-    for (let i = min; i <= max; i++) complexity.push(i)
-    delete w._min
-    delete w._max
     const steps = optionalInt(w.max_steps)
     if (steps === undefined) delete w.max_steps
     else w.max_steps = steps
     return {
-      ...w, effort: w.effort || 'medium', instances: Number(w.instances), complexity,
+      ...w, effort: w.effort || 'medium', instances: Number(w.instances),
       retry_model: String(w.retry_model || '').trim(), retry_effort: String(w.retry_effort || '').trim(),
     }
   })

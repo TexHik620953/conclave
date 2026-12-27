@@ -41,7 +41,7 @@ func (s *Server) openaiLoginStart(w http.ResponseWriter, r *http.Request) {
 				s.openaiErr = ""
 			}
 			if res != nil && res.Email != "" {
-				s.logf("OpenAI login succeeded for %s", res.Email)
+				s.journal.record(logEntry{Area: "Settings", Message: "ChatGPT sign-in completed"})
 			}
 		}
 		s.openaiMu.Unlock()

@@ -1,11 +1,10 @@
 # Conclave
 
-**Conclave is a local first, multi agent coding assistant for real repositories.**
+**Conclave is a local-first coding assistant for Git repositories.**
 
 It combines a terminal UI, a browser UI, a persistent project board, isolated
-git worktrees and an OpenAI compatible model gateway. Use it as a normal coding
-agent in **Build** mode, or let a read only **Conclave master** decompose work
-and dispatch parallel workers against a board.
+Git worktrees and an OpenAI-compatible model gateway. Work with one agent in
+**Chat** or review a coordinator's plan in **Team** before starting workers.
 
 Conclave is a single Go binary with an embedded Vue web UI. All workspace state
 is stored locally under `.conclave/`.
@@ -45,11 +44,10 @@ Chat/Team actions.
   Task attempts, execution logs, comments, branches and commits.
   Review workflow: `Backlog → Ready → In Progress → Review → Done`.
   Result versions for review: every worker attempt records its final result.
-  The Team coordinator reviews result versions and calls `review_results`
-  once with approve/reject decisions for every Review task; humans normally
-  only answer agent questions.
-  Failed review runs can be resumed with **Retry review**, including orphan
-  Review tasks created by older worker versions.
+  The Team coordinator calls `review_results` for tasks in its run. Review
+  can start while independent workers continue. **Retry review** resumes
+  the current run's review. Use `conclave board adopt <run_id>` explicitly
+  to attach unowned Review tasks.
   Workers cannot create tasks. They use `suggest_task`, and the master decides
   whether to create follow up work.
   Failed/paused work keeps a checkpoint and can continue from the same worktree.
@@ -87,7 +85,7 @@ Chat/Team actions.
 
   Agents can ask single choice, multiple choice or custom text questions.
   Questions are grouped into board like columns:
-  **Needs answer / Master review / Answered by me / Answered by AI**.
+  **Needs your answer / Coordinator deciding / Answered by me / Answered by AI**.
   Answering an autonomous question unblocks the related task.
 
 ### Multi repository workspaces
@@ -137,7 +135,7 @@ make build
 Or build directly:
 
 ```bash
-go build  o conclave ./cmd/conclave
+go build -o conclave ./cmd/conclave
 ```
 
 The repository includes the embedded web assets, so `go build` works without
@@ -164,10 +162,11 @@ overrides may be kept in `.conclave/config.yaml`.
 ### 3. Provide API keys
 
 ```bash
-export OPENROUTER_API_KEY=sk or ...
+export OPENROUTER_API_KEY="your-key"
 ```
 
-Keys can also be entered in **Web UI → Config**.
+Keys can also be entered in **Settings → Models**. The initial profile uses
+free OpenRouter models. Local Ollama is available for explicit selection.
 
 ### 4. Run
 
@@ -180,17 +179,17 @@ Terminal UI:
 Browser UI:
 
 ```bash
-./conclave serve   addr 127.0.0.1:8787
+./conclave serve --addr 127.0.0.1:8787
 ```
 
 The address can also be stored globally:
 
 ```yaml
 server:
-  address: 0.0.0.0:8811
+  address: 127.0.0.1:8811
 ```
 
-and configured in **Global config → Server**. CLI `  addr` overrides it.
+and configured in **Settings → Server**. CLI `--addr` overrides it.
 
 Then open <http://127.0.0.1:8787>.
 
@@ -198,7 +197,7 @@ Headless one shot prompt:
 
 ```bash
 ./conclave run "find and fix the failing test"
-./conclave run  p cheap "explain this repository"
+./conclave run -p default "explain this repository"
 ```
 
 
@@ -210,7 +209,8 @@ Conclave merges two YAML files:
 1. global: `~/.config/conclave/config.yaml` (Windows: `%AppData%\conclave\config.yaml`)
 2. project: `<workspace>/.conclave/config.yaml`
 
-Project values override global values. API keys support environment expansion:
+Project profiles can override global profiles. Providers and keys are global.
+API keys support environment expansion:
 
 ```yaml
 providers:
@@ -219,13 +219,17 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
     max_parallel: 8
     models:
-      deepseek/deepseek chat v3 0324:free:
+      deepseek/deepseek-chat-v3-0324:free:
         context: 128000
         max_output: 8192
         capabilities:
           tools: true
           reasoning: false
           effort: false
+      qwen/qwen3-coder:free:
+        context: 128000
+        max_output: 8192
+        capabilities: {tools: true}
 ```
 
 Profiles define the agent, master and worker pool:
@@ -234,14 +238,14 @@ Profiles define the agent, master and worker pool:
 profiles:
   default:
     agent:
-      model: openrouter/deepseek/deepseek chat v3 0324:free
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: medium
     master:
-      model: openrouter/qwen/qwen3 coder:free
+      model: openrouter/qwen/qwen3-coder:free
       effort: high
     workers:
-        id: coder
-        model: openrouter/deepseek/deepseek chat v3 0324:free
+      - id: coder
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3]
         instances: 4
@@ -253,9 +257,9 @@ profiles:
       idle: 180s
 ```
 
-Each workspace can select its active profile from the top bar. The choice is
+Choose the active workspace profile in **Settings → Profiles**. The choice is
 stored as `workspace_profile` in `<workspace>/.conclave/config.yaml` and is used
-by Build, Conclave and Board tasks in that workspace.
+by Chat, Team and Board tasks in that workspace.
 
 Worker concurrency is the minimum of:
 
@@ -273,7 +277,7 @@ permissions, MCP servers, prompt overrides and timeouts.
 ## Web UI
 
 ```bash
-./conclave serve   addr 127.0.0.1:8787
+./conclave serve --addr 127.0.0.1:8787
 ```
 
 Open the URL printed by the server.
@@ -281,29 +285,30 @@ Open the URL printed by the server.
 Main views:
 
 | View | Purpose |
-|   |   |
-| **Chat** | Chat or Team conversation, streaming output, tool activity |
-| **Board** | Tasks, queue, attempts, logs, comments, review/apply |
+|---|---|
+| **Chat** | Act or Plan, streaming responses, tool activity and conversation history |
+| **Team** | Review plans, start or pause workers, preview and apply a completed run |
+| **Board** | Tasks, queue, attempts, logs, comments and result review |
 | **Questions** | Questions grouped by state and author |
-| **Usage** | Tokens by model or session |
+| **Usage** | Tokens by model or session, timings and retries by run, task and attempt |
 | **Agents** | Live agents, tasks, models, context and token usage |
 
-**Global config** is opened from the gear button in the top bar or from the
-workspace picker. It manages providers, models, API keys, profiles, MCP servers,
-search and timeouts independently of the active workspace.
-
-The top bar shows the workspace and the number of currently running agents.
+Open **Settings** from Workspaces for global configuration or from the sidebar
+to select a profile and edit project overrides. The sidebar also shows current
+task, agent and question counts.
 
 For frontend development:
 
 ```bash
-./conclave serve   addr 127.0.0.1:8787
+# Terminal 1
+./conclave serve --addr 127.0.0.1:8787
+# Terminal 2
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
-See [docs/web ui.md](docs/web ui.md).
+See [Web UI](docs/web-ui.md) and the [interface audit (RU)](docs/ui-ux-audit.md).
 
 
 
@@ -343,9 +348,9 @@ backlog → ready → claimed → in_progress → review → done
   The queue is off until you start it.
   Pausing interrupts active workers and returns them to **Ready**.
   Resuming reuses their worktree, branch and conversation checkpoint.
-  A failed task remains **Blocked** with its logs and checkpoint for retry.
-
-
+  Ordinary errors exhaust retries into **Backlog**. Budget, scope, provider
+  and repeated verification failures can put a task in **Blocked** sooner.
+  Check its attempt log before resuming.
 
 ## Pause, crash recovery and continuation
 
@@ -395,9 +400,9 @@ for multi repository tasks.
 
 ```text
 conclave                       start the TUI
-conclave tui [ p profile]      start the TUI with a profile
-conclave serve [  addr HOST]   start the web UI
-conclave run [ p profile] ...  run one prompt headlessly
+conclave tui [-p profile]      start the TUI with a profile
+conclave serve [--addr HOST:PORT]  start the web UI
+conclave run [-p profile] ...  run one prompt headlessly
 conclave config init           create .conclave/config.yaml
 conclave config validate       validate merged configuration
 conclave config show           print a configuration summary
@@ -405,9 +410,10 @@ conclave config path           print the project config path
 conclave models                list configured models
 conclave sessions              list recent sessions
 conclave metrics export        export anonymized local metrics offline
-conclave backup   out file     verified consistent SQLite snapshot (WAL safe)
-conclave cleanup [  apply]     list or remove merged clean Board worktrees
-conclave bench report          summarize A/B observations as Markdown
+conclave backup --out file     verified consistent SQLite snapshot (WAL safe)
+conclave cleanup [--apply]     list or remove merged clean Board worktrees
+conclave bench collect --db file --variant A|B  collect run observations
+conclave bench report --input file  summarize A/B observations as Markdown
 conclave version               print version
 conclave help                  show help
 ```
@@ -415,7 +421,7 @@ conclave help                  show help
 ### Environment variables
 
 | Variable | Purpose |
-|   |   |
+|---|---|
 | `OPENROUTER_API_KEY` | API key for the free OpenRouter models in the seeded profile |
 | `CONCLAVE_DB` | Override the SQLite database path |
 | `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first token timeout |
@@ -458,7 +464,7 @@ docs/               architecture, configuration and troubleshooting
 
 ```bash
 make test          # go test ./...
-make race          # go test  race ./...
+make race          # go test -race ./...
 make vet           # go vet ./...
 make fmt           # gofmt
 make web           # install and build the Vue UI
@@ -470,19 +476,23 @@ After changing frontend sources:
 
 ```bash
 cd web
-npm run build
+npm ci
+npm test
+npm run test:browser  # builds the embedded assets and runs Chrome
 cd ..
-go build  o conclave ./cmd/conclave
+go test ./...
+go build -o conclave ./cmd/conclave
 ```
 
 The Vite output is written to `internal/web/dist/` and embedded into the Go
-binary.
+binary. Use `npm run build` in `web/` for the build alone. The Chrome suite
+uses isolated projects and local test providers; set `CHROME_BIN` if needed.
 
 More:
 
   [Architecture](docs/architecture.md)
   [Configuration](docs/configuration.md)
-  [Web UI](docs/web ui.md)
+  [Web UI](docs/web-ui.md)
   [Troubleshooting](docs/troubleshooting.md)
 
 
@@ -494,8 +504,8 @@ More:
   controls.
   API keys are stored in the global config or supplied through environment
   variables. Do not commit `.conclave/` or the global config file.
-  Worker tools are sandboxed by workspace permissions, but shell access is
-  powerful by design. Review `permissions` before running untrusted prompts.
+  Permissions control access to worker tools. Commands and project checks
+  run with your system access. Review `permissions` and only run trusted code.
   `.conclave/` contains the database, logs and worktrees. Back it up if the
   workspace state matters.
 

@@ -84,8 +84,6 @@ profiles:
     limits:
       max_parallel: 8
       max_iterations: 6
-      providers:
-        openrouter: 8
 ```
 
 ## Workspace profile
@@ -97,11 +95,31 @@ Each workspace may select an active profile:
 workspace_profile: cheap
 ```
 
-The web UI exposes this as the profile selector in the top bar. If it is absent,
-`default_profile` from the global config is used. CLI `-p` overrides it for TUI
-and headless runs.
+In **Settings → Profiles**, selecting a row opens it for editing. **Use in
+this project** activates it and resets the current session’s model and effort
+to the Chat defaults. Saving profile edits keeps the session’s current model
+if it is available. The **Active** badge identifies the project's selection.
+
+- **For this project** saves a local copy. **Remove override** returns to the
+  shared definition if one exists.
+- **Global profile** opens the shared version even when the project has its
+  own copy. Changes apply to projects that inherit this definition.
+- **Global default profile** immediately changes the fallback for projects
+  without an explicit selection. CLI `-p` takes precedence in headless and TUI runs.
 
 ## Providers
+
+Open **Settings → Models → Add provider**. Use **OpenAI-compatible** for
+a base URL and optional key, or **ChatGPT plan** to sign in through the browser.
+Use **Test connection & find models** to discover models, or **Add manually**.
+Expand a model to edit token limits and capabilities. Select an assigned role
+to jump to that field in Profiles. Deletion checks global profiles and the
+overrides of open workspaces, including retry models. Review closed projects
+separately before removing a connection.
+
+Changing the URL requires a replacement key or prior removal of the saved
+key. Connections using ChatGPT or custom headers require a separate provider
+for a different address.
 
 | Field | Description |
 |---|---|
@@ -129,6 +147,10 @@ model: openrouter/deepseek/deepseek-chat-v3-0324:free
 | `capabilities.reasoning` | Model exposes reasoning content |
 | `capabilities.effort` | Model supports reasoning effort |
 | `effort_map` | Optional mapping from Conclave effort names to provider values |
+
+Profiles show **Not used** when the model does not accept reasoning effort.
+The saved choice survives a model switch. An arrow shows the value sent to
+the provider: `ultra` becomes `high` unless `effort_map` maps it differently.
 
 Chat Completions and Responses use `max_output` as the per-request ceiling.
 A smaller request budget or the remaining context after the estimated input
@@ -173,6 +195,7 @@ Workers execute board tasks.
 | `id` | Worker role, for example `coder`, `senior`, `researcher` |
 | `model` | Model reference |
 | `effort` | `low`, `medium`, `high` or `ultra` |
+| `retry_model`, `retry_effort` | Optional changes after a failed attempt. Each omitted value keeps its first-attempt setting. |
 | `complexity` | Complexity levels this worker may claim |
 | `instances` | Maximum simultaneous tasks for this worker |
 | `tools` | Optional tool subset |
@@ -281,8 +304,8 @@ mcp:
       Authorization: Bearer ${MCP_TOKEN}
 ```
 
-MCP tools are registered into Build, Conclave workers and board workers when the
-server is available.
+Connected MCP tools are available to Chat in Act mode and to Team and Board
+workers with write access. Read-only workers cannot call MCP tools.
 
 ### Example presets
 
@@ -348,9 +371,26 @@ server:
 
 `conclave serve --addr HOST:PORT` overrides the config value.
 
-The Web UI has **Global config → Server** for this setting. Changes require a
+The Web UI has **Settings → Server** for this setting. Changes require a
 server restart. Binding to `0.0.0.0` exposes the unauthenticated web UI to the
 network; use a firewall or reverse proxy.
+
+### Server logs
+
+`conclave serve` keeps `server.jsonl` and one rotated `server.jsonl.1` beside
+the global configuration, up to 1 MiB each. If writing fails, the server
+continues with an in-memory history. Each entry contains an event type,
+time, severity and, when available, duration and workspace/session/run/task
+IDs. API failures record the route and HTTP status. Message bodies, tool
+output, full local paths, provider error bodies and credentials are excluded.
+
+Open **Server logs** below **Settings** or **Logs** on a failed chat request.
+The dialog starts with the latest 50 matching events for this workspace and
+the server. **Issues only** includes warnings and errors. Search covers the
+most recent 500 events across the server, including IDs. Refresh to see new
+events; expand a row for IDs and the UTC timestamp. **Copy shown** copies
+only the loaded matches as JSON Lines. Detailed task output stays on the
+task's **Execution logs** tab.
 
 ## Web search
 
@@ -374,7 +414,7 @@ Provider keys:
 | `searxng` | none | required |
 
 The tool accepts `query`, `max_results`, `recency`, `include_domains` and
-`exclude_domains`. Configure it in **Web UI → Config → MCP & search**.
+`exclude_domains`. Configure it in **Settings → Web search**.
 
 ## Web fetch
 
@@ -390,7 +430,10 @@ permissions:
 
 ## MCP management
 
-MCP servers can be added in **Web UI → Config → MCP & search**. Environment
+In **Settings → MCP servers**, choose **Local process** for a command and
+environment variables, or **HTTP endpoint** for a URL and headers. Quote
+arguments containing spaces, for example `"C:\Local Tools\run.exe" --stdio`.
+Switching transports removes the previous transport’s fields on save. Environment
 variables in `command`, `environment`, `headers` and `url` are expanded from the
 process environment.
 
@@ -443,15 +486,16 @@ worker checkpoint remains available for retry.
 
 ## Updating configuration at runtime
 
-The web UI **Config** view can:
+The web UI **Settings** view can:
 
-- add/delete providers;
+- add, edit and delete providers;
 - save/clear API keys;
 - fetch remote model lists;
 - add/edit/delete models;
 - edit profiles and worker settings.
 
-Changes are written to the global config and reloaded into idle workspaces.
+Provider credentials and model definitions are global. Profile changes use
+the selected scope. Idle workspaces reload the configuration.
 
 If a workspace has an active agent, Conclave run or queue, the config is saved
 but cannot be applied to that live runtime. The API returns a warning and the UI

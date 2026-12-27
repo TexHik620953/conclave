@@ -242,9 +242,7 @@ export async function compactSession() {
     if (version === runtime.workspaceVersion) store.compacting = false
   }
 }
-export async function openLogs() {
-  try { store.logs = (await api.logs()).logs || []; store.logsOpen = true } catch (e) { toast(e.message, 'error') }
-}
+export function openLogs() { store.logsOpen = true }
 export async function conclaveAction(action) {
   const run = store.conclave?.run
   if (!store.workspace || !run?.id || store.pendingTeamAction) return false
