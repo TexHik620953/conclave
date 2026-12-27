@@ -103,7 +103,7 @@ await runBrowser(async (page, host, project, taskId) => {
   await page.waitForURL(/days=7/)
   await card.locator('.run-usage-head').click()
   await card.getByRole('button', { name: taskId, exact: true }).click()
-  await page.getByRole('heading', { name: 'Metric task' }).waitFor()
+  await page.getByRole('dialog', { name: 'Metric task', exact: true }).waitFor()
   await page.goBack()
   assert.match(await page.getByLabel('Usage period').innerText(), /Last 7 days/)
   const exported = await (await page.request.get(`${host}/api/usage/export?id=${workspace.id}`)).json()
