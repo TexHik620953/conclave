@@ -206,7 +206,7 @@ function onCommand(ev) {
   const text = (ev.detail || '').trim()
   if (text === '/models') openModels()
   else if (text === '/board') store.view = 'board'
-  else if (text === '/usage') {
+  else if (text === '/usages' || text === '/usage') {
     store.usageGroup = 'models'
     store.view = 'usage'
   }

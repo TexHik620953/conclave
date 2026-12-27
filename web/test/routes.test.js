@@ -12,6 +12,7 @@ test('usage grouping survives reload and stays scoped to Usage', () => {
     const url = routePath({ ...usage, usageGroup })
     assert.equal(parse(url).usageGroup, usageGroup)
   }
+  assert.deepEqual(parse('/workspaces/studio/usage?group=runs&days=7'), parse('/workspaces/studio/usages?group=runs&days=7'))
   assert.equal(parse('/workspaces/studio/usage?group=other').usageGroup, 'models')
   assert.equal(routePath({ ...usage, view: 'board', usageGroup: 'runs' }), '/workspaces/studio/board')
 })

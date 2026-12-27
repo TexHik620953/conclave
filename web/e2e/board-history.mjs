@@ -10,11 +10,13 @@ await runBrowser(async (page, host, project, oldId, replacementId, conflictTaskI
   await page.goto(base)
   await page.locator('.board-column.done .task-card').first().waitFor()
   assert.equal(await page.locator('.board-column.done .task-card').count(), 7)
-  assert.match(await page.locator('.board-stats').innerText(), /7 of 8 completed/)
+  assert.match(await page.locator('.filter-chip.done').innerText(), /7/)
   assert.equal(await page.getByRole('button', { name: /^Done/ }).getAttribute('aria-pressed'), 'true')
   await page.locator('.task-card').filter({ hasText: 'Completed task 5' }).waitFor()
-  assert.equal(await page.getByRole('button', { name: 'Start queue (0 ready)' }).count(), 1)
-  assert.match(await page.getByRole('button', { name: 'Start queue (0 ready)' }).getAttribute('title'), /No Ready tasks/)
+  await page.getByRole('button', { name: 'Start queue' }).click()
+  await page.locator('.confirm-dialog').getByText(/No tasks are ready/).waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('.confirm-dialog').waitFor({ state: 'hidden' })
 
   // Cancelled tasks are reachable without knowing their URL.
   await page.getByRole('button', { name: /^Cancelled/ }).click()

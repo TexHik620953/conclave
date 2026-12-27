@@ -21,15 +21,26 @@ name. Pinned projects appear first; pins are stored in the current browser.
 For loaded projects, the counters link directly to pending questions,
 running agents and open tasks.
 
-### Remove workspace from list (legacy name: Forget)
+Inside a project, click its name in the top bar or press `Ctrl+K` (`⌘K` on
+macOS). Type a name, key or path, then use the arrow keys and Enter to
+switch projects. **All workspaces** opens the full list.
+
+### Remove or delete a project
 
 **Remove from list** removes the workspace from the registry and closes its runtime
 instance. It does **not** delete the workspace directory, conversations, tasks
-or `.conclave/` data. Deleting `.conclave/` is always a manual operation.
-See [terminology.md](terminology.md) for the mapping between Web labels and TUI
-commands.
+or `.conclave/` data.
 
-An active workspace cannot be forgotten until its agents and queue stop.
+**Delete project** opens a separate dialog. Check the displayed path:
+
+- **Conclave data only** moves `.conclave/` to the server's Trash, including
+  conversations, tasks, local settings, backups and managed worktrees.
+- **Entire project folder** includes source files, uncommitted changes and
+  Git history. Type the exact project name to confirm. This option is
+  unavailable for the directory hosting the running server.
+
+Both options remove the project from the list on success. Stop active
+agents and the queue first. If Trash is unavailable, the operation fails.
 
 ### Moved or copied workspaces
 
@@ -179,14 +190,16 @@ Columns:
 Backlog · Ready · In Progress · Needs Planning · Review · Blocked · Done
 ```
 
-Card information includes task ID, priority, complexity, labels, worker and
-branch/commit where available.
+**New task** starts in Backlog. Select Ready to let the queue claim it.
+Expand the execution options for priority, complexity, dependencies, write
+scope and acceptance criteria. Cards show the worker, blockers and links to
+attempts or results. Open a task for its full details.
 
-The counters above the board are filters: **Active**, **Needs attention**,
+The counters above the board are filters: **Open**, **Needs attention**,
 **Done** and **Cancelled**. A run filter narrows the board to one Team run or
 manual tasks. Both are stored in the URL (`?filter=…&run=…`) and restored by
 Back and reload. Search narrows the current selection. Tasks waiting only
-on dependencies stay in **Active** and do not inflate **Needs attention**.
+on dependencies stay in **Open** and do not inflate **Needs attention**.
 When active columns are empty, the board opens on the latest results.
 At widths up to 740 CSS pixels, Board opens in **List** view. Switch
 between **Kanban** and **List** from the header. The
@@ -194,8 +207,9 @@ card **Actions** menu offers only transitions returned by the API for the
 current task revision. A stale action receives `409`, refreshes the board and
 shows an explanation.
 
-**Start queue** shows the number of Ready tasks in its label and explains why
-no task can be started when the count is zero.
+The header shows the project queue state and the number of Ready tasks.
+Empty planning, review and blocked columns are hidden. While dragging, the
+filter area offers additional allowed destinations for hidden columns.
 
 ### Task detail
 
@@ -221,7 +235,7 @@ logs use the same dialog behavior.
 ### Dependency blockers
 
 A Ready task whose dependencies are not Done is automatically moved to
-**Blocked**. The task card and detail panel show a clickable **Blocked by** link:
+**Blocked**. Follow **Waiting for** or **Open question** on the card:
 
 - a task link opens that task on the Board;
 - a question link opens the Questions view and expands that question set.
@@ -272,9 +286,12 @@ action for retry.
 
 ### Queue
 
-- **Start queue** starts worker scheduling.
-- **Pause queue** cancels active workers and returns them to Ready.
-- When the active team run is paused, **Start queue** behaves as **Resume run**.
+- **Start queue** schedules eligible tasks across the project. Filters only
+  change what you see. Confirm before starting with hidden Ready tasks, a
+  run filter or an empty queue. An empty queue waits for new Ready tasks.
+- **Pause queue** asks for confirmation if workers are active. It can
+  interrupt their work and return tasks to Ready.
+- **Resume run** continues the paused Team run in the current conversation.
 
 ## Questions
 
@@ -295,22 +312,30 @@ Question sets can be deleted from their card.
 
 ## Usage
 
-Usage can be grouped by:
+Open **Usage** in the sidebar or type `/usage` in the composer. Group by:
 
 - model;
 - session;
 - run → task → attempt.
 
-The address bar preserves the grouping: `/usage` for models,
-`/usage?group=sessions` for sessions and `/usage?group=runs` for runs.
-**Usage by run** in Agents opens that last view.
+The address bar preserves the grouping and period: `/usage` for models,
+`/usage?group=sessions` for sessions and `/usage?group=runs&days=7` for
+runs started in the last seven days. **Usage by run** in Agents opens
+the runs view. Existing `/usages` links and the `/usages` command still work.
+
+Choose all time, the last 24 hours, seven days or 30 days. Models and
+sessions count requests recorded in the period. Runs include all metrics
+for runs started in the period and exclude standalone requests. Search
+filters the rows while the totals and shares retain the full period.
+Total tokens count input and output once; cached and reasoning tokens are
+already included. Click a model's session count to find matching sessions.
 
 Model and session views show input/output tokens, cache/reasoning and request
 counts. **By run** expands each run into tasks and attempts, with calendar time,
 worker sum, union of active intervals, waiting, pause, unclassified time,
 retries, actual model/effort and cached tokens. Missing timings appear as `—`.
 
-`GET /api/usage/export?id=<workspace>` and `conclave metrics export [--db path]
+**Export all runs** includes every period. `GET /api/usage/export?id=<workspace>` and `conclave metrics export [--db path]
 [--out file]` export anonymized metrics without a live model server. IDs are
 hashed; prompts, tool arguments, file contents, keys and absolute paths are not
 included.

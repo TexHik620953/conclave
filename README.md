@@ -290,7 +290,7 @@ Main views:
 | **Team** | Review plans, start or pause workers, preview and apply a completed run |
 | **Board** | Tasks, queue, attempts, logs, comments and result review |
 | **Questions** | Questions grouped by state and author |
-| **Usage** | Tokens by model or session, timings and retries by run, task and attempt |
+| **Usage** | Token shares by period, model and session; timings and retries by run, task and attempt |
 | **Agents** | Live agents, tasks, models, context and token usage |
 
 Open **Settings** from Workspaces for global configuration or from the sidebar

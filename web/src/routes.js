@@ -23,7 +23,7 @@ export function readRoute(url) {
   const params = url.searchParams
   const [, root, id, section, detail] = url.pathname.split('/')
   const team = section === 'team'
-  const view = team ? 'chat' : section === 'settings' ? 'config' : section
+  const view = team ? 'chat' : section === 'settings' ? 'config' : section === 'usages' ? 'usage' : section
   const tab = root === 'settings' ? id : detail
   const item = detail ? decodeSegment(detail) : ''
   return {

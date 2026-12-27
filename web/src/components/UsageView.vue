@@ -100,8 +100,9 @@ function fmtDuration(ms) {
   return `${hours}h ${minutes % 60}m`
 }
 function runLabel(run) {
-  if (run.run_id.startsWith('board_')) return 'Board task ' + run.run_id.slice(6)
-  return titles.value[run.session_id] || run.tasks?.find(t => t.title && t.task_id !== 'coordinator')?.title || 'Team run'
+  const task = run.tasks?.find(t => t.title && t.task_id !== 'coordinator')
+  if (run.run_id.startsWith('board_')) return task ? `${task.task_id} · ${task.title}` : 'Board task ' + run.run_id.slice(6)
+  return titles.value[run.session_id] || task?.title || 'Team run'
 }
 function startTime(run) {
   return run.started_at && !run.started_at.startsWith('0001') ? new Date(run.started_at).toLocaleString() : 'No start recorded'
@@ -208,7 +209,7 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
 <template>
   <section class="usage-shell">
     <header class="usage-heading">
-      <div><h2>{{ tab === 'runs' ? 'Run usage' : 'Workspace usage' }}</h2>
+      <div><h2>{{ tab === 'runs' ? 'Run totals' : 'Project totals' }}</h2>
         <p>{{ tab === 'runs' ? 'Usage for runs started in this period. Standalone requests are excluded.' : 'All recorded requests in this project for the selected period.' }}</p>
       </div>
       <AppSelect v-model="store.usageDays" :options="periods" aria-label="Usage period"/>
@@ -264,7 +265,10 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
         <span class="usage-num" data-label="Input"><b>{{ fmt(r.input_tokens) }}</b><small v-if="r.cached_tokens">{{ fmt(r.cached_tokens) }} cached</small></span>
         <span class="usage-num" data-label="Output"><b>{{ fmt(r.output_tokens) }}</b><small v-if="r.reasoning_tokens">{{ fmt(r.reasoning_tokens) }} reasoning</small></span>
         <span class="usage-num" data-label="Requests"><b>{{ r.requests || 0 }}</b></span>
-        <span class="usage-num" data-label="Sessions"><button class="link-btn" :aria-label="`Find sessions using ${r.model}`" @click="findSessions(r)">{{ r.sessions || 0 }} {{ r.sessions === 1 ? 'session' : 'sessions' }}</button><small v-if="r.tasks">{{ r.tasks }} {{ r.tasks === 1 ? 'task' : 'tasks' }}</small></span>
+        <span class="usage-num" data-label="Sessions">
+          <button class="link-btn" :aria-label="`Find sessions using ${r.model}`" @click="findSessions(r)">{{ r.sessions ? `${r.sessions} ${r.sessions === 1 ? 'session' : 'sessions'}` : 'Queue only' }}</button>
+          <small v-if="r.tasks">{{ r.tasks }} {{ r.tasks === 1 ? 'task' : 'tasks' }}</small>
+        </span>
       </div>
     </div>
 

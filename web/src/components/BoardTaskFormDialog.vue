@@ -5,17 +5,14 @@ import { refreshBoard, readSignal, store, toast } from '../store'
 import AppSelect from './AppSelect.vue'
 import AppDialog from './AppDialog.vue'
 
-const emit = defineEmits(['refresh-detail'])
+const emit = defineEmits(['refresh-detail', 'created'])
+const advanced = ref(false)
 const formOpen = ref(false)
 const editing = ref(null)
 const savingTask = ref(false)
 const formError = ref('')
 const titleInput = ref(null)
 const form = reactive({ title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status: 'backlog', requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
-const taskStatusOptions = [
-  { value: 'backlog', label: 'Backlog — triage later' },
-  { value: 'ready', label: 'Ready — available to AI queue' },
-]
 const taskKindOptions = [
   { value: 'work', label: 'Work — implementation' },
   { value: 'research', label: 'Research — read-only analysis' },
@@ -23,7 +20,9 @@ const taskKindOptions = [
 ]
 function statusLabel(status = '') { return status.replaceAll('_', ' ') }
 
-function openNew(status = 'backlog') {
+function openNew() {
+  const status = 'backlog'
+  advanced.value = false
   if (store.openTaskId) store.openTaskId = ''
   editing.value = null
   formError.value = ''
@@ -45,6 +44,7 @@ async function openEdit(task) {
   }
   if (store.openTaskId) store.openTaskId = ''
   editing.value = source
+  advanced.value = true
   formError.value = ''
   Object.assign(form, {
     title: source.title, description: source.description, context: source.context,
@@ -88,7 +88,7 @@ async function save() {
       : await api.createTask(store.workspace.id, payload)
     formOpen.value = false
     await refreshBoard()
-    emit('refresh-detail')
+    emit(editing.value ? 'refresh-detail' : 'created')
     toast(updated ? (editing.value ? 'Task updated' : 'Task created') : 'Task saved', 'success')
   } catch (e) {
     if (e.status === 409) {
@@ -105,12 +105,10 @@ defineExpose({ openNew, openEdit })
 </script>
 
 <template>
-    <AppDialog :open="formOpen" panel-class="wide task-modal" title-id="task-form-title" initial-focus="#task-title" fallback-focus="#board-title" @close="formOpen = false">
+    <AppDialog :open="formOpen" :panel-class="advanced ? 'wide task-modal' : 'task-modal quick-task'" title-id="task-form-title" initial-focus="#task-title" fallback-focus="#board-title" @close="formOpen = false">
         <header class="modal-head">
           <div>
-            <span class="modal-eyebrow">Board task</span>
             <h3 id="task-form-title">{{ editing ? 'Edit ' + editing.id : 'New task' }}</h3>
-            <p>{{ editing ? 'Update task details and scope.' : 'Create a work item for the board or the AI queue.' }}</p>
           </div>
           <button class="modal-close" aria-label="Close task form" @click="formOpen = false">×</button>
         </header>
@@ -118,7 +116,6 @@ defineExpose({ openNew, openEdit })
         <div class="task-form">
           <div class="form-column">
           <section class="form-section">
-            <h4>Basics</h4>
             <label class="field full">
               <span>Title <em>*</em></span>
               <input id="task-title" ref="titleInput" v-model="form.title" required :class="{ invalid: formError }" :aria-invalid="!!formError" :aria-describedby="formError ? 'task-title-error' : undefined" autofocus placeholder="Short, actionable task title" @input="formError = ''" />
@@ -128,6 +125,15 @@ defineExpose({ openNew, openEdit })
               <span>Description</span>
               <textarea v-model="form.description" rows="3" placeholder="What needs to be done?"></textarea>
             </label>
+            <template v-if="!editing">
+              <fieldset class="initial-status">
+                <legend>Start in</legend>
+                <label><input type="radio" name="initial-status" v-model="form.status" value="backlog"/>Backlog <small>Save for later</small></label>
+                <label><input type="radio" name="initial-status" v-model="form.status" value="ready"/>Ready <small>Allow AI to work on this task</small></label>
+              </fieldset>
+              <button class="link-btn task-options" type="button" :aria-expanded="advanced" @click="advanced = !advanced">{{ advanced ? 'Hide' : 'Show' }} execution, scope and acceptance criteria</button>
+            </template>
+            <template v-if="advanced">
             <label class="field full">
               <span>Background / context</span>
               <textarea v-model="form.context" rows="3" placeholder="Why this task exists, links, relevant files and decisions…"></textarea>
@@ -144,10 +150,11 @@ defineExpose({ openNew, openEdit })
               <span>Verification</span>
               <textarea v-model="form.verification" rows="2" placeholder="Commands or checks, one per line"></textarea>
             </label>
+            </template>
           </section>
           </div>
 
-          <div class="form-column">
+          <div v-if="advanced" class="form-column">
           <section class="form-section">
             <h4>Execution</h4>
             <div class="form-row">
@@ -177,15 +184,11 @@ defineExpose({ openNew, openEdit })
               </label>
             </div>
             <div class="form-row">
-              <div v-if="!editing" class="field">
-                <span>Status</span>
-                <AppSelect v-model="form.status" :options="taskStatusOptions" aria-label="Task status" />
-              </div>
-              <div v-else class="field">
+              <div v-if="editing" class="field">
                 <span>Status</span>
                 <span :class="['status-pill', form.status]">{{ statusLabel(form.status) }}</span>
               </div>
-              <div class="field">
+              <div class="field" :class="{ full: !editing }">
                 <span>Kind</span>
                 <AppSelect v-model="form.kind" :options="taskKindOptions" aria-label="Task kind" />
               </div>
@@ -231,7 +234,7 @@ defineExpose({ openNew, openEdit })
 
         <footer class="modal-footer">
           <span class="form-tip">
-            {{ editing ? 'Status changes use the task actions or drag-and-drop on the board.' : (form.status === 'ready' ? 'Task will be available to the AI queue immediately.' : 'Task will wait in Backlog until moved to Ready.') }}
+            {{ editing ? 'Status changes use the task actions or drag-and-drop on the board.' : form.status === 'ready' ? (store.board.queue?.running ? 'Queue running. Work may start immediately.' : 'Start the queue to begin work.') : 'The queue ignores Backlog tasks.' }}
           </span>
           <div>
             <button class="btn ghost" :disabled="savingTask" @click="formOpen = false">Cancel</button>
@@ -241,3 +244,13 @@ defineExpose({ openNew, openEdit })
     </AppDialog>
 
 </template>
+
+<style scoped>
+.initial-status { padding: 0; margin: 0; border: 0; min-width: 0; }
+.initial-status legend { font: var(--label); margin-bottom: 8px; }
+.initial-status label { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; padding: 10px; border: 1px solid transparent; border-radius: 8px; font: var(--label); cursor: pointer; }
+.initial-status label:has(:checked) { background: var(--panel-2); border-color: var(--border); }
+.initial-status input { accent-color: var(--accent); margin: 0; }
+.initial-status small { font: var(--caption); color: var(--muted); }
+.task-options { text-align: left; font: var(--label); }
+</style>

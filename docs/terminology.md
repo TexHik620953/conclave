@@ -17,6 +17,7 @@ mode names `build` and `conclave`. Each session has a single mode.
 | **Board** | `/board`, `/tasks`, `/newtask` | A task can be in Backlog, Ready, Claimed, In Progress, Review, Done, Blocked, Cancelled or Needs Planning. A completed run may still await Apply. |
 | **Questions** | TUI question dialog, `ask_user` | The user or coordinator answers a question. A task can proceed when all blockers clear. |
 | **Remove from list** | `DELETE /api/workspace?id=…` | Removes the registry entry. The repository, conversations, tasks and `.conclave/` stay on disk. |
+| **Delete project** | `POST /api/workspace/trash` | Move `.conclave/` or the whole project folder to the server's Trash. |
 | **For this project / Global profile** | `/api/config/profile` | Save a project override or edit a shared profile. **Global default profile** independently selects the fallback. |
 | **Usage by run** | `/usage?group=runs` within a workspace | Inspect tasks, attempts, models, timings and retries for a run. |
 

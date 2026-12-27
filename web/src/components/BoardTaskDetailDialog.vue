@@ -108,8 +108,6 @@ async function openOrigin() {
               <button class="task-id copy-task-link" title="Copy task link" aria-label="Copy task link" @click="copyLink(detailTask.id)">
                 {{ detailTask.id }}<Check v-if="copied === detailTask.id"/><Link2 v-else/>
               </button>
-              <span class="chip p" :title="'Priority ' + detailTask.priority">P{{ detailTask.priority }}</span>
-              <span class="chip c" :title="'Complexity ' + detailTask.complexity">C{{ detailTask.complexity }}</span>
               <span :class="['status-pill', detailTask.status]">{{ statusLabel(detailTask.status) }}</span>
               <span v-if="detailTask.kind === 'research'" class="chip research">research</span>
             </div>
@@ -143,6 +141,7 @@ async function openOrigin() {
             <div class="side-block">
               <span class="side-label">Worker</span>
               <b>{{ detailTask.assignee || detailTask.worker_id || 'Unassigned' }}</b>
+              <small>Priority {{ detailTask.priority }} · Complexity {{ detailTask.complexity }}</small>
               <small>Created by {{ detailTask.created_by }}</small>
               <small>Updated {{ formatTime(detailTask.updated_at) }}</small>
               <button v-if="detailTask.attempts" class="link-btn" @click="setTab('logs')">{{ attemptLabel(detailTask.attempts) }} · View logs</button>

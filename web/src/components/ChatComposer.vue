@@ -29,7 +29,7 @@ const showCommands = computed(() => /^\/[a-z]*$/i.test(props.modelValue) && menu
 const commands = computed(() => [
   ['/models', props.team ? 'Open team settings' : 'Choose provider and model', Cpu],
   ['/board', 'Open project board', Kanban],
-  ['/usage', 'Token usage by model', ChartNoAxesColumn],
+  ['/usage', 'Tokens by model, session or run', ChartNoAxesColumn],
   ['/new', props.team ? 'Start a new team session' : 'Start a new chat', Plus],
   ['/compact', 'Compact context', Minimize2],
   ['/help', 'Keyboard shortcuts', CircleHelp],
@@ -72,7 +72,7 @@ watch(menuIndex, scrollCommandIntoView)
 function submit(value) {
   const text = (typeof value === 'string' ? value : props.modelValue).trim()
   if (!text || teamRunning.value || store.busy || store.compacting || props.switching) return
-  if (commands.value.some(([name]) => name === text) && !(props.team && text === '/compact')) {
+  if ((text === '/usages' || commands.value.some(([name]) => name === text)) && !(props.team && text === '/compact')) {
     emit('update:modelValue', '')
     if (text === '/compact') return emit('compact')
     window.dispatchEvent(new CustomEvent('conclave-command', { detail: text }))
