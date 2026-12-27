@@ -107,7 +107,7 @@ const interrupted = computed(() => {
   const last = lastMessage.value
   return !!last && (last.role !== 'assistant' || last.interrupted || !last.content?.trim())
 })
-const plan = computed(() => run.value?.phase === 'awaiting_approval' && conclave.value?.pending_plan)
+const plan = computed(() => run.value?.phase === 'awaiting_approval' ? conclave.value?.pending_plan : null)
 </script>
 
 <template>

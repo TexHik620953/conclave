@@ -5,6 +5,7 @@ let nextDialogId = 0
 
 <script setup>
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { store } from '../store'
 
 const props = defineProps({
   open: Boolean,
@@ -26,12 +27,12 @@ function focusables() {
   const root = panel.value
   if (!root) return []
   return [...root.querySelectorAll(
-    'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    'a[href], summary, button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
   )].filter(el => !el.hasAttribute('hidden') && el.getClientRects().length > 0)
 }
 
 function onKeydown(event) {
-  if (dialogStack[dialogStack.length - 1] !== id) return
+  if (event.defaultPrevented || dialogStack[dialogStack.length - 1] !== id) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -71,14 +72,15 @@ function attach() {
   if (listening) return
   listening = true
   dialogStack.push(id)
-  document.addEventListener('keydown', onKeydown, true)
+  // Nested menus and selects handle Escape before the surrounding dialog.
+  document.addEventListener('keydown', onKeydown)
   syncInert()
 }
 
 function detach() {
   if (!listening) return
   listening = false
-  document.removeEventListener('keydown', onKeydown, true)
+  document.removeEventListener('keydown', onKeydown)
   const index = dialogStack.indexOf(id)
   if (index >= 0) dialogStack.splice(index, 1)
   syncInert()
@@ -100,11 +102,11 @@ watch(() => props.open, async open => {
     if (!root) return
     const target = (props.initialFocus && root.querySelector(props.initialFocus)) || root
     target.focus?.()
-  } else {
+  } else if (listening) {
     detach()
     restoreFocus()
   }
-}, { flush: 'post' })
+}, { flush: 'post', immediate: true })
 
 onBeforeUnmount(detach)
 
@@ -115,7 +117,7 @@ function onBackdrop(event) {
 
 <template>
   <Teleport to="body">
-    <div v-if="open" :class="['modal-backdrop', 'app-dialog-backdrop', backdropClass]" @mousedown.self="onBackdrop">
+    <div v-if="open" :class="['modal-backdrop', 'app-dialog-backdrop', backdropClass]" :data-mode="store.state?.session?.mode" @mousedown.self="onBackdrop">
       <div ref="panel" :class="['modal', panelClass]" role="dialog" aria-modal="true" :aria-labelledby="titleId || undefined" tabindex="-1">
         <slot/>
       </div>

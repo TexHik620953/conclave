@@ -31,6 +31,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibility)
 })
 onBeforeUnmount(() => {
+  requestVersion++
   if (tickTimer) clearInterval(tickTimer)
   poller.stop()
   document.removeEventListener('visibilitychange', onVisibility)
@@ -132,7 +133,10 @@ function openProfile() {
   store.configTab = 'profiles'
   store.view = 'config'
 }
-function openUsage() { store.view = 'usage' }
+function openUsage() {
+  store.usageGroup = 'runs'
+  store.view = 'usage'
+}
 function lastAttemptLabel(a) {
   const model = [a.provider, a.model].filter(Boolean).join('/') || 'unknown model'
   return `${model} on ${a.task_id || 'a task'}${a.attempt_id ? ' · ' + a.attempt_id : ''}`
@@ -143,7 +147,7 @@ const count = computed(() => agents.value.length)
 <template>
   <section class="agents-shell">
     <header class="page-head agents-head">
-      <div><h2>Agents</h2><p>Live model agents in this workspace · {{ count }} running</p></div>
+      <div><h2>Agents</h2><p>{{ count }} running in this workspace</p></div>
       <span :class="['agents-live', { offline: !!error }]"><i></i>{{ error ? 'Reconnecting' : 'Live' }}</span>
     </header>
 
@@ -152,7 +156,7 @@ const count = computed(() => agents.value.length)
       <button class="btn small" :disabled="loading" @click="load">Retry</button>
     </div>
 
-    <div v-if="!loaded && loading" class="agents-empty">
+    <div v-if="!loaded && loading" class="agents-empty" role="status">
       <span class="spinner"></span>
       <b>Loading agents…</b>
     </div>
@@ -188,7 +192,7 @@ const count = computed(() => agents.value.length)
             <div class="agent-context">
               <span class="agent-label">Context</span>
               <span class="ctx-line"><span>{{ tokens(agent.last_context) }} / {{ tokens(agent.context_window) }}</span><em>{{ contextPct(agent) }}%</em></span>
-              <span class="ctx-track"><i :style="{ width: contextPct(agent) + '%' }"></i></span>
+              <span class="ctx-track" role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="contextPct(agent)"><i :style="{ width: contextPct(agent) + '%' }"></i></span>
             </div>
 
             <div class="agent-tokens">

@@ -246,14 +246,23 @@ export async function openLogs() {
   try { store.logs = (await api.logs()).logs || []; store.logsOpen = true } catch (e) { toast(e.message, 'error') }
 }
 export async function conclaveAction(action) {
+  const run = store.conclave?.run
+  if (!store.workspace || !run?.id || store.pendingTeamAction) return false
+  // Team and Board can initiate the same command. A run change invalidates
+  // the token, even if the previous workspace is subsequently reopened.
+  store.pendingTeamAction = { action, runId: run.id }
+  const pending = store.pendingTeamAction
   try {
-    const payload = await api.conclave(store.workspace.id, action, store.conclave?.run?.id)
+    const payload = await api.conclave(store.workspace.id, action, run.id)
+    if (store.pendingTeamAction !== pending) return false
     applyPayload(payload, false)
     const label = { approve: 'Plan approved', pause: 'Run paused', resume: 'Run resumed', cancel: 'Run cancelled', retry_review: 'Review restarted', reverify: 'Verification refreshed' }[action] || 'Team action applied'
     toast(label)
     return true
   } catch (e) {
-    toast(e.message, 'error')
+    if (store.pendingTeamAction === pending) toast(e.message, 'error')
     return false
+  } finally {
+    if (store.pendingTeamAction === pending) store.pendingTeamAction = null
   }
 }

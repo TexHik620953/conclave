@@ -94,7 +94,10 @@ func TestTeamBrowser(t *testing.T) {
 		}
 		run := domain.Run{ID: "run_" + string(phase), SessionID: s.ID, Phase: phase, Goal: "Check the report", CreatedAt: now, UpdatedAt: now}
 		if phase == domain.RunApproval {
-			run.Plan = &domain.Plan{Goal: run.Goal, Tasks: []domain.Task{{ID: "QA", WorkerID: "verifier", Title: "Check output"}}}
+			run.Plan = &domain.Plan{Goal: run.Goal, Tasks: []domain.Task{
+				{ID: "FIX", WorkerID: "coder", Title: "Edit report", WriteScope: []string{"report.go"}},
+				{ID: "QA", WorkerID: "verifier", Title: "Check output", DependsOn: []string{"FIX"}},
+			}}
 		}
 		if phase == domain.RunCompleted {
 			s.ConclaveMessages[1].ToolCalls[0].Name = "finish_run"
@@ -147,6 +150,12 @@ func TestChatBrowser(t *testing.T) {
 		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Answer %d\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", n)
 	}))
 	defer provider.Close()
+	writeBrowserModels(t, provider.URL)
+	runBrowser(t, env, "chat", root)
+}
+
+func writeBrowserModels(t *testing.T, url string) {
+	t.Helper()
 	path := config.GlobalPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
@@ -170,10 +179,16 @@ profiles:
   default:
     agent: {model: fake/model, effort: medium}
     master: {model: fake/model, effort: high}
-`, provider.URL)), 0600); err != nil {
+`, url)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runBrowser(t, env, "chat", root)
+}
+
+func offlineBrowserRoot(t *testing.T) (string, []string) {
+	t.Helper()
+	root, env := browserRoot(t)
+	writeBrowserModels(t, "http://127.0.0.1:1")
+	return root, env
 }
 
 func TestW2Browser(t *testing.T) {
@@ -274,13 +289,15 @@ profiles:
       - id: coder
         model: fake/model
         effort: medium
+        retry_effort: high
         complexity: [1, 2, 3]
         instances: 2
     limits: {max_parallel: 8, max_iterations: 6}
 mcp:
   local:
     type: stdio
-    command: [npx, -y, pkg]
+    enabled: false
+    command: [fixture-mcp, --stdio]
     environment:
       TOKEN: ${SOME_MCP_TOKEN}
 search:
@@ -304,37 +321,8 @@ server:
 }
 
 func TestUsageBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-      second:
-        context: 4096
-        max_output: 512
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Usage Project")
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -349,62 +337,10 @@ profiles:
 			t.Fatal(err)
 		}
 	}
-	u, err := usage.New(st.DB())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, record := range []usage.Record{
-		{SessionID: "", TaskID: "T-9", Provider: "fake", Model: "model", Source: "worker", InputTokens: 100, OutputTokens: 50, Requests: 1, LastContext: 100, ContextWindow: 8192, CreatedAt: base},
-		{SessionID: "ses_beta", Provider: "fake", Model: "model", Source: "chat", InputTokens: 700, OutputTokens: 200, Requests: 2, LastContext: 400, ContextWindow: 8192, CreatedAt: base.Add(time.Hour)},
-		{SessionID: "ses_alpha", Provider: "fake", Model: "second", Source: "chat", InputTokens: 500, OutputTokens: 100, Requests: 1, LastContext: 300, ContextWindow: 4096, CreatedAt: base.Add(90 * time.Minute)},
-		{SessionID: "ses_alpha", TaskID: "CNC-1", Provider: "fake", Model: "model", Source: "chat", InputTokens: 1200, OutputTokens: 300, CachedTokens: 400, ReasoningTokens: 50, Requests: 3, LastContext: 800, ContextWindow: 8192, CreatedAt: base.Add(2 * time.Hour)},
-	} {
-		if err := u.Add(ctx, record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	runBrowser(t, env, "usage", project)
-}
-
-func TestUsageRunsBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	project := filepath.Join(root, "Usage Runs Project")
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	// The same requests feed the model, session and run views.
+	start := base.Add(2 * time.Hour).Truncate(time.Second)
 	if _, err := st.DB().ExecContext(ctx, `INSERT INTO runs(id,session_id,phase,data,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-		"run_browser", "ses_browser", "completed", "{}", base.Format(time.RFC3339Nano), base.Add(60*time.Second).Format(time.RFC3339Nano)); err != nil {
+		"run_browser", "ses_alpha", "completed", "{}", start.Format(time.RFC3339Nano), start.Add(time.Minute).Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	tr, err := tracker.New(st.DB(), project)
@@ -419,60 +355,36 @@ profiles:
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, record := range []usage.Record{
+		{TaskID: "T-9", Provider: "fake", Model: "model", Source: "worker", InputTokens: 100, OutputTokens: 50, Requests: 1, CreatedAt: base},
+		{SessionID: "ses_beta", Provider: "fake", Model: "model", Source: "chat", InputTokens: 700, OutputTokens: 200, Requests: 2, CreatedAt: base.Add(time.Hour)},
+		{SessionID: "ses_alpha", Provider: "fake", Model: "second", Source: "chat", InputTokens: 500, OutputTokens: 100, Requests: 1, CreatedAt: base.Add(90 * time.Minute)},
+		{SessionID: "ses_alpha", Provider: "fake", Model: "model", Source: "chat", InputTokens: 600, OutputTokens: 180, CachedTokens: 350, ReasoningTokens: 50, Requests: 1, LastContext: 800, ContextWindow: 8192, CreatedAt: start},
+		{SessionID: "ses_alpha", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_1", Provider: "fake", Model: "model", Source: "worker", Effort: "medium", StartedAt: start, CreatedAt: start.Add(5 * time.Second), DurationMS: 5000, InputTokens: 400, OutputTokens: 80, CachedTokens: 50, Requests: 1, Outcome: "ok"},
+		{SessionID: "ses_alpha", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_2", Provider: "fake", Model: "model", Source: "worker", Effort: "high", StartedAt: start.Add(10 * time.Second), CreatedAt: start.Add(15 * time.Second), DurationMS: 5000, InputTokens: 200, OutputTokens: 40, Requests: 1, Outcome: "ok", RetryReason: "output_limit"},
+	} {
+		if err := u.Add(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, sp := range []domain.MetricSpan{
-		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_1", AgentID: "board-1", Model: "free/model", Effort: "medium", StartedAt: base, EndedAt: base.Add(10 * time.Second), DurationMS: 10000, Outcome: "review"},
-		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_2", AgentID: "board-1", Model: "free/model", Effort: "high", StartedAt: base.Add(10 * time.Second), EndedAt: base.Add(20 * time.Second), DurationMS: 10000, Outcome: "review", Reason: "output_limit"},
-		{Kind: "interval", Name: "paused", RunID: "run_browser", Reason: "user_pause", StartedAt: base.Add(20 * time.Second), EndedAt: base.Add(40 * time.Second), DurationMS: 20000},
-		{Kind: "interval", Name: "review", RunID: "run_browser", StartedAt: base.Add(40 * time.Second), EndedAt: base.Add(55 * time.Second), DurationMS: 15000, Outcome: "ok"},
+		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_1", AgentID: "board-1", Model: "fake/model", Effort: "medium", StartedAt: start, EndedAt: start.Add(10 * time.Second), DurationMS: 10000, Outcome: "review"},
+		{Kind: "attempt", Name: "worker", RunID: "run_browser", TaskID: task.ID, AttemptID: "att_2", AgentID: "board-1", Model: "fake/model", Effort: "high", StartedAt: start.Add(10 * time.Second), EndedAt: start.Add(20 * time.Second), DurationMS: 10000, Outcome: "review", Reason: "output_limit"},
+		{Kind: "interval", Name: "paused", RunID: "run_browser", Reason: "user_pause", StartedAt: start.Add(20 * time.Second), EndedAt: start.Add(40 * time.Second), DurationMS: 20000},
+		{Kind: "interval", Name: "review", RunID: "run_browser", StartedAt: start.Add(40 * time.Second), EndedAt: start.Add(55 * time.Second), DurationMS: 15000, Outcome: "ok"},
 	} {
 		if err := u.AddSpan(ctx, sp); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := u.Add(ctx, usage.Record{
-		RunID: "run_browser", Pool: "pool-1", SessionID: "ses_browser", TaskID: task.ID, AttemptID: "att_1",
-		Provider: "free", Model: "model", Source: "worker", RequestID: "req_1", Effort: "medium", Profile: "default", ProfileVersion: "pv1",
-		StartedAt: base, CreatedAt: base.Add(5 * time.Second), DurationMS: 5000, InputTokens: 400, OutputTokens: 80, CachedTokens: 50, Requests: 1, Outcome: "ok",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := u.Add(ctx, usage.Record{
-		RunID: "run_browser", Pool: "pool-1", SessionID: "ses_browser", TaskID: task.ID, AttemptID: "att_2",
-		Provider: "free", Model: "model", Source: "worker", RequestID: "req_2", Effort: "high", Profile: "default", ProfileVersion: "pv1",
-		StartedAt: base.Add(10 * time.Second), CreatedAt: base.Add(15 * time.Second), DurationMS: 5000, InputTokens: 200, OutputTokens: 40, Requests: 1, Outcome: "ok", RetryReason: "output_limit",
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runBrowser(t, env, "usage-runs", project)
+	runBrowser(t, env, "usage", project, task.ID)
 }
 
 func TestAgentsBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Agents Project")
 	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
 		t.Fatal(err)
@@ -481,33 +393,8 @@ profiles:
 }
 
 func TestQuestionsBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Questions Project")
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -563,33 +450,8 @@ profiles:
 }
 
 func TestBoardBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Board Project")
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -651,33 +513,8 @@ profiles:
 }
 
 func TestBoardHistoryBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "History Project")
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -804,45 +641,9 @@ func copyBrowserTree(t *testing.T, src, dst string) {
 }
 
 func TestProjectBindingBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	global := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(global, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	root, env := offlineBrowserRoot(t)
 	oldProject := filepath.Join(root, "old", "Moved App")
-	if err := os.MkdirAll(oldProject, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, oldProject, "init", "-q")
-	runGitTest(t, oldProject, "config", "user.email", "test@example.com")
-	runGitTest(t, oldProject, "config", "user.name", "test")
-	runGitTest(t, oldProject, "config", "core.autocrlf", "false")
-	if err := os.WriteFile(filepath.Join(oldProject, "README.md"), []byte("base\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(oldProject, ".gitignore"), []byte(".conclave/\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGitTest(t, oldProject, "add", ".")
-	runGitTest(t, oldProject, "commit", "-qm", "init")
+	initBrowserRepo(t, oldProject)
 	runGitTest(t, oldProject, "remote", "add", "origin", "https://example.com/team/moved.git")
 	a, err := app.New(t.Context(), oldProject, "")
 	if err != nil {
@@ -862,31 +663,8 @@ profiles:
 	runBrowser(t, env, "binding", moved, project.ID, task.ID)
 }
 
-func TestTeamApplyBrowser(t *testing.T) {
-	root, env := browserRoot(t)
-	path := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    api_key: fake
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	project := filepath.Join(root, "Apply Project")
+func initBrowserRepo(t *testing.T, project string) {
+	t.Helper()
 	if err := os.MkdirAll(project, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -902,6 +680,12 @@ profiles:
 	}
 	runGitTest(t, project, "add", ".")
 	runGitTest(t, project, "commit", "-qm", "init")
+}
+
+func TestTeamApplyBrowser(t *testing.T) {
+	root, env := offlineBrowserRoot(t)
+	project := filepath.Join(root, "Apply Project")
+	initBrowserRepo(t, project)
 	branch := strings.TrimSpace(runGitTest(t, project, "rev-parse", "--abbrev-ref", "HEAD"))
 	runGitTest(t, project, "checkout", "-qb", "integration")
 	if err := os.WriteFile(filepath.Join(project, "result.txt"), []byte("applied result\n"), 0o600); err != nil {
@@ -911,9 +695,6 @@ profiles:
 	runGitTest(t, project, "commit", "-qm", "integration result")
 	runGitTest(t, project, "checkout", "-q", branch)
 	ctx := t.Context()
-	if err := os.MkdirAll(filepath.Join(project, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)

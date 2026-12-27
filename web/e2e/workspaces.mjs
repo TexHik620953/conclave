@@ -1,20 +1,10 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
+import { runBrowser } from './browser.mjs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { chromium } from 'playwright-core'
 
-const [host, root, taskId, questionId] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN }
-  : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(6000)
-instrumentPage(page)
-const errors = []
-try {
+await runBrowser(async (page, host, root, taskId, questionId) => {
   let directoryRequests = 0
-  page.on('pageerror', e => errors.push(e.message))
   page.on('request', req => { if (req.url().includes('/api/fs?')) directoryRequests++ })
   const button = name => page.getByRole('button', { name, exact: true })
   const dialog = page.locator('dialog[open]')
@@ -83,7 +73,12 @@ try {
   await home()
   await page.locator('a.board').click()
   await page.waitForURL('**/board')
-  await page.locator('.task-card').first().click()
+  const task = page.locator(`[data-task-id="${taskId}"]`)
+  await task.getByRole('button', { name: 'Open question' }).click()
+  await page.waitForURL('**/questions/' + questionId)
+  await page.goBack()
+  await page.waitForURL('**/board')
+  await task.click()
   await page.waitForURL('**/board/' + taskId)
   const details = page.locator('.task-detail-backdrop')
   await details.waitFor()
@@ -114,8 +109,7 @@ try {
   await page.waitForURL('**/usage')
   await page.locator('.settings-link').click()
   await page.waitForURL('**/settings/profiles')
-  await page.locator('.config-tabs').getByRole('button', { name: 'Profiles', exact: true }).click()
-  await page.waitForURL('**/settings/profiles')
+  await page.getByRole('heading', { name: 'Profiles' }).waitFor()
   await home()
   const first = page.locator('a.project').first()
   await page.waitForFunction(() => document.querySelector('a.project')?.textContent.includes('First Project'))
@@ -135,11 +129,4 @@ try {
   await button('Remove from list').click()
   await page.waitForFunction(() => document.querySelectorAll('a.project').length === 1)
   assert.ok(existsSync(join(root, 'Второй проект', '.conclave')))
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'workspaces', errors)
-  console.error(page.url(), await page.locator('body').innerText().catch(() => ''), e)
-  throw e
-} finally {
-  await browser.close()
-}
+})

@@ -4,6 +4,10 @@ body { background: var(--bg); overflow: hidden; }
 button, input, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; }
 h1,h2,h3,h4,p { margin: 0; }
+h1 { font: var(--display); }
+h2 { font: var(--heading); }
+h3, h4 { font: var(--section); }
+small { font: var(--caption); }
 code, pre, .mono { font-family: "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace; }
 .muted { color: var(--muted); }
 .pad { padding: 22px; }

@@ -2,6 +2,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { readRoute, routePath } from '../routes'
 import { closeWorkspace, openSession, openWorkspace, store, toast } from '../store'
 
+function opensDetail(parent, path) {
+  const list = parent.split('?')[0]
+  return /\/(board|questions)$/.test(list) && path.startsWith(list + '/')
+}
+
 // URL <-> store synchronization: restores workspace/session/view from the
 // address bar and pushes route changes back to history. Route params are kept
 // as plain strings so back/forward can restore filters and open detail views.
@@ -27,9 +32,8 @@ export function useWorkspaceRoute({
     if (path === location.pathname + location.search + location.hash) return
     if (replace) history.replaceState(null, '', path)
     else {
-      const parent = location.pathname
-      const detail = /\/(board|questions)$/.test(parent) && path.startsWith(parent + '/')
-      history.pushState(detail ? { parent } : null, '', path)
+      const parent = location.pathname + location.search
+      history.pushState(opensDetail(parent, path) ? { parent } : null, '', path)
     }
   }
 
@@ -67,6 +71,7 @@ export function useWorkspaceRoute({
       store.openQuestionId = route.question
       store.boardFilter = route.filter
       store.boardRun = route.run
+      store.usageGroup = route.usageGroup
     } catch (e) {
       toast(e.message, 'error')
       closeWorkspace()
@@ -89,7 +94,7 @@ export function useWorkspaceRoute({
     closeMenu()
     closeWorkspaceMenu()
     if (!navigating) {
-      const closing = /\/(board|questions)$/.test(path) && previous.startsWith(path + '/')
+      const closing = opensDetail(path, previous)
       if (closing && history.state?.parent === path) history.back()
       else syncRoute(closing)
     }

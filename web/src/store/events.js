@@ -129,7 +129,11 @@ export function createEventHandler({ scheduleStateRefresh, scheduleBoardRefresh,
         break
       case 'board.changed':
       case 'task.finished':
-        toast(ev.text || 'board updated')
+        // The Board and Team panel already display live task state. One
+        // operation can publish dozens of intermediate board.changed events.
+        if (ev.type === 'task.finished' && store.view !== 'board' && store.state?.session?.mode !== 'conclave') {
+          toast(ev.text || 'Task finished')
+        }
         if (store.view === 'board') scheduleBoardRefresh()
         scheduleStateRefresh()
         break
@@ -148,7 +152,7 @@ export function createEventHandler({ scheduleStateRefresh, scheduleBoardRefresh,
         scheduleStateRefresh()
         break
       case 'plan.ready':
-        toast('Team plan is ready for approval')
+        if (store.view !== 'board' && store.view !== 'chat') toast('Team plan is ready for approval')
         if (store.state) scheduleStateRefresh({ resetChat: true, immediate: true })
         break
       case 'run.phase_changed':

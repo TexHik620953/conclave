@@ -18,10 +18,10 @@ let deleteTimer = null
 let pendingReload = false
 
 const columns = [
-  { key: 'needs_answer', label: 'Needs your answer', hint: 'waiting for you' },
-  { key: 'master_review', label: 'Coordinator deciding', hint: 'AI is handling it' },
-  { key: 'answered_me', label: 'Answered by me', hint: 'resolved' },
-  { key: 'answered_ai', label: 'Answered by AI', hint: 'resolved automatically' },
+  { key: 'needs_answer', label: 'Needs your answer', empty: 'You’re all caught up.' },
+  { key: 'master_review', label: 'Coordinator deciding', empty: 'No pending decisions.' },
+  { key: 'answered_me', label: 'Answered by me', empty: 'No answers yet.' },
+  { key: 'answered_ai', label: 'Answered by AI', empty: 'No automatic answers yet.' },
 ]
 
 let request = 0
@@ -213,7 +213,7 @@ const openCount = computed(() => sets.value.filter(s => columnOf(s) === 'needs_a
 <template>
   <section class="questions-shell">
     <header class="page-head">
-      <div><h2>Questions</h2><p>Questions from background workers and tasks · {{ openCount }} open · {{ total }} total</p></div>
+      <div><h2>Questions</h2><p>{{ openCount }} open · {{ total }} total</p></div>
       <span :class="['agents-live', { offline: !!error }]"><i></i>{{ error ? 'Reconnecting' : 'Live' }}</span>
     </header>
 
@@ -222,27 +222,28 @@ const openCount = computed(() => sets.value.filter(s => columnOf(s) === 'needs_a
       <button class="btn small" :disabled="loading" @click="load()">Retry</button>
     </div>
 
-    <div v-if="!loaded && loading" class="agents-empty">
+    <div v-if="!loaded && loading" class="agents-empty" role="status">
       <span class="spinner"></span>
       <b>Loading questions…</b>
     </div>
 
     <template v-else>
       <div v-if="total" class="questions-board">
-        <section v-for="col in columns" :key="col.key" class="question-column">
+        <section v-for="col in columns" :key="col.key" class="question-column" :aria-label="col.label">
           <header class="question-column-head">
             <span>{{ col.label }}</span>
-            <small>{{ col.hint }}</small>
             <em>{{ setsFor(col.key).length }}</em>
           </header>
           <div class="question-column-body">
-            <article v-for="s in setsFor(col.key)" :key="s.id" :id="`question-${s.id}`" class="question-card" :class="{ open: open === s.id }" :title="s.id">
-              <div class="question-head" role="button" tabindex="0" :aria-expanded="open === s.id" @click="toggleSet(s)" @keydown.enter.self="toggleSet(s)" @keydown.space.self.prevent="toggleSet(s)">
+            <article v-for="s in setsFor(col.key)" :key="s.id" :id="`question-${s.id}`" class="question-card" :class="{ open: open === s.id }">
+              <div class="question-tools">
                 <span class="question-status" :class="s.status">{{ answeredLabel(s) }}</span>
-                <span class="question-title"><b :title="s.title">{{ s.title }}</b><small><template v-if="s.category">{{ s.category }}</template><template v-if="s.task_id"> · task {{ s.task_id }}</template><template v-if="s.created_at"> · {{ when(s.created_at) }}</template></small></span>
-                <button class="question-delete" @click.stop="removeSet(s)">{{ deleteArmed === s.id ? 'Confirm delete' : 'Delete' }}</button>
-                <span class="question-chev"><ChevronRight/></span>
+                <button class="question-delete" :class="{ armed: deleteArmed === s.id }" @click="removeSet(s)">{{ deleteArmed === s.id ? 'Confirm delete' : 'Delete' }}</button>
               </div>
+              <button type="button" class="question-head" :aria-expanded="open === s.id" @click="toggleSet(s)">
+                <span class="question-title"><b>{{ s.title }}</b><small>{{ [s.category, s.task_id, when(s.created_at)].filter(Boolean).join(' · ') }}</small></span>
+                <span class="question-chev"><ChevronRight/></span>
+              </button>
               <div v-if="open === s.id" class="question-body">
                 <div v-if="sourceSession(s) || s.task_id || s.agent_id" class="question-source">
                   <span v-if="sourceSession(s)">{{ modeLabel(sourceMode(s)) }} · {{ titleOf(sourceSession(s)) }}</span>
@@ -271,7 +272,7 @@ const openCount = computed(() => sets.value.filter(s => columnOf(s) === 'needs_a
                         <em v-if="opt.recommended">recommended</em>
                       </label>
                     </div>
-                    <input v-if="q.allow_custom || q.type === 'text'" v-model="answers[q.id].custom_text" class="custom-answer" placeholder="Your answer…" />
+                    <input v-if="q.allow_custom || q.type === 'text'" v-model="answers[q.id].custom_text" class="custom-answer" :aria-label="q.text" placeholder="Your answer…" />
                   </div>
                   <div class="question-submit">
                     <small v-if="missingRequired(s)">Answer required questions to submit.</small>
@@ -280,7 +281,7 @@ const openCount = computed(() => sets.value.filter(s => columnOf(s) === 'needs_a
                 </form>
               </div>
             </article>
-            <div v-if="!setsFor(col.key).length" class="question-column-empty">Nothing here</div>
+            <div v-if="!setsFor(col.key).length" class="question-column-empty">{{ col.empty }}</div>
           </div>
         </section>
       </div>

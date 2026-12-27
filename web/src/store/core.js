@@ -15,6 +15,7 @@ export const store = reactive({
   counters: { board: 0, questions: 0, agents: 0 },
   board: { tasks: [], project: null, queue: { running: false, active: 0 } },
   conclave: null,
+  pendingTeamAction: null,
   reconcile: null,
   view: 'chat',
   configTab: 'profiles',
@@ -40,6 +41,7 @@ export const store = reactive({
   globalDisconnect: null,
   workspaceNames: {},
   usageRevision: 0,
+  usageGroup: 'models',
   questionsRevision: 0,
   resyncRevision: 0,
   transcriptMessages: [],
@@ -260,6 +262,9 @@ export function applyPayload(payload, resetChat = true) {
   store.profileName = payload.profile_name || payload.state?.profile_name || ''
   store.profiles = payload.profiles || []
   store.counters = payload.counters || store.counters
+  if (sessionChanged || store.conclave?.run?.id !== payload.conclave?.run?.id) {
+    store.pendingTeamAction = null
+  }
   store.conclave = payload.conclave || null
   store.reconcile = payload.reconcile || null
   store.pendingQuestion = payload.pending_question || null

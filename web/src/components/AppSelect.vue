@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Check, ChevronDown } from '@lucide/vue'
 
 const props = defineProps({
@@ -24,17 +24,51 @@ const normalizedOptions = computed(() => props.options.map(option => (
 const selected = computed(() => normalizedOptions.value.find(option => option.value === props.modelValue))
 const selectedLabel = computed(() => selected.value?.label ?? (props.placeholder || String(props.modelValue ?? '')))
 
-async function toggle() {
-  if (props.disabled) return
-  if (open.value) { open.value = false; return }
-  open.value = true
-  await nextTick()
-  menu.value?.querySelector('.app-select-option.active, .app-select-option:not(:disabled)')?.focus()
+function toggle() {
+  if (!props.disabled) open.value = !open.value
 }
+// Keep the list inside the dialog's focus order while escaping scrollable
+// panels. Anchor the popup to the available side of the trigger.
+function placeMenu() {
+  const list = menu.value
+  if (!list || !trigger.value) return
+  const rect = trigger.value.getBoundingClientRect()
+  const above = Math.floor(rect.top) - 16
+  const below = innerHeight - Math.ceil(rect.bottom) - 16
+  const up = below < Math.min(list.scrollHeight + 2, 280) && above > below
+  list.style.minWidth = `${Math.min(Math.ceil(rect.width), innerWidth - 24)}px`
+  list.style.maxHeight = `${Math.max(0, Math.min(280, up ? above : below))}px`
+  list.style.left = `${Math.max(12, Math.min(Math.round(rect.left), innerWidth - list.offsetWidth - 12))}px`
+  list.style.top = up ? 'auto' : `${Math.ceil(rect.bottom) + 4}px`
+  list.style.bottom = up ? `${innerHeight - Math.floor(rect.top) + 4}px` : 'auto'
+}
+watch(open, (shown, _, onCleanup) => {
+  if (!shown || !menu.value) return
+  const list = menu.value
+  list.showPopover?.()
+  placeMenu()
+  const current = list.querySelector('.app-select-option.active:not(:disabled)') || menuItems()[0]
+  current?.focus({ preventScroll: true })
+  if (current) list.scrollTop = current.offsetTop - Math.floor((list.clientHeight - current.offsetHeight) / 2)
+  // A scroll that revealed the trigger can be delivered after the click.
+  // Only dismiss when scrolling actually moves the anchor.
+  const anchor = trigger.value.getBoundingClientRect()
+  const onScroll = e => {
+    if (e.target === list || !trigger.value) return
+    const rect = trigger.value.getBoundingClientRect()
+    if (rect.top !== anchor.top || rect.left !== anchor.left) close(true)
+  }
+  window.addEventListener('resize', placeMenu)
+  document.addEventListener('scroll', onScroll, true)
+  onCleanup(() => {
+    window.removeEventListener('resize', placeMenu)
+    document.removeEventListener('scroll', onScroll, true)
+  })
+}, { flush: 'post' })
 function close(restore = false) {
   if (!open.value) return
   open.value = false
-  if (restore) nextTick(() => trigger.value?.focus())
+  if (restore) nextTick(() => trigger.value?.focus({ preventScroll: true }))
 }
 function choose(value) {
   close()
@@ -88,8 +122,8 @@ function onTriggerKeydown(event) {
       <span class="app-select-value">{{ selectedLabel }}</span>
       <ChevronDown class="app-select-chevron"/>
     </button>
-    <div v-if="open" ref="menu" class="app-select-menu" role="listbox" :aria-label="ariaLabel || undefined">
-      <button v-for="option in normalizedOptions" :key="String(option.value)" type="button" role="option"
+    <div v-if="open" ref="menu" class="app-select-menu" popover="manual" role="listbox" :aria-label="ariaLabel || undefined">
+      <button v-for="option in normalizedOptions" :key="String(option.value)" type="button" role="option" tabindex="-1"
         :class="['app-select-option', { active: option.value === modelValue }]"
         :aria-selected="option.value === modelValue" :disabled="option.disabled" @click="choose(option.value)">
         <span>{{ option.label }}</span>

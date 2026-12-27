@@ -1,15 +1,5 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
-
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
+import { runBrowser, openWorkspace } from './browser.mjs'
 
 const fixtureAgents = [
   {
@@ -30,15 +20,13 @@ const fixtureLastAttempt = {
   source: 'worker', input_tokens: 1200, output_tokens: 300, cached_tokens: 100, requests: 3, duration_ms: 4200,
   created_at: new Date().toISOString(),
 }
-let currentAgents = fixtureAgents
-await page.route('**/api/agents**', route => route.fulfill({
-  json: { agents: currentAgents, last_attempt: currentAgents.length ? null : fixtureLastAttempt },
-}))
 
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project) => {
+  let currentAgents = fixtureAgents
+  await page.route('**/api/agents**', route => route.fulfill({
+    json: { agents: currentAgents, last_attempt: currentAgents.length ? null : fixtureLastAttempt },
+  }))
+  const { workspace } = await openWorkspace(page, host, project)
   await page.goto(`${host}/workspaces/${workspace.slug}/agents`)
   await page.locator('.agent-row').first().waitFor()
 
@@ -50,30 +38,22 @@ try {
   const chat = cards.nth(0)
   const chatText = await chat.innerText()
   assert.match(chatText, /Chat agent/)
-  assert.match(chatText, /main/)
-  assert.match(chatText, /Workspace chat/)
   assert.match(chatText, /qwen3\.5:9b/)
-  assert.match(chatText, /ollama/)
   assert.match(chatText, /800 \/ 8\.2k/)
   assert.match(chatText, /10%/)
-  assert.match(chatText, /1\.2k in/)
-  assert.match(chatText, /300 out/)
   assert.match(chatText, /400 cached · 50 reasoning/)
-  assert.match(chatText, /2 requests/)
   assert.match(chatText, /Streaming/)
 
   const worker = cards.nth(1)
   const workerText = await worker.innerText()
   assert.match(workerText, /coder/)
-  assert.match(workerText, /WORKER/)
+  assert.equal(await worker.locator('.agent-kind').textContent(), 'Worker')
   assert.match(workerText, /CNC-1/)
-  assert.match(workerText, /Fix usage card/)
   assert.match(workerText, /deepseek\/deepseek-chat/)
-  assert.match(workerText, /openrouter/)
   assert.match(workerText, /Tool · shell/)
   assert.match(workerText, /\d+m \d+s/)
 
-  for (const width of [1280, 800, 390]) {
+  for (const width of [1280, 800, 320]) {
     await page.setViewportSize({ width, height: 820 })
     const overflow = await page.locator('.agents-shell').evaluate(el => el.scrollWidth - el.clientWidth)
     assert.ok(overflow <= 1, `agents overflow ${overflow}px at ${width}px`)
@@ -91,7 +71,8 @@ try {
   assert.match(await last.innerText(), /fake\/model/)
   assert.match(await last.innerText(), /1\.2k in/)
   await last.getByRole('button', { name: 'Usage by run', exact: true }).click()
-  await page.waitForURL('**/usage')
+  await page.waitForURL('**/usage?group=runs')
+  await page.getByRole('tab', { name: 'By run', selected: true }).waitFor()
 
   currentAgents = fixtureAgents
   await page.goto(`${host}/workspaces/${workspace.slug}/agents`)
@@ -100,11 +81,4 @@ try {
   await page.locator('.agent-row').first().waitFor()
   await page.locator('.agent-row').first().getByRole('button', { name: 'Profile', exact: true }).click()
   await page.waitForURL('**/settings/profiles')
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'agents', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

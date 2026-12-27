@@ -1,20 +1,8 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 
-const [host, project, projectId, taskId] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const opened = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(opened.ok(), await opened.text())
-  const payload = await opened.json()
+await runBrowser(async (page, host, project, projectId, taskId) => {
+  const payload = await openWorkspace(page, host, project)
   const workspace = payload.workspace
   assert.equal(workspace.project_binding.status, 'needs_binding')
   assert.equal(workspace.project.id, '')
@@ -52,11 +40,4 @@ try {
   await page.reload()
   await page.locator(`.task-card[data-task-id="${taskId}"]`).waitFor()
   assert.equal(await page.locator('.project-binding-banner').count(), 0)
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'binding', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

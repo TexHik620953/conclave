@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import { MessageSquare, MoreHorizontal, TriangleAlert } from '@lucide/vue'
 import { highlight } from '../highlight'
 import { openSession, store } from '../store'
@@ -9,18 +9,29 @@ import { detectLanguage, groupLogs } from '../boardLogs'
 import AppSelect from './AppSelect.vue'
 import AppDialog from './AppDialog.vue'
 
+const MarkdownMessage = defineAsyncComponent(() => import('./MarkdownMessage.vue'))
 const props = defineProps({
   detail: { type: Object, default: null },
   detailTab: { type: String, default: 'overview' },
   selectedAttempt: { type: String, default: '' },
   logs: { type: Array, default: () => [] },
+  liveLogs: Boolean,
   comment: { type: String, default: '' },
   commentBusy: Boolean,
   detailMoreOpen: Boolean,
 })
-const emit = defineEmits(['close', 'tab', 'update:selectedAttempt', 'update:comment', 'update:detailMoreOpen', 'comment', 'move', 'edit', 'blocker', 'related', 'delete', 'attempt-change'])
+const emit = defineEmits(['close', 'tab', 'update:selectedAttempt', 'update:comment', 'update:detailMoreOpen', 'comment', 'move', 'edit', 'blocker', 'related', 'delete'])
 
 const detailTask = computed(() => props.detail?.task)
+const moreButton = ref(null)
+const detailBody = ref(null)
+function dismissMenu(event) {
+  if (!props.detailMoreOpen) return
+  event.preventDefault()
+  event.stopPropagation()
+  emit('update:detailMoreOpen', false)
+  moreButton.value?.focus()
+}
 const selectedAttemptValue = computed({ get: () => props.selectedAttempt, set: value => emit('update:selectedAttempt', value) })
 const commentValue = computed({ get: () => props.comment, set: value => emit('update:comment', value) })
 const attemptOptions = computed(() => (props.detail?.attempts || []).map(a => ({
@@ -58,7 +69,11 @@ const replacedByTasks = computed(() => {
 })
 const groupedLogs = computed(() => groupLogs(props.logs))
 
-function setTab(tab) { emit('tab', tab) }
+function setTab(tab) {
+  detailBody.value?.scrollTo(0, 0)
+  detailBody.value?.querySelector('.task-main')?.scrollTo(0, 0)
+  emit('tab', tab)
+}
 function move(task, target) { emit('move', task, target) }
 function openBlocker(blocker) { emit('blocker', blocker) }
 function openRelatedTask(taskId) { if (taskId) emit('related', taskId) }
@@ -90,8 +105,8 @@ async function openOrigin() {
             </p>
           </div>
           <div class="task-detail-tools">
-            <div class="task-more">
-              <button type="button" class="icon-btn more-btn" aria-label="More task actions" aria-haspopup="menu" :aria-expanded="detailMoreOpen" @click="emit('update:detailMoreOpen', !detailMoreOpen)"><MoreHorizontal/></button>
+            <div class="task-more" @keydown.esc="dismissMenu" @focusout="!$event.currentTarget.contains($event.relatedTarget) && emit('update:detailMoreOpen', false)">
+              <button ref="moreButton" type="button" class="icon-btn more-btn" aria-label="More task actions" aria-haspopup="menu" :aria-expanded="detailMoreOpen" @click="emit('update:detailMoreOpen', !detailMoreOpen)"><MoreHorizontal/></button>
               <div v-if="detailMoreOpen" class="task-more-menu" role="menu" aria-label="Task actions">
                 <button type="button" role="menuitem" :disabled="isActiveStatus" :title="isActiveStatus ? 'Pause or stop running work before deleting' : ''" @click="emit('delete')">Delete task</button>
               </div>
@@ -103,20 +118,12 @@ async function openOrigin() {
         <div class="task-detail-tabs" role="tablist" aria-label="Task details">
           <button role="tab" :aria-selected="detailTab === 'overview'" :class="{ active: detailTab === 'overview' }" @click="setTab('overview')">Overview</button>
           <button role="tab" :aria-selected="detailTab === 'result'" :class="{ active: detailTab === 'result' }" @click="setTab('result')">Result <span v-if="results.length">{{ results.length }}</span></button>
-          <button role="tab" :aria-selected="detailTab === 'logs'" :class="{ active: detailTab === 'logs' }" @click="setTab('logs')">Execution logs <span v-if="detail.attempts?.length">{{ detail.attempts.length }}</span></button>
-          <button role="tab" :aria-selected="detailTab === 'comments'" :class="{ active: detailTab === 'comments' }" @click="setTab('comments')">Comments & activity <span v-if="detail.comments?.length">{{ detail.comments.length }}</span></button>
+          <button role="tab" aria-label="Execution logs" :aria-selected="detailTab === 'logs'" :class="{ active: detailTab === 'logs' }" @click="setTab('logs')"><span class="tab-long">Execution logs</span><span class="tab-short">Logs</span> <span v-if="detail.attempts?.length">{{ detail.attempts.length }}</span></button>
+          <button role="tab" aria-label="Comments & activity" :aria-selected="detailTab === 'comments'" :class="{ active: detailTab === 'comments' }" @click="setTab('comments')">Comments<span class="tab-long"> &amp; activity</span> <span v-if="detail.comments?.length">{{ detail.comments.length }}</span></button>
         </div>
 
-        <div class="task-detail-body">
+        <div :key="detailTask.id" class="task-detail-body" ref="detailBody">
           <aside class="task-side">
-            <div class="side-block">
-              <span class="side-label">Status</span>
-              <span :class="['status-pill', detailTask.status]">{{ statusLabel(detailTask.status) }}</span>
-            </div>
-            <div class="side-block">
-              <span class="side-label">Priority / Complexity</span>
-              <div class="side-chips"><span class="chip p" :title="'Priority ' + detailTask.priority">P{{ detailTask.priority }}</span><span class="chip c" :title="'Complexity ' + detailTask.complexity">C{{ detailTask.complexity }}</span></div>
-            </div>
             <div class="side-block">
               <span class="side-label">Worker</span>
               <b>{{ detailTask.assignee || 'Unassigned' }}</b>
@@ -169,12 +176,12 @@ async function openOrigin() {
 
           <main class="task-main">
             <div v-if="detailTab === 'overview'" class="overview-pane">
-              <div class="detail-outcome" aria-label="Task result summary">
+              <div v-if="latestResult || detailTask.commit || detailTask.verify_status || detailTask.verify_output" class="detail-outcome" aria-label="Task result summary">
                 <div class="outcome-cell"><span>Outcome</span><b :class="['result-verdict', latestResult?.verdict || detailTask.status]">{{ latestResult ? latestResult.verdict : statusLabel(detailTask.status) }}</b></div>
                 <div class="outcome-cell"><span>Attempts</span><b>{{ attemptLabel(detailTask.attempts) }}</b></div>
                 <div class="outcome-cell"><span>Verification</span><b :class="['verify-state', detailTask.verify_status || 'none']">{{ detailTask.verify_status || 'not recorded' }}</b></div>
                 <div class="outcome-cell"><span>Result</span><button v-if="detailTask.commit || results.length" type="button" class="link-btn" @click="setTab('result')">{{ detailTask.commit ? detailTask.commit.slice(0, 8) + ' · View result' : 'View result' }}</button><b v-else>Not recorded</b></div>
-                <p v-if="latestResult?.content" class="outcome-text">{{ latestResult.content.slice(0, 420) }}</p>
+                <MarkdownMessage v-if="latestResult?.content" task class="outcome-text" :text="latestResult.content.slice(0, 420)"/>
                 <pre v-if="detailTask.verify_output" class="verify-preview">{{ detailTask.verify_output.slice(0, 400) }}</pre>
               </div>
               <div v-if="detailTask.failure_reason" class="task-alert">
@@ -245,7 +252,7 @@ async function openOrigin() {
                     <span :class="['result-verdict', r.verdict]">{{ r.verdict }}</span>
                     <time>{{ formatTime(r.created_at) }}</time>
                   </header>
-                  <pre>{{ r.content }}</pre>
+                  <MarkdownMessage task :text="r.content"/>
                   <div v-if="r.feedback" :class="['result-feedback', r.verdict]">
                     <b>Review feedback</b>
                     <p>{{ r.feedback }}</p>
@@ -257,9 +264,10 @@ async function openOrigin() {
 
             <div v-else-if="detailTab === 'logs'" class="logs-pane">
               <div class="log-toolbar">
-                <AppSelect v-model="selectedAttemptValue" :options="attemptOptions" aria-label="Execution attempt" @change="emit('attempt-change')" />
-                <span class="log-count">{{ logs.length }} entries</span>
-                <span class="log-live"><i></i>Live</span>
+                <AppSelect v-if="attemptOptions.length" v-model="selectedAttemptValue" :options="attemptOptions" aria-label="Execution attempt" />
+                <span class="log-count">{{ logs.length }} {{ logs.length === 1 ? 'entry' : 'entries' }}</span>
+                <span v-if="liveLogs" class="log-live"><i></i>Live</span>
+                <span v-else-if="attemptOptions.length" class="log-recorded">Recorded</span>
               </div>
               <div v-if="!detail.attempts?.length" class="empty-log">No attempts yet. Start the queue to see execution logs.</div>
               <div v-else-if="!logs.length" class="empty-log">No log entries yet.</div>
@@ -270,7 +278,7 @@ async function openOrigin() {
                       <span class="log-dot"></span>
                       <b>{{ g.name }}</b>
                       <code v-if="g.args" :title="g.args">{{ g.args }}</code>
-                      <span class="log-tool-status">{{ g.result ? (g.result.level === 'error' ? 'failed' : 'done') : 'running' }}</span>
+                      <span class="log-tool-status">{{ g.result ? (g.result.level === 'error' ? 'Failed' : 'Done') : 'Called' }}</span>
                       <span class="log-tool-time">{{ formatClock(g.call.created_at) }}</span>
                     </div>
                     <div v-if="g.result" class="log-tool-result">
@@ -291,12 +299,12 @@ async function openOrigin() {
                 <div class="comments">
                   <div v-for="c in detail.comments || []" :key="c.id" class="comment">
                     <div class="comment-head"><b>{{ c.author }}</b><time>{{ formatTime(c.created_at) }}</time></div>
-                    <p>{{ c.body }}</p>
+                    <MarkdownMessage task :text="c.body"/>
                   </div>
                   <div v-if="!detail.comments?.length" class="muted">No comments yet.</div>
                 </div>
                 <div class="comment-box">
-                  <textarea v-model="commentValue" rows="2" placeholder="Write a comment…"></textarea>
+                  <textarea v-model="commentValue" aria-label="Comment" rows="2" placeholder="Write a comment…"></textarea>
                   <button class="btn" :disabled="commentBusy || !comment.trim()" @click="emit('comment')">{{ commentBusy ? 'Sending…' : 'Comment' }}</button>
                 </div>
               </section>

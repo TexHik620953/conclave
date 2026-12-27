@@ -1,22 +1,32 @@
-import { test } from 'node:test'
+import { afterEach, beforeEach, test } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { api } from '../src/api.js'
-import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, handleEvent, loadOlderTranscript, newSession, openSession, refreshBoard, refreshState, refreshTranscript, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
+import { useGlobalEvents } from '../src/composables/useGlobalEvents.js'
+import { answerQuestion, applyPayload, chatDrafts, closeWorkspace, conclaveAction, handleEvent, loadOlderTranscript, newSession, openSession, refreshBoard, refreshState, refreshTranscript, regenerate, revertTo, sendMessage, sendToTeam, store } from '../src/store.js'
 
-test('API commands carry one-time operation ids and session versions', async () => {
+const workspace = { id: 'ws_1' }
+beforeEach(t => {
+  // Keep the notification and refresh timers local to each test.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  store.workspace = workspace
+})
+afterEach(() => {
+  closeWorkspace()
+  store.toasts = []
+  chatDrafts.clear()
+})
+
+test('API commands carry one-time operation ids and session versions', async t => {
   const seen = []
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async (url, options = {}) => {
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     seen.push({ url, body: options.body ? JSON.parse(options.body) : null })
-    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  }
-  try {
-    await api.setModel('ws_1', 'fake/model', { id: 'ses_1', mode: 'build', session_version: 'v1' })
-    await api.send('ws_1', 'hello', { id: 'ses_1', mode: 'build', session_version: 'v1' })
-    await api.deleteTask('ws_1', 'T-1')
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+    return Response.json({ ok: true })
+  })
+  const session = { id: 'ses_1', mode: 'build', session_version: 'v1' }
+  await api.setModel(workspace.id, 'fake/model', session)
+  await api.send(workspace.id, 'hello', session)
+  await api.deleteTask(workspace.id, 'T-1')
   assert.ok(seen[0].body.operation_id)
   assert.equal(seen[0].body.session_version, 'v1')
   assert.equal(seen[0].body.model, 'fake/model')
@@ -25,9 +35,59 @@ test('API commands carry one-time operation ids and session versions', async () 
   assert.match(seen[2].url, /operation_id=/)
 })
 
-const workspace = { id: 'ws_1' }
-test('a rejected retry restores the previous response even when refresh fails', async t => {
+test('other workspaces refresh counts without a notification for every board change', () => {
+  let reloads = 0
+  const { handleGlobalEvent } = useGlobalEvents({
+    globalConfigOpen: { value: false },
+    isNavigating: () => false,
+    scheduleRecentReload: () => { reloads++ },
+  })
+  handleGlobalEvent({ workspace_id: 'ws_2', type: 'board.changed' })
+  assert.equal(reloads, 1)
+  assert.equal(store.toasts.length, 0)
+  handleGlobalEvent({ workspace_id: 'ws_2', type: 'task.finished', text: 'Task accepted' })
+  assert.deepEqual(store.toasts.map(t => t.message), ['Task accepted'])
+})
+
+test('Team and Board share an action lock and ignore replies for another run', async t => {
+  const team = id => ({ ...payload('conclave'), conclave: { run: { id } } })
+  applyPayload(team('first'))
+  const replies = []
+  t.mock.method(api, 'conclave', (id, action, run) => new Promise(resolve => {
+    replies.push(() => resolve(team(run)))
+  }))
+  const first = conclaveAction('approve')
+  const duplicate = conclaveAction('approve')
+  assert.equal(replies.length, 1)
+  assert.equal(await duplicate, false)
+  applyPayload(team('next'))
+  const next = conclaveAction('resume')
+  assert.equal(replies.length, 2)
+  replies[0]()
+  assert.equal(await first, false)
+  assert.equal(store.conclave.run.id, 'next')
+  assert.equal(await conclaveAction('cancel'), false)
+  replies[1]()
+  assert.equal(await next, true)
+  assert.ok(!store.pendingTeamAction)
+})
+
+test('closing a workspace invalidates a delayed Team command even after reopening it', async t => {
+  const team = { ...payload('conclave'), conclave: { run: { id: 'run' } } }
+  applyPayload(team)
+  let release
+  t.mock.method(api, 'conclave', () => new Promise(resolve => { release = resolve }))
+  const request = conclaveAction('pause')
+  closeWorkspace()
   store.workspace = workspace
+  applyPayload(team)
+  release({ ...team, state: { ...team.state, busy: true } })
+  assert.equal(await request, false)
+  assert.equal(store.busy, false)
+  assert.ok(!store.pendingTeamAction)
+})
+
+test('a rejected retry restores the previous response even when refresh fails', async t => {
   const saved = payload('build')
   saved.state.session.messages.push({role: 'assistant', content: 'original', id: 'm2'})
   applyPayload(saved)
@@ -37,11 +97,9 @@ test('a rejected retry restores the previous response even when refresh fails', 
   assert.equal(store.busy, false)
   assert.equal(store.lastError, 'rejected')
   assert.equal(store.chat.at(-1).content, 'original')
-  closeWorkspace()
 })
 
 test('an earlier state refresh cannot unlock a pending send', async t => {
-  store.workspace = workspace
   applyPayload(payload('build'))
   t.mock.method(api, 'state', async () => payload('build'))
   t.mock.method(api, 'send', async () => {})
@@ -50,20 +108,16 @@ test('an earlier state refresh cannot unlock a pending send', async t => {
   await refresh
   assert.equal(store.busy, true)
   assert.equal(store.chat.at(-1).content, 'in flight')
-  closeWorkspace()
 })
 
 test('an idle refresh picks up a newer answer in the same session', () => {
-  store.workspace = workspace
   applyPayload(payload('build'))
   const saved = payload('build')
   saved.state.session.messages.push({role:'assistant', content:'recovered', id:'m2'})
   applyPayload(saved, false)
   assert.equal(store.chat.at(-1).content, 'recovered')
-  closeWorkspace()
 })
 test('Send to Team stages an editable draft with a link back and no model call', async t => {
-  store.workspace = workspace
   applyPayload(payload('build'))
   const key = 'ws_1:ses_team:conclave'
   t.mock.method(api, 'newSession', async (id, mode, source) => {
@@ -83,8 +137,6 @@ test('Send to Team stages an editable draft with a link back and no model call',
   assert.equal(send.mock.callCount(), 0)
   assert.equal(await openSession(store.state.session.source_session_id, 'build'), true)
   assert.equal(store.chat[0].content, 'build')
-  chatDrafts.delete(key)
-  closeWorkspace()
 })
 function payload(mode) {
   return { workspace, state: { session: {
@@ -95,16 +147,13 @@ function payload(mode) {
 }
 
 test('changing modes replaces the transcript even on a partial update', () => {
-  store.workspace = workspace
   applyPayload(payload('build'))
   assert.equal(store.chat[0].content, 'build')
   applyPayload(payload('conclave'), false)
   assert.equal(store.chat[0].content, 'team')
-  closeWorkspace()
 })
 
 test('late responses cannot reopen a closed workspace or replace its board', async t => {
-  store.workspace = workspace
   t.mock.method(api, 'state', async () => payload('build'))
   t.mock.method(api, 'board', async () => ({ tasks: [{ id: 'old' }] }))
   const pending = [refreshBoard(), refreshState(true)]
@@ -115,24 +164,19 @@ test('late responses cannot reopen a closed workspace or replace its board', asy
 })
 
 test('revert removes the prompt, returns its text and does not regenerate', async t => {
-  store.workspace = workspace
   applyPayload(payload('build'))
   let reverted = null
   let regenerated = false
   t.mock.method(api, 'revert', async (id, index) => { reverted = { id, index }; return payload('build') })
   t.mock.method(api, 'regenerate', async () => { regenerated = true })
   const key = 'ws_1:ses_1:build'
-  chatDrafts.delete(key)
   assert.equal(await revertTo(0, 'prompt text'), true)
   assert.deepEqual(reverted, { id: 'ws_1', index: 0 })
   assert.equal(regenerated, false)
   assert.equal(chatDrafts.get(key), 'prompt text')
-  chatDrafts.delete(key)
-  closeWorkspace()
 })
 
 test('new chat on an empty draft is a client-side no-op', async t => {
-  store.workspace = workspace
   const draft = payload('build')
   draft.state.session = { id: 'ses_draft', mode: 'build', title: 'New session', messages: [], conclave_messages: [] }
   draft.sessions = []
@@ -145,15 +189,13 @@ test('new chat on an empty draft is a client-side no-op', async t => {
     await newSession()
   } finally {
     delete globalThis.window
-    closeWorkspace()
   }
   assert.equal(called, false)
   assert.equal(focused, 1)
-  assert.equal(store.state, null)
+  assert.equal(store.state.session.id, 'ses_draft')
 })
 
 test('inline question answers are sent and cleared from server state', async t => {
-  store.workspace = workspace
   const withQuestion = payload('build')
   withQuestion.pending_question = { id: 'q1', title: 'Fruit?', questions: [{ id: 'q1', text: 'Fruit?', type: 'single' }] }
   applyPayload(withQuestion, true)
@@ -165,7 +207,6 @@ test('inline question answers are sent and cleared from server state', async t =
   assert.equal(await answerQuestion('q1', answers), true)
   assert.deepEqual(sent, { id: 'ws_1', setId: 'q1', answers })
   assert.equal(store.pendingQuestion, null)
-  closeWorkspace()
 })
 
 function transcriptState() {
@@ -176,7 +217,6 @@ function transcriptState() {
 }
 
 test('transcript pages use stable global indices and preserve earlier messages', async t => {
-  store.workspace = workspace
   applyPayload(transcriptState(), true)
   const pages = {
     '': {
@@ -199,62 +239,32 @@ test('transcript pages use stable global indices and preserve earlier messages',
   assert.equal(store.transcriptHasOlder, false)
   assert.deepEqual(store.chat.map(m => m.content), ['zero', 'one', 'two', 'three'])
   assert.deepEqual(store.chat.map(m => m.messageIndex), [0, 1, 2, 3])
-  closeWorkspace()
 })
 
-test('50 events in 100ms coalesce to at most one background read and one pending read', async t => {
-  store.workspace = workspace
+test('Board changes coalesce into one read and one follow-up during a slow request', async t => {
   store.view = 'board'
-  applyPayload({ workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }, true)
-  const calls = { state: 0, board: 0 }
-  t.mock.method(api, 'state', async () => {
-    calls.state++
-    await new Promise(resolve => setTimeout(resolve, 30))
-    return { workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }
-  })
-  t.mock.method(api, 'board', async () => {
-    calls.board++
-    await new Promise(resolve => setTimeout(resolve, 30))
-    return { tasks: [] }
-  })
+  applyPayload(payload('build'))
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const state = t.mock.method(api, 'state', async () => { await gate; return payload('build') })
+  const board = t.mock.method(api, 'board', async () => { await gate; return { tasks: [] } })
+  const calls = () => [state.mock.callCount(), board.mock.callCount()]
   for (let i = 0; i < 50; i++) handleEvent({ type: 'board.changed', seq: i + 1, text: 'task updated' })
-  await new Promise(resolve => setTimeout(resolve, 240))
-  assert.equal(calls.state, 1)
-  assert.equal(calls.board, 1)
-  // A trigger during the in-flight read schedules exactly one deferred read.
-  let releaseState
-  let releaseBoard
-  const baseState = api.state
-  const baseBoard = api.board
-  t.mock.method(api, 'state', async () => {
-    calls.state++
-    if (calls.state === 2) await new Promise(resolve => { releaseState = resolve })
-    return { workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }
-  })
-  t.mock.method(api, 'board', async () => {
-    calls.board++
-    if (calls.board === 2) await new Promise(resolve => { releaseBoard = resolve })
-    return { tasks: [] }
-  })
+  assert.equal(store.toasts.length, 0)
+  t.mock.timers.tick(150)
+  await setImmediate()
+  assert.deepEqual(calls(), [1, 1])
   handleEvent({ type: 'queue.changed', seq: 51 })
-  await new Promise(resolve => setTimeout(resolve, 170))
   handleEvent({ type: 'queue.changed', seq: 52 })
-  handleEvent({ type: 'queue.changed', seq: 53 })
-  await new Promise(resolve => setTimeout(resolve, 40))
-  assert.equal(calls.state, 2)
-  assert.equal(calls.board, 2)
-  releaseState()
-  releaseBoard()
-  await new Promise(resolve => setTimeout(resolve, 80))
-  assert.equal(calls.state, 3)
-  assert.equal(calls.board, 3)
-  void baseState
-  void baseBoard
-  closeWorkspace()
+  t.mock.timers.tick(150)
+  await setImmediate()
+  assert.deepEqual(calls(), [1, 1])
+  release()
+  await setImmediate()
+  assert.deepEqual(calls(), [2, 2])
 })
 
 test('a background read failure marks the resource stale and retry clears it', async t => {
-  store.workspace = workspace
   store.view = 'board'
   applyPayload({ workspace, state: { session: { id: 'ses_1', mode: 'build', message_count: 0 } } }, true)
   t.mock.method(api, 'board', async () => { throw Error('offline') })
@@ -263,11 +273,9 @@ test('a background read failure marks the resource stale and retry clears it', a
   t.mock.method(api, 'board', async () => ({ tasks: [] }))
   await refreshBoard()
   assert.equal(store.stale.board, false)
-  closeWorkspace()
 })
 
 test('an event sequence gap resyncs the workspace resources', async t => {
-  store.workspace = workspace
   store.view = 'chat'
   applyPayload(transcriptState(), true)
   let stateCalls = 0
@@ -282,9 +290,8 @@ test('an event sequence gap resyncs the workspace resources', async t => {
   })
   handleEvent({ type: 'noop', seq: 1 })
   handleEvent({ type: 'noop', seq: 4 })
-  await new Promise(resolve => setTimeout(resolve, 80))
+  await setImmediate()
   assert.equal(stateCalls, 1)
   assert.equal(transcriptCalls, 1)
   assert.ok(store.resyncRevision >= 1)
-  closeWorkspace()
 })

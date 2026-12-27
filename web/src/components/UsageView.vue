@@ -2,9 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChartNoAxesColumn, ChevronRight } from '@lucide/vue'
 import { api } from '../api'
-import { readSignal, store, toast } from '../store'
+import { readSignal, store } from '../store'
 
-const tab = ref('models')
+const tab = computed({ get: () => store.usageGroup, set: value => { store.usageGroup = value } })
 const loading = ref(false)
 const error = ref('')
 const models = ref([])
@@ -13,6 +13,7 @@ const runs = ref([])
 const titles = ref({})
 const expanded = ref({})
 let requestVersion = 0
+let inFlight = false
 let refreshTimer = null
 let pendingReload = false
 
@@ -62,6 +63,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
+  requestVersion++
   clearTimeout(refreshTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
@@ -71,10 +73,11 @@ watch(() => store.resyncRevision, scheduleRefresh)
 
 async function load(silent = false) {
   if (!store.workspace) return
-  if (loading.value) {
-    if (silent) pendingReload = true
+  if (inFlight && silent) {
+    pendingReload = true
     return
   }
+  inFlight = true
   const version = ++requestVersion
   const group = tab.value
   if (!silent) {
@@ -93,18 +96,16 @@ async function load(silent = false) {
     store.stale.usage = false
     error.value = ''
   } catch (e) {
-    if (version !== requestVersion) return
+    if (version !== requestVersion || e?.name === 'AbortError') return
     store.stale.usage = true
-    if (!silent) {
-      error.value = e.message
-      toast(e.message, 'error')
-    }
+    if (!silent) error.value = e.message
   } finally {
     if (version === requestVersion) {
+      inFlight = false
       if (!silent) loading.value = false
       if (pendingReload) {
         pendingReload = false
-        if (!document.hidden) setTimeout(() => load(true), 0)
+        scheduleRefresh()
       }
     }
   }
@@ -144,7 +145,7 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
 <template>
   <section class="usage-shell">
     <header class="page-head">
-      <div><h2>Usage</h2><p>Token usage, cache and reasoning across models and sessions</p></div>
+      <div><h2>Usage</h2><p>Tokens and requests in this workspace</p></div>
       <div class="tabs" role="tablist" aria-label="Usage grouping">
         <button role="tab" :aria-selected="tab === 'models'" :class="{ active: tab === 'models' }" @click="tab = 'models'">By model</button>
         <button role="tab" :aria-selected="tab === 'sessions'" :class="{ active: tab === 'sessions' }" @click="tab = 'sessions'">By session</button>
@@ -152,7 +153,7 @@ function toggle(id) { expanded.value[id] = !expanded.value[id] }
       </div>
     </header>
 
-    <div class="usage-totals">
+    <div class="usage-totals" :aria-busy="loading">
       <div><span>Input</span><b>{{ fmt(totals.input) }}</b><small>{{ totals.cached ? fmt(totals.cached) + ' cached' : 'No cached tokens' }}</small></div>
       <div><span>Output</span><b>{{ fmt(totals.output) }}</b><small>{{ totals.reasoning ? fmt(totals.reasoning) + ' reasoning' : 'No reasoning tokens' }}</small></div>
       <div><span>Requests</span><b>{{ totals.requests }}</b><small>{{ totals.avg ? fmt(totals.avg) + ' tokens / request' : 'No requests yet' }}</small></div>

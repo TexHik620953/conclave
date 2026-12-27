@@ -50,7 +50,9 @@ Planning rules:
 9. Each implementation task spec must be self-contained for an independent worker: exact file paths, exact
    exported function/struct signatures, and existing types/packages to reuse (for example accept existing
    ledger.Transaction instead of redefining a parallel type). Give every task a concrete write_scope and tell
-   workers not to edit files outside it. Do not split tightly coupled API work into tasks that can disagree.
+   workers not to edit files outside it. Use repository-relative paths in write_scope and specs. A file at
+   the repository root is "calc.go", never "<workspace-name>/calc.go". Check existing paths before submitting.
+   Do not split tightly coupled API work into tasks that can disagree.
 10. Dependencies must reflect real compile/use order: tests depend on the implementation task(s) they test,
     CLI/integration tasks depend on the packages they import, documentation depends on the CLI/feature task,
     and QA depends on every implementation and test task. Tasks touching the same package/directory must be ordered.

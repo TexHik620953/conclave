@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Plus } from '@lucide/vue'
 import { api } from '../api'
-import { store, toast, refreshState, switchProfile } from '../store'
+import { store, toast, switchProfile } from '../store'
 import { profilePayload, validDuration } from '../configForm'
 import AppSelect from './AppSelect.vue'
 
@@ -51,6 +51,11 @@ let profileTimer = null
 const profileNames = computed(() => Object.keys(props.cfg?.profiles || {}).sort())
 const globalProfileNames = computed(() => (props.cfg?.global_profiles?.length ? [...props.cfg.global_profiles] : profileNames.value).sort())
 function isWorkspaceOverride(name) { return workspaceOverrides.value.includes(name) }
+const projectScope = computed(() => !!store.workspace && profileScope.value === 'workspace')
+const canDelete = computed(() => projectScope.value
+  ? isWorkspaceOverride(profileName.value) && (globalProfileNames.value.includes(profileName.value) || profileName.value !== store.profileName)
+  : profileName.value !== defaultProfile.value && globalProfileNames.value.includes(profileName.value))
+watch(projectScope, () => { deleteArmed.value = false })
 const allModels = computed(() => {
   const out = []
   for (const p of Object.values(props.cfg?.providers || {})) {
@@ -74,20 +79,12 @@ function isLocalProvider(provider) {
   const url = props.cfg?.providers?.[provider]?.base_url || ''
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url)
 }
-const profileChain = computed(() => {
-  const p = profileForm.value
-  if (!p) return []
-  const source = (store.workspace && profileScope.value === 'workspace') || isWorkspaceOverride(profileName.value)
-    ? 'This project' : 'Default for new projects'
-  const workers = p.workers || []
-  const retries = workers.filter(w => String(w.retry_model || '').trim())
-  return [
-    { role: 'Chat', model: p.agent?.model || 'Not set', effort: p.agent?.effort || 'medium', source },
-    { role: 'Coordinator', model: p.master?.model || p.agent?.model || 'Same as Chat', effort: p.master?.effort || 'high', source },
-    { role: 'Workers', model: workers.length ? `${workers.length} ${workers.length === 1 ? 'role' : 'roles'}: ${workers.map(w => w.id).join(', ')}` : 'No workers', effort: '', source },
-    { role: 'Retry', model: retries.length ? retries.map(w => `${w.id} тЖТ ${w.retry_model}`).join(' ┬╖ ') : 'Same model and effort as the first attempt', effort: retries.length ? retries.map(w => w.retry_effort || w.effort || 'medium').join(' ┬╖ ') : '', source },
-  ]
-})
+const activeProfile = computed(() => profileName.value === (store.workspace ? store.profileName : defaultProfile.value))
+function retryLabel(worker) {
+  const model = worker.retry_model || worker.model
+  const effort = worker.retry_effort || worker.effort
+  return model === worker.model && effort === worker.effort ? 'Same as first attempt' : `${model} · ${effort}`
+}
 const externalProviders = computed(() => {
   const p = profileForm.value
   if (!p) return []
@@ -262,7 +259,7 @@ async function saveProfile() {
   const error = validateProfileForm()
   if (error) { emit('error', error); toast(error, 'error'); return }
   const profile = profilePayload(profileForm.value)
-  const workspaceId = store.workspace && profileScope.value === 'workspace' ? store.workspace.id : ''
+  const workspaceId = projectScope.value ? store.workspace.id : ''
   savingProfile.value = true
   try {
     await api.saveProfile(profileName.value, profile, workspaceId)
@@ -273,11 +270,7 @@ async function saveProfile() {
   finally { savingProfile.value = false }
 }
 async function removeProfile() {
-  if (!profileName.value) return
-  if (profileName.value === props.cfg.default_profile) {
-    emit('error', 'The default profile cannot be deleted. Set another global default first.')
-    return
-  }
+  if (!canDelete.value || savingProfile.value) return
   if (!deleteArmed.value) {
     deleteArmed.value = true
     clearTimeout(profileTimer)
@@ -289,11 +282,12 @@ async function removeProfile() {
   savingProfile.value = true
   emit('error', '')
   try {
-    const workspaceId = store.workspace && profileScope.value === 'workspace' ? store.workspace.id : ''
+    const workspaceId = projectScope.value ? store.workspace.id : ''
     await api.deleteProfile(profileName.value, workspaceId)
     await props.reload(); await nextTick()
-    loadProfile((store.workspace && store.profileName) || props.cfg.default_profile, true)
-    toast('Profile deleted')
+    const active = store.workspace && store.profileName
+    loadProfile(active && props.cfg.profiles[active] ? active : props.cfg.default_profile, true)
+    toast(workspaceId ? 'Project override removed' : 'Profile deleted')
   } catch (e) { emit('error', e.message); toast(e.message, 'error') }
   finally { savingProfile.value = false }
 }
@@ -325,7 +319,7 @@ onBeforeUnmount(() => clearTimeout(profileTimer))
         </div>
         <div class="profile-section">
           <div class="profile-section-head"><span>Profiles</span><em>{{ profileNames.length }}</em></div>
-          <button v-for="p in profileNames" :key="p" :class="['profile-item', { active: profileName === p }]" @click="loadProfile(p)">
+          <button v-for="p in profileNames" :key="p" :aria-pressed="profileName === p" :class="['profile-item', { active: profileName === p }]" @click="loadProfile(p)">
             <span class="profile-item-head">
               <span class="provider-name">{{ p }}</span>
               <span v-if="p === cfg.default_profile" class="mini-badge accent">Default</span>
@@ -348,20 +342,27 @@ onBeforeUnmount(() => clearTimeout(profileTimer))
       <div v-if="profileForm" class="config-editor">
         <section class="editor-card profile-chain-card" aria-label="Next run model chain">
           <div class="chain-head">
-            <div><h3>Next run model chain</h3><p class="muted">What a new Chat or Team run will use. History is shown separately.</p></div>
-            <span class="mini-badge accent">{{ (store.workspace && profileScope === 'workspace') || isWorkspaceOverride(profileName) ? 'For this project' : 'Default for new projects' }}</span>
+            <div><h3>Models for {{ profileName }}</h3><p class="muted">{{ profileDirty ? 'Preview of unsaved changes' : activeProfile ? 'Used for new conversations' : 'Select this profile to use it for new conversations' }}</p></div>
+            <span class="mini-badge accent">{{ isWorkspaceOverride(profileName) ? 'Project override' : 'Global profile' }}</span>
           </div>
           <div class="profile-chain">
-            <div v-for="item in profileChain" :key="item.role" class="chain-step">
-              <span>{{ item.role }}</span>
-              <b :title="item.model">{{ item.model }}</b>
-              <small v-if="item.effort">{{ item.effort }} · {{ item.source }}</small>
-              <small v-else>{{ item.source }}</small>
-            </div>
+            <div class="chain-step"><span>Chat</span><b>{{ profileForm.agent.model || 'Not set' }} · {{ profileForm.agent.effort }}</b></div>
+            <div class="chain-step"><span>Coordinator</span><b>{{ profileForm.master.model || profileForm.agent.model || 'Not set' }} · {{ profileForm.master.effort }}</b></div>
           </div>
+          <table v-if="profileForm.workers.length" class="worker-routes">
+            <thead><tr><th scope="col">Workers</th><th scope="col">First attempt</th><th scope="col">Retry</th></tr></thead>
+            <tbody>
+              <tr v-for="(w, i) in profileForm.workers" :key="i" class="worker-route">
+                <th scope="row">{{ w.id }} <small>C{{ w._min }}–{{ w._max }}</small></th>
+                <td>{{ w.model }} · {{ w.effort }}</td>
+                <td>{{ retryLabel(w) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-else class="muted">No workers configured.</p>
           <p class="chain-forecast">{{ forecastConcurrency }}</p>
           <p v-if="externalProviders.length" class="chain-external">External transmission: code, files and conversation context are sent to <b>{{ externalProviders.join(', ') }}</b>.</p>
-          <p v-if="historyModels.length" class="chain-history">Recorded in history (not the next-run setting): <code v-for="m in historyModels" :key="m">{{ m }}</code></p>
+          <p v-if="historyModels.length" class="chain-history">Conversation history: <code v-for="m in historyModels" :key="m">{{ m }}</code></p>
         </section>
         <details v-if="cfg.permissions?.length" class="editor-card policy-panel" :open="permissionConflicts > 0">
           <summary>Effective permissions
@@ -380,16 +381,16 @@ onBeforeUnmount(() => clearTimeout(profileTimer))
         <div class="editor-card">
           <div class="editor-head">
             <div><h3>{{ profileName }} <span v-if="profileDirty" class="dirty-pill">Unsaved changes</span></h3><p class="muted">Model routing and worker limits</p></div>
-            <button v-if="profileName !== cfg.default_profile" class="btn ghost danger" :disabled="savingProfile" @click="removeProfile">{{ deleteArmed ? 'Confirm delete' : 'Delete profile' }}</button>
+            <button v-if="canDelete" class="btn ghost danger" :disabled="savingProfile" @click="removeProfile">{{ deleteArmed ? 'Confirm delete' : projectScope ? 'Remove override' : 'Delete profile' }}</button>
           </div>
           <div v-if="store.workspace" class="profile-scope-row" role="group" aria-label="Where to save this profile">
-            <button type="button" :class="{ active: profileScope === 'workspace' }" :aria-pressed="profileScope === 'workspace'" @click="profileScope = 'workspace'">For this project</button>
-            <button type="button" :class="{ active: profileScope === 'global' }" :aria-pressed="profileScope === 'global'" @click="profileScope = 'global'">Default for new projects</button>
-            <small>{{ profileScope === 'workspace' ? 'Saves to this workspace .conclave/config.yaml; other projects are unchanged.' : 'Updates the global profile; projects without an override inherit it.' }}</small>
+            <button type="button" :class="{ active: projectScope }" :aria-pressed="projectScope" :disabled="savingProfile" @click="profileScope = 'workspace'">For this project</button>
+            <button type="button" :class="{ active: !projectScope }" :aria-pressed="!projectScope" :disabled="savingProfile" @click="profileScope = 'global'">Global profile</button>
+            <small>{{ projectScope ? 'Saves to this project’s .conclave/config.yaml.' : 'Updates this profile in all projects without an override. The global default selection stays the same.' }}</small>
           </div>
           <div v-if="isWorkspaceOverride(profileName)" class="workspace-override-note">
             <b>Workspace override</b>
-            <span>Defined in this workspace's <code>.conclave/config.yaml</code>. Saving updates the workspace copy; other workspaces keep the global profile.</span>
+            <span>{{ projectScope ? 'This project has its own copy of this profile.' : 'The form shows this project’s copy. Saving it globally leaves the project override in place.' }}</span>
           </div>
           <div class="form-row">
             <div class="field"><span>Default chat model</span><AppSelect v-model="profileForm.agent.model" :options="allModels" aria-label="Default chat model" /></div>
@@ -419,22 +420,24 @@ onBeforeUnmount(() => clearTimeout(profileTimer))
           <div class="editor-head"><div><h3>Workers</h3><p class="muted">Complexity ranges decide which tasks each worker can claim.</p></div><button class="btn small" :disabled="!allModels.length" @click="addWorker">+ Add worker</button></div>
           <div class="worker-list">
             <div v-for="(w, i) in profileForm.workers" :key="i" class="worker-row">
-              <div class="field"><span>Worker role</span><AppSelect v-model="w.id" :options="workerIDs" aria-label="Worker role" /></div>
+              <div class="field wide"><span>Worker role</span><AppSelect v-model="w.id" :options="workerIDs" aria-label="Worker role" /></div>
+              <button class="btn small ghost danger" :aria-label="`Remove worker ${w.id}`" @click="removeWorker(i)">Remove</button>
               <div class="field wide"><span>Model</span><AppSelect v-model="w.model" :options="allModels" aria-label="Worker model" /></div>
               <div class="field"><span>Effort</span><AppSelect v-model="w.effort" :options="effortOptions" aria-label="Worker effort" /></div>
-              <div class="field"><span>Min C</span><AppSelect v-model="w._min" :options="complexityOptions" aria-label="Min complexity" /></div>
-              <div class="field"><span>Max C</span><AppSelect v-model="w._max" :options="complexityOptions" aria-label="Max complexity" /></div>
-              <label class="field"><span>Instances</span><input v-model.number="w.instances" type="number" min="1" /></label>
-              <label class="field"><span>Max steps</span><input v-model.number="w.max_steps" type="number" min="1" placeholder="120" /></label>
               <div class="field wide"><span>Retry model</span><AppSelect v-model="w.retry_model" :options="retryModelOptions" aria-label="Retry model" /></div>
               <div class="field"><span>Retry effort</span><AppSelect v-model="w.retry_effort" :options="retryEffortOptions" aria-label="Retry effort" /></div>
-              <button class="btn small ghost danger" :aria-label="`Remove worker ${w.id}`" :title="`Remove worker ${w.id}`" @click="removeWorker(i)">×</button>
+              <div class="worker-limits">
+                <div class="field"><span>Min C</span><AppSelect v-model="w._min" :options="complexityOptions" aria-label="Min complexity" /></div>
+                <div class="field"><span>Max C</span><AppSelect v-model="w._max" :options="complexityOptions" aria-label="Max complexity" /></div>
+                <label class="field"><span>Instances</span><input v-model.number="w.instances" type="number" min="1" /></label>
+                <label class="field"><span>Max steps</span><input v-model.number="w.max_steps" type="number" min="1" placeholder="120" /></label>
+              </div>
             </div>
           </div>
           <p v-if="!allModels.length" class="config-note">Add a provider and at least one model before configuring workers.</p>
         </div>
         <div class="save-profile">
-          <button class="btn primary" :disabled="savingProfile || !profileDirty" @click="saveProfile">{{ savingProfile ? 'Saving…' : (profileScope === 'workspace' && store.workspace ? 'Save for this project' : 'Save profile') }}</button>
+          <button class="btn primary" :disabled="savingProfile || !profileDirty" @click="saveProfile">{{ savingProfile ? 'Saving…' : projectScope ? 'Save for this project' : store.workspace ? 'Save globally' : 'Save profile' }}</button>
           <span class="muted">{{ profileDirty ? 'Unsaved changes · affects: ' + affectedRoles.join(', ') : 'All changes saved' }}</span>
         </div>
       </div>

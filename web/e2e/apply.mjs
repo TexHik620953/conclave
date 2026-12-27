@@ -1,22 +1,11 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
+import { runBrowser, openWorkspace } from './browser.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
-import { chromium } from 'playwright-core'
+import { assertTypography } from './design.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project) => {
+  const { workspace } = await openWorkspace(page, host, project)
   await page.goto(`${host}/workspaces/${workspace.slug}/team/apply`)
   const banner = page.locator('.conclave-banner')
   await banner.locator('.conclave-phase').filter({ hasText: 'completed' }).waitFor()
@@ -35,8 +24,45 @@ try {
   await applyButton.waitFor()
   assert.match(await dialog.innerText(), /unverified/)
   assert.ok(await applyButton.isDisabled(), 'unverified apply must require checkbox confirmation')
-  await dialog.locator('.apply-confirm input[type="checkbox"]').check()
+  const consent = dialog.locator('.apply-confirm input[type="checkbox"]')
+  await consent.check()
   assert.ok(await applyButton.isEnabled())
+  const conflict = async () => {
+    await page.route('**/api/conclave/apply', route => route.fulfill({ status: 409, json: { error: 'Target moved' } }), { times: 1 })
+    const refreshed = page.waitForResponse('**/api/conclave/preview?*')
+    await applyButton.click()
+    await (await refreshed).finished()
+    await dialog.locator('.apply-note').waitFor({ state: 'hidden' })
+  }
+  const newSHA = 'a'.repeat(40)
+  await page.route('**/api/conclave/preview?*', async route => {
+    const json = await (await route.fetch()).json()
+    json.preview.target_sha = newSHA
+    await route.fulfill({ json })
+  }, { times: 1 })
+  await conflict()
+  assert.equal(await consent.isChecked(), false, 'confirmation must not transfer to another SHA')
+  assert.ok(await applyButton.isDisabled())
+  assert.match(await dialog.innerText(), /Target moved/)
+  await dialog.locator('[role=alert]:focus').waitFor()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await assertTypography(dialog)
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
+  await consent.check()
+  await page.route('**/api/conclave/preview?*', route => route.fulfill({ status: 503, json: { error: 'Preview unavailable' } }), { times: 1 })
+  const sent = page.waitForRequest('**/api/conclave/apply')
+  await conflict()
+  const body = (await sent).postDataJSON()
+  assert.equal(body.expected_target_sha, newSHA)
+  assert.ok(body.expected_integration_sha)
+  assert.equal(body.run_id, 'run_apply_browser')
+  assert.equal(body.accept_unverified, true)
+  await dialog.getByText('Preview unavailable', { exact: true }).waitFor()
+  assert.equal(await applyButton.count(), 0)
+  await dialog.getByRole('button', { name: 'Retry preview' }).click()
+  await consent.waitFor()
+  assert.ok(await applyButton.isDisabled())
+  await consent.check()
   await applyButton.click()
   await dialog.waitFor({ state: 'hidden' })
   await banner.getByText(/Applied:/).waitFor()
@@ -54,11 +80,5 @@ try {
   assert.equal(await dialog.getByRole('button', { name: 'Apply changes' }).count(), 0)
   await page.keyboard.press('Escape')
   await dialog.waitFor({ state: 'hidden' })
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'apply', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+  await banner.locator('button:focus').waitFor()
+})

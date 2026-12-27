@@ -1,14 +1,29 @@
+<script>
+import { Marked } from 'marked'
+
+// Task reports may contain literal HTML from a project. Show it as text
+// and keep image references inert when opening a task.
+const escapeText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+const taskMarkdown = new Marked({
+  renderer: {
+    html: token => escapeText(token.raw),
+    image: token => escapeText(token.raw),
+  },
+})
+</script>
+
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { highlight, highlightReady } from '../highlight'
 
-const props = defineProps({ text: String, streaming: Boolean })
+const props = defineProps({ text: String, streaming: Boolean, task: Boolean })
 const root = ref(null)
 const html = computed(() => {
   void highlightReady.value
-  const dom = DOMPurify.sanitize(marked.parse(props.text || ''), { RETURN_DOM: true })
+  const renderer = props.task ? taskMarkdown : marked
+  const dom = DOMPurify.sanitize(renderer.parse(props.text || ''), { RETURN_DOM: true })
   if (!props.streaming) {
     for (const el of dom.querySelectorAll('pre code')) {
       const lang = [...el.classList].find(name => name.startsWith('language-'))

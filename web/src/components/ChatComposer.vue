@@ -19,9 +19,11 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue', 'send', 'compact', 'set-planning', 'cancel', 'jump-bottom'])
 const editor = ref(null)
+const teamRunning = computed(() => props.team && store.conclave?.running)
 const number = new Intl.NumberFormat('en-US')
 const percent = computed(() => Math.min(100, Math.round(100 * props.contextUsed / (props.contextLimit || 1))))
 const menuIndex = ref(0)
+const commandMenu = ref(null)
 const menuClosedFor = ref('')
 const showCommands = computed(() => /^\/[a-z]*$/i.test(props.modelValue) && menuClosedFor.value !== props.modelValue)
 const commands = computed(() => [
@@ -37,6 +39,22 @@ const filtered = computed(() => {
   return commands.value.filter(c => (!props.team || c[0] !== '/compact') && c[0].slice(1).startsWith(q))
 })
 const commandEls = ref({})
+// The composer sits higher in an empty conversation. Measure the actual
+// space above it, including changes when the keyboard resizes the viewport.
+watch(commandMenu, (menu, _, onCleanup) => {
+  if (!menu) return
+  const shell = menu.closest('.chat-shell')
+  const wrap = menu.parentElement
+  function fit() {
+    const height = wrap.getBoundingClientRect().top - shell.getBoundingClientRect().top
+    menu.style.maxHeight = `${Math.max(0, Math.floor(height))}px`
+  }
+  fit()
+  const observer = new ResizeObserver(fit)
+  observer.observe(shell)
+  observer.observe(wrap)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 function setCommandRef(i, el) { if (el) commandEls.value[i] = el; else delete commandEls.value[i] }
 function scrollCommandIntoView() {
   nextTick(() => commandEls.value[menuIndex.value]?.scrollIntoView({ block: 'nearest' }))
@@ -53,7 +71,7 @@ watch(menuIndex, scrollCommandIntoView)
 
 function submit(value) {
   const text = (typeof value === 'string' ? value : props.modelValue).trim()
-  if (!text || store.busy || store.compacting || props.switching) return
+  if (!text || teamRunning.value || store.busy || store.compacting || props.switching) return
   if (commands.value.some(([name]) => name === text) && !(props.team && text === '/compact')) {
     emit('update:modelValue', '')
     if (text === '/compact') return emit('compact')
@@ -104,10 +122,10 @@ defineExpose({ focus: () => editor.value?.focus() })
 
 <template>
   <div class="composer-wrap">
-    <button v-if="!atBottom" class="jump-bottom" aria-label="Jump to latest message" @click="emit('jump-bottom')">
+    <button v-if="!atBottom && !teamRunning" class="jump-bottom" aria-label="Jump to latest message" @click="emit('jump-bottom')">
       <ArrowDown/><span>Latest</span><i v-if="unread"></i>
     </button>
-    <div v-if="showCommands && filtered.length" class="command-menu" role="listbox" aria-label="Commands">
+    <div v-if="showCommands && filtered.length" ref="commandMenu" class="command-menu" role="listbox" aria-label="Commands">
       <div class="command-menu-head"><span>Commands</span><kbd>Esc</kbd></div>
       <div class="command-menu-list">
         <button v-for="(c, ci) in filtered" :key="c[0]" :ref="el => setCommandRef(ci, el)" type="button" role="option"
@@ -133,21 +151,22 @@ defineExpose({ focus: () => editor.value?.focus() })
           <button :aria-pressed="!planning" :disabled="switching || store.busy" @click="emit('set-planning', false)"><PencilLine/>Act</button>
           <button :aria-pressed="planning" :disabled="switching || store.busy" @click="emit('set-planning', true)"><ListChecks/>Plan</button>
         </div>
-        <small class="permission-hint"><i :class="['perm-dot', { plan: planning }]"></i>{{ planning ? 'Read-only · No file edits' : 'Can edit files and run commands' }}</small>
-        <span class="composer-keys"><kbd>Enter</kbd> to send <i>·</i> <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span>
+        <small class="permission-hint">{{ planning ? 'Read-only' : 'Can edit files and run commands' }}</small>
+        <span class="composer-keys"><kbd>Enter</kbd> send <i>·</i> <kbd>Shift + Enter</kbd> new line</span>
       </div>
       <textarea
         ref="editor"
         aria-label="Message"
         :value="modelValue"
         rows="1"
-        :placeholder="startsNextRun ? 'Describe a goal for the next run…' : team ? 'Describe a goal for the team…' : planning ? 'Describe what you want to plan…' : 'Ask a question, describe a change, or type / for commands…'"
+        :placeholder="teamRunning ? 'Draft a message while the team works…' : startsNextRun ? 'Describe a goal for the next run…' : team ? 'Describe a goal for the team…' : planning ? 'Describe what you want to plan…' : 'Ask a question, describe a change, or type / for commands…'"
         @input="emit('update:modelValue', $event.target.value)"
         @keydown="onKey"
       ></textarea>
       <div class="composer-tools">
         <slot/>
-        <button v-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !modelValue.trim()" @click="submit()" :title="startsNextRun ? 'Start next run (Enter)' : 'Send (Enter)'" :aria-label="startsNextRun ? 'Start next run' : 'Send'"><ArrowUp/></button>
+        <button v-if="teamRunning" class="run-jump" :disabled="atBottom" aria-label="Show run progress" @click="emit('jump-bottom')"><ArrowDown v-if="!atBottom"/><span v-else class="spinner"/>{{ atBottom ? 'Running' : 'Progress' }}</button>
+        <button v-else-if="!store.busy" class="send-btn" :disabled="switching || store.compacting || !modelValue.trim()" @click="submit()" :title="startsNextRun ? 'Start next run (Enter)' : 'Send (Enter)'" :aria-label="startsNextRun ? 'Start next run' : 'Send'"><ArrowUp/></button>
         <button v-else class="send-btn stop-btn" :disabled="store.phase === 'Stopping…'" @click="emit('cancel')" title="Stop request" aria-label="Stop request">
           <span class="stop-glyph"></span>
         </button>

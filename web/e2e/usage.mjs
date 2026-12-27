@@ -1,22 +1,17 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project, taskId) => {
+  const { workspace } = await openWorkspace(page, host, project)
+  async function checkLayout(group) {
+    for (const width of [320, 800, 1280]) {
+      await page.setViewportSize({ width, height: 820 })
+      const clipped = await page.locator('.usage-shell, .usage-num').evaluateAll(
+        items => items.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className))
+      assert.deepEqual(clipped, [], `${group} at ${width}px`)
+    }
+  }
   await page.goto(`${host}/workspaces/${workspace.slug}/usage`)
-  await page.locator('.usage-shell').waitFor()
   await page.locator('.usage-table .usage-row:not(.head)').first().waitFor()
 
   const totals = page.locator('.usage-totals > div')
@@ -31,7 +26,6 @@ try {
   assert.equal(await rows.count(), 2)
   assert.ok(!(await page.locator('.usage-table').innerText()).includes('Context'), 'usage table should not show transient context')
   const firstRow = rows.nth(0)
-  assert.match(await firstRow.innerText(), /model/)
   assert.match(await firstRow.innerText(), /2\.0k/)
   assert.match(await firstRow.locator('.usage-num[data-label="Input"]').innerText(), /400 cached/)
   assert.match(await firstRow.locator('.usage-num[data-label="Output"]').innerText(), /50 reasoning/)
@@ -40,10 +34,30 @@ try {
   const secondRow = rows.nth(1)
   assert.match(await secondRow.innerText(), /second/)
   assert.match(await secondRow.locator('.usage-num[data-label="Sessions"]').innerText(), /^1$/)
+  await checkLayout('models')
 
-  await page.locator('.tabs button').filter({ hasText: 'By session' }).click()
+  // Hold a request open while changing tabs. A late error for By run must
+  // not replace the current session metrics or mark the workspace stale.
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const runs = '**/api/usage?*group=runs'
+  await page.route(runs, async route => {
+    await gate
+    await route.fulfill({ status: 503, json: { error: 'Old run request failed' } })
+  }, { times: 1 })
+  const sent = page.waitForRequest(runs)
+  await page.getByRole('tab', { name: 'By run' }).click()
+  await sent
+  await page.getByRole('tab', { name: 'By session' }).click()
   await page.locator('.session-usage-card').first().waitFor()
+  const staleResponse = page.waitForResponse(runs)
+  release()
+  await (await staleResponse).finished()
+  await page.waitForURL('**/usage?group=sessions')
   assert.equal(await page.locator('.session-usage-card').count(), 3)
+  assert.equal(await page.locator('.usage-alert').count(), 0)
+  await page.reload()
+  await page.getByRole('tab', { name: 'By session', selected: true }).waitFor()
 
   const firstSession = page.locator('.session-usage-card').nth(0)
   assert.equal(await firstSession.locator('.session-name b').innerText(), 'Refactor settings')
@@ -51,13 +65,11 @@ try {
   assert.ok(!subtitle.includes('ses_'), 'session id should be hidden when a title exists')
   assert.match(subtitle, /1 task/)
   await firstSession.locator('.session-usage-head').click()
-  await firstSession.locator('.session-model-row:not(.head)').first().waitFor()
-  assert.equal(await firstSession.locator('.session-model-row:not(.head)').count(), 2)
-  assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /model/)
-  assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /1\.2k/)
-  assert.match(await firstSession.locator('.session-model-row:not(.head)').first().innerText(), /400 cached/)
-  assert.ok(!(await firstSession.innerText()).includes('Context'), 'session usage should not show transient context')
-  assert.match(await firstSession.innerText(), /CNC-1/)
+  const breakdown = firstSession.locator('.session-model-row:not(.head)')
+  await breakdown.first().waitFor()
+  assert.equal(await breakdown.count(), 2)
+  assert.match(await breakdown.first().innerText(), /1\.2k\s+400 cached/)
+  assert.ok((await firstSession.innerText()).includes(taskId))
 
   const secondSession = page.locator('.session-usage-card').nth(1)
   assert.equal(await secondSession.locator('.session-name b').innerText(), 'Fix history')
@@ -65,23 +77,20 @@ try {
   assert.equal(await queue.locator('.session-name b').innerText(), 'Queue / unassigned')
   await queue.locator('.session-usage-head').click()
   assert.match(await queue.innerText(), /T-9/)
+  await checkLayout('sessions')
 
-  for (const width of [1280, 800, 390]) {
-    await page.setViewportSize({ width, height: 820 })
-    await page.locator('.tabs button').filter({ hasText: 'By model' }).click()
-    await page.locator('.usage-table').waitFor()
-    const modelOverflow = await page.locator('.usage-shell').evaluate(el => el.scrollWidth - el.clientWidth)
-    assert.ok(modelOverflow <= 1, `models overflow ${modelOverflow}px at ${width}px`)
-    await page.locator('.tabs button').filter({ hasText: 'By session' }).click()
-    await page.locator('.session-usage-card').first().waitFor()
-    const sessionOverflow = await page.locator('.usage-shell').evaluate(el => el.scrollWidth - el.clientWidth)
-    assert.ok(sessionOverflow <= 1, `sessions overflow ${sessionOverflow}px at ${width}px`)
-  }
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'usage', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+  await page.getByRole('tab', { name: 'By run' }).click()
+  const card = page.locator('.run-usage-card').filter({ hasText: 'run_browser' })
+  await card.locator('.run-usage-head').click()
+  const text = await card.locator('.run-usage-body').innerText()
+  assert.match(text, /Active union/i)
+  assert.match(text, /8\.3%/)
+  assert.match(text, /Metric task/)
+  assert.match(text, /retry: output limit/)
+  assert.match(text, /fake\/model/)
+  assert.match(text, /50 cached/)
+  await checkLayout('runs')
+  const exported = await (await page.request.get(`${host}/api/usage/export?id=${workspace.id}`)).json()
+  assert.equal(exported.runs.length, 1)
+  assert.ok(!JSON.stringify(exported).includes('run_browser'), 'export must anonymize run IDs')
+})

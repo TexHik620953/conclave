@@ -1,20 +1,8 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project) => {
+  const { workspace } = await openWorkspace(page, host, project)
   const wsId = workspace.id
   await page.goto(`${host}/workspaces/${workspace.slug}/questions`)
   await page.locator('.question-card').first().waitFor()
@@ -87,11 +75,4 @@ try {
   assert.match(await detail.innerText(), /Implement feature/)
   await page.keyboard.press('Escape')
   await detail.waitFor({ state: 'hidden' })
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'questions', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

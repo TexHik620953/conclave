@@ -104,12 +104,14 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
         <span>Couldn’t load workspaces. {{ error }}</span>
         <button class="btn" :disabled="loading" @click="emit('refresh')">Retry</button>
       </div>
-      <div v-if="!records.length && loading" class="blank" role="status">Loading workspaces…</div>
-      <template v-else>
+      <div v-if="!records.length && loading" class="blank" role="status"><span class="spinner"></span> Loading workspaces…</div>
+      <template v-else-if="records.length || !error">
         <div class="home-heading" :class="{ welcome: !records.length }">
           <div v-if="!records.length" class="folder-art" aria-hidden="true"><FolderOpen/></div>
-          <h1>{{ records.length ? 'Workspaces' : 'Open your first workspace' }}</h1>
-          <p v-if="!records.length">Choose a project folder to start a chat or plan work with your team.</p>
+          <div class="home-intro">
+            <h1>{{ records.length ? 'Workspaces' : 'Open your first workspace' }}</h1>
+            <p>{{ records.length ? 'Open a project to continue your chats, tasks and team runs.' : 'Choose a project folder to start a chat or plan work with your team.' }}</p>
+          </div>
           <div class="actions">
             <button class="btn primary" :disabled="!!busy" @click="picker.show(false)"><FolderOpen/>Open folder</button>
             <button class="btn" :disabled="!!busy" @click="picker.show(true)"><FolderPlus/>Create folder</button>
@@ -126,7 +128,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
             <button class="icon-btn" title="Refresh workspaces" aria-label="Refresh workspaces" :disabled="loading" @click="emit('refresh')"><RefreshCw/></button>
           </div>
           <section v-for="group in groups" :key="group.title">
-            <h2>{{ group.title }} <span>{{ group.items.length }}</span></h2>
+            <h2><Pin v-if="group.title === 'Pinned'"/>{{ group.title }} <span>{{ group.items.length }}</span></h2>
             <ul>
               <li v-for="ws in group.items" :key="ws.id" :aria-busy="busy === ws.id">
                 <a class="project" :href="routePath({ workspace: ws })" @click="visit($event, ws)">
@@ -182,24 +184,26 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
   height: 100%;
   overflow: auto;
   padding: 0 0 48px;
-  background: radial-gradient(1200px 700px at 50% -10%, rgba(var(--accent-rgb),.08), transparent 60%), var(--bg);
+  background: var(--bg);
 }
 .home-bar { width: 100%; border-bottom: 1px solid var(--border-soft); background: var(--bg); }
-.home-bar-inner, main { width: min(100%, 1056px); margin-inline: auto; padding-inline: clamp(16px,4vw,48px); }
-.home-bar-inner { min-height: 60px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.home-heading, .actions, .tools, .find, .project, .links, .links a, .row-buttons, .home-error { display: flex; align-items: center; gap: 10px; }
+.home-bar-inner, main { width: min(100%, 1088px); margin-inline: auto; padding-inline: var(--page-inset); }
+.home-bar-inner { min-height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.home-heading, .actions, .tools, .find, .project, .links, .links a, .row-buttons, .home-error { display: flex; align-items: center; gap: 8px; }
 .home-heading, .home-error { justify-content: space-between; }
-.home-bar .btn { height: 36px; padding: 0 12px; border-color: transparent; }
-main { padding-top: clamp(32px,7vh,72px); }
-.home-heading { flex-wrap: wrap; gap: 18px; }
-h1 { font-size: clamp(28px,4vw,36px); font-weight: 610; line-height: 1.18; letter-spacing: -.045em; }
-.welcome { flex-direction: column; justify-content: center; text-align: center; min-height: 55vh; }
-.welcome p { max-width: 390px; color: var(--muted); font-size: 15px; }
-.welcome .actions { margin-top: 10px; }
-.folder-art { display: grid; place-items: center; width: 82px; height: 74px; color: var(--accent); margin-bottom: 12px; border: 1px solid #33594f; background: linear-gradient(145deg,#24463e,#172420); border-radius: 21px; box-shadow: 0 0 80px #73e5c116; transform: rotate(-6deg); }
-.folder-art .lucide { height: 40px; width: 40px; stroke-width: 1.45; }
-.tools { margin: 28px 0 32px; }
-.find, .tools .icon-btn { background: var(--bg-2); border: 1px solid var(--border); height: 40px; border-radius: 9px; color: var(--muted); padding: 0 12px; }
+.home-bar .btn { min-height: var(--control); padding: 0 12px; border-color: transparent; }
+main { padding-top: 48px; }
+.home-heading { flex-wrap: wrap; gap: 16px; }
+.home-intro { display: grid; gap: 8px; }
+.home-intro p { font: var(--body); color: var(--muted); }
+h1 { font: var(--display); letter-spacing: -1px; }
+.welcome { flex-direction: column; justify-content: center; text-align: center; min-height: 64dvh; }
+.welcome p { max-width: 400px; margin-inline: auto; font: var(--reading); }
+.welcome .actions { margin-top: 8px; }
+.folder-art { display: grid; place-items: center; width: 64px; height: 64px; color: var(--accent); margin-bottom: 8px; background: rgba(var(--accent-rgb), .1); border-radius: 16px; }
+.folder-art .lucide { height: 32px; width: 32px; }
+.tools { margin: 32px 0 24px; }
+.find, .tools .icon-btn { background: var(--bg-2); border: 1px solid var(--border); height: var(--control); border-radius: var(--radius-control); color: var(--muted); padding: 0 12px; }
 .find { min-width: 0; flex: 1; cursor: text; }
 .find:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px #73e5c124; }
 .home .find input:focus-visible { outline: none; }
@@ -208,10 +212,10 @@ h1 { font-size: clamp(28px,4vw,36px); font-weight: 610; line-height: 1.18; lette
 kbd { border: 1px solid var(--border); border-radius: 5px; padding: 0 6px; }
 .home-sort { width: 150px; flex: none; }
 .tools .icon-btn { width: 40px; }
-section + section { margin-top: 28px; }
-section h2 { font-size: 14px; font-weight: 560; margin-bottom: 10px; }
-h2 span { color: var(--dim); margin-left: 5px; font-size: 12px; }
-ul { padding: 0; margin: 0; border-radius: 14px; border: 1px solid var(--border-soft); background: var(--panel); }
+section + section { margin-top: 24px; }
+section h2 { display: flex; align-items: center; gap: 8px; font: var(--section); margin-bottom: 12px; }
+h2 span { color: var(--muted); font: var(--caption); background: var(--panel-2); border-radius: 6px; padding: 2px 6px; }
+ul { padding: 0; margin: 0; border-radius: var(--radius); border: 1px solid var(--border-soft); background: var(--panel); }
 li { display: grid; grid-template-columns: minmax(0,1fr) auto 88px auto; align-items: center; gap: 12px; padding-right: 14px; }
 li:first-child { border-radius: 14px 14px 0 0; }
 li:last-child { border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; }
@@ -219,18 +223,18 @@ li + li { border-top: 1px solid var(--border-soft); }
 li:hover, li:focus-within { background: var(--panel-2); }
 a { text-decoration: none; color: inherit; border-radius: 7px; }
 a:focus-visible { outline: 2px solid var(--accent); }
-.project { padding: 18px; gap: 14px; min-width: 0; }
+.project { padding: 16px; gap: 12px; min-width: 0; }
 .folder { flex: none; width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; background: var(--panel-3); color: var(--muted); }
 .folder .lucide { width: 20px; height: 20px; }
 .live, .project:hover .folder { color: var(--accent); background: #223832; }
-.identity { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.identity { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .name-line { display: flex; align-items: center; gap: 9px; }
 strong, small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 strong { font-size: 15px; font-weight: 590; }
-small { direction: rtl; text-align: left; color: var(--dim); font-size: 12px; }
-.running { color: var(--green); font-size: 11px; }
+small { direction: rtl; text-align: left; color: var(--muted); font: var(--caption); }
+.running { color: var(--green); font: var(--caption); }
 .links { flex-wrap: wrap; gap: 4px; }
-.links a { color: var(--muted); gap: 5px; padding: 6px; font-size: 12px; }
+.links a { color: var(--muted); gap: 4px; padding: 8px; font: var(--caption); background: var(--bg-2); }
 .links a:hover, .icon-btn:hover:not(:disabled) { background: var(--panel-3); color: var(--text); }
 .links .questions { color: var(--yellow); }
 .links .lucide, .row-buttons .lucide { width: 15px; height: 15px; }
@@ -243,18 +247,21 @@ time { grid-column: 3; color: var(--dim); font-size: 12px; text-align: right; }
 .home-error, [role=alert] { color: var(--red); margin-bottom: 18px; overflow-wrap: anywhere; }
 dialog { padding: 24px; width: min(440px,92vw); background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 16px; overflow-wrap: anywhere; }
 dialog::backdrop { background: #030609aa; }
-dialog h2 { font-size: 19px; }
+dialog h2 { font: var(--dialog-title); }
 dialog p { color: var(--muted); margin: 12px 0; }
 dialog code { font-size: 12px; color: var(--dim); }
 dialog .actions { justify-content: flex-end; margin-top: 24px; }
 @media(max-width: 820px) {
   li { grid-template-columns: minmax(0,1fr) auto auto; gap: 0 8px; padding-right: 8px; }
-  .links { grid-row: 2; grid-column: 1/-1; margin: -8px 0 9px 12px; }
+  .links { grid-row: 2; grid-column: 1/-1; margin: 0 0 12px 12px; }
   time { grid-column: 2; }
   .project { padding: 15px 12px; gap: 10px; }
 }
 @media(max-width: 740px) {
+  main { padding-top: 24px; }
   .home-bar-inner { min-height: 56px; }
+  dialog { padding: 16px; }
+  dialog .actions { flex-wrap: wrap; }
 }
 @media(max-width: 580px) {
   .home-heading .actions, .tools { width: 100%; flex-wrap: wrap; gap: 8px; }
@@ -264,8 +271,8 @@ dialog .actions { justify-content: flex-end; margin-top: 24px; }
   kbd, time { display: none; }
   .home-sort { width: auto; flex: 1; }
   li { grid-template-columns: minmax(0,1fr) auto; padding-right: 4px; gap: 0; }
-  .row-buttons button { width: 38px; height: 40px; }
-  .folder { width: 32px; height: 34px; }
+  .row-buttons button { width: 40px; height: 40px; }
+  .folder { width: 32px; height: 32px; }
   strong { white-space: normal; overflow-wrap: anywhere; font-size: 14px; }
   .find input { font-size: 16px; }
 }

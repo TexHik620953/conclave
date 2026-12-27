@@ -1,31 +1,17 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const context = await browser.newContext()
-await context.addInitScript(() => {
-  const Native = window.WebSocket
-  window.__conclaveSockets = []
-  window.WebSocket = class extends Native {
-    constructor(...args) {
-      super(...args)
-      window.__conclaveSockets.push(this)
+await runBrowser(async (page, host, project) => {
+  await page.addInitScript(() => {
+    window.__conclaveSockets = []
+    window.WebSocket = class extends window.WebSocket {
+      constructor(...args) {
+        super(...args)
+        window.__conclaveSockets.push(this)
+      }
     }
-  }
-})
-const page = await context.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+  })
+  const { workspace } = await openWorkspace(page, host, project)
 
   await page.goto(`${host}/workspaces/${workspace.slug}`)
   await page.locator('.connection .on').waitFor({ state: 'attached' })
@@ -53,11 +39,4 @@ try {
   assert.ok(created.ok, await created.text())
   await page.locator('.connection .on').waitFor({ state: 'attached' })
   await page.locator('.task-card').filter({ hasText: 'Reconnect task' }).waitFor()
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'w2', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

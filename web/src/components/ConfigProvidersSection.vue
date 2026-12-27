@@ -294,7 +294,7 @@ defineExpose({ startAdd, adding: addingProvider })
 
 <template>    <div class="config-grid">
       <aside class="provider-side">
-        <button v-for="p in providers" :key="p.name" :disabled="saving" :class="['provider-item', { active: selected === p.name }]" @click="selectProvider(p.name)">
+        <button v-for="p in providers" :key="p.name" :disabled="saving" :aria-pressed="selected === p.name" :class="['provider-item', { active: selected === p.name }]" @click="selectProvider(p.name)">
           <span class="provider-name">{{ p.name }}</span>
           <small>{{ Object.keys(p.models || {}).length }} configured · {{ p.auth === 'chatgpt' ? (cfg.chatgpt?.authenticated ? 'ChatGPT signed in' : 'ChatGPT login') : (p.has_key ? 'Key saved' : 'No key') }}</small>
         </button>

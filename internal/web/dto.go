@@ -173,7 +173,13 @@ func lightenPlan(plan map[string]any) {
 			if task == nil {
 				continue
 			}
-			light = append(light, lightTask(task))
+			item := lightTask(task)
+			// Before approval users need to see the exact edit boundaries.
+			// Running and historical tasks still use the compact summary.
+			if scope, ok := task["write_scope"]; ok {
+				item["write_scope"] = scope
+			}
+			light = append(light, item)
 		}
 		plan["tasks"] = light
 	}

@@ -6,17 +6,27 @@ const workspace = { id: 'ws_0123456789abcdef', slug: 'studio', path: 'D:\\privat
 const state = { session: { id: 'ses_123', mode: 'build' } }
 const parse = path => readRoute(new URL(path, 'http://localhost'))
 
-test('chat and team links restore the correct conversation', () => {
-  for (const mode of ['build', 'conclave']) {
-    const url = routePath({ workspace, view: 'chat', state: { session: { id: 'ses_1', mode } } })
-    assert.ok(!url.includes('ses_'))
-    const route = parse(url)
-    assert.equal(route.mode, mode)
-    assert.equal(route.view, 'chat')
-    assert.equal(route.session, 'ses_1')
+test('usage grouping survives reload and stays scoped to Usage', () => {
+  const usage = { workspace, view: 'usage' }
+  for (const usageGroup of ['models', 'sessions', 'runs']) {
+    const url = routePath({ ...usage, usageGroup })
+    assert.equal(parse(url).usageGroup, usageGroup)
   }
-  assert.equal(parse('/workspaces/studio/chat/1').session, 'ses_1')
-  assert.equal(parse('/workspaces/studio/team/ses_1').session, 'ses_1')
+  assert.equal(parse('/workspaces/studio/usage?group=other').usageGroup, 'models')
+  assert.equal(routePath({ ...usage, view: 'board', usageGroup: 'runs' }), '/workspaces/studio/board')
+})
+
+test('Chat and Team URLs translate between display names and conversation IDs', () => {
+  for (const [section, mode] of [['chat', 'build'], ['team', 'conclave']]) {
+    const base = `/workspaces/studio/${section}`
+    assert.equal(parse(base).mode, mode)
+    const url = routePath({ workspace, view: 'chat', state: { session: { id: 'ses_123', mode } } })
+    assert.equal(url, base + '/123')
+    assert.equal(parse(url).mode, mode)
+    assert.equal(parse(url).session, 'ses_123')
+    assert.deepEqual(parse(base + '/ses_123'), parse(url))
+  }
+  assert.equal(parse(routePath({ workspace })).mode, '')
 })
 
 test('only conversation links carry a session ID; local paths never appear', () => {
@@ -42,21 +52,13 @@ test('settings and home work without a project', () => {
   assert.equal(parse('/settings/unknown').tab, 'profiles')
 })
 
-test('workspace-id bookmarks and canonical team links resolve; removed legacy URLs fall back to home', () => {
+test('workspace-id bookmarks resolve; old query and mode names are ignored', () => {
   const old = parse(`/w/${workspace.id}/board`)
   assert.equal(old.byId, true)
   assert.equal(old.workspace, workspace.id)
   assert.equal(parse('/?workspace=D%3A%5Cprivate%5Cproject&view=chat&session=ses_123&mode=build').workspace, '')
   assert.equal(parse('/workspaces/studio/conclave/ses_123').mode, '')
   assert.equal(parse('/w/ws_123/team/ses_456').session, 'ses_456')
-})
-test('Team has a canonical public address while the API keeps its existing mode', () => {
-  const team = { workspace, view: 'chat', state: { session: { id: 'ses_123', mode: 'conclave' } } }
-  assert.equal(routePath(team), '/workspaces/studio/team/123')
-  assert.deepEqual(parse(routePath(team)), parse('/workspaces/studio/team/123'))
-  assert.equal(parse('/workspaces/studio/team').mode, 'conclave')
-  assert.equal(parse('/workspaces/studio/chat').mode, 'build')
-  assert.equal(parse(routePath({ workspace })).mode, '')
 })
 
 test('detail URLs encode only the selected task or question, including reserved characters', () => {

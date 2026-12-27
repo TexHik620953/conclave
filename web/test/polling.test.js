@@ -1,10 +1,10 @@
 import { test } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { createPoller } from '../src/polling.js'
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-test('poller coalesces concurrent triggers and stops when inactive', async () => {
+test('poller coalesces concurrent triggers and stops when inactive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   let hidden = false
   let calls = 0
   let release
@@ -15,50 +15,47 @@ test('poller coalesces concurrent triggers and stops when inactive', async () =>
       if (calls === 1) await new Promise(resolve => { release = resolve })
       return true
     },
-    shouldRun: () => calls < 4,
     hidden: () => hidden,
   })
   poller.start(true)
-  await sleep(5)
   poller.trigger()
   poller.trigger()
   assert.equal(calls, 1)
   release()
-  await sleep(5)
+  await setImmediate()
+  t.mock.timers.tick(0)
   assert.equal(calls, 2, 'one deferred run after the in-flight read')
   // Hidden tab cancels scheduled polling and does not run network reads.
   hidden = true
   poller.visibility()
-  await sleep(10)
-  const before = calls
-  await sleep(50)
-  assert.equal(calls, before)
+  await setImmediate()
+  t.mock.timers.tick(100)
+  assert.equal(calls, 2)
   hidden = false
   poller.visibility()
-  await sleep(30)
-  assert.ok(calls > before)
+  await setImmediate()
+  assert.equal(calls, 3)
   poller.stop()
-  const stoppedAt = calls
-  await sleep(60)
-  assert.equal(calls, stoppedAt, 'stop clears timers')
+  t.mock.timers.tick(100)
+  assert.equal(calls, 3, 'stop clears timers')
 })
 
-test('poller backs off after failures and resets after success', async () => {
+test('poller backs off after failures and resets after success', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
   const times = []
   const poller = createPoller({
     interval: 20,
     maxBackoff: 80,
     run: async () => {
       times.push(Date.now())
-      return false
+      return times.length >= 3
     },
   })
   poller.start(true)
-  await sleep(180)
+  for (let i = 0; i < 14; i++) {
+    await setImmediate()
+    t.mock.timers.tick(10)
+  }
   poller.stop()
-  assert.ok(times.length >= 3, `expected retries, got ${times.length}`)
-  const firstGap = times[1] - times[0]
-  const secondGap = times[2] - times[1]
-  assert.ok(firstGap >= 15, `first backoff gap ${firstGap}`)
-  assert.ok(secondGap >= firstGap + 10, `backoff did not grow: ${firstGap}, ${secondGap}`)
+  assert.deepEqual(times, [0, 40, 120, 140])
 })

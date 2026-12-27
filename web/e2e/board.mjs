@@ -1,20 +1,9 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
+import { assertTypography } from './design.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project) => {
+  const { workspace } = await openWorkspace(page, host, project)
   await page.goto(`${host}/workspaces/${workspace.slug}/board`)
   await page.locator('.task-card').first().waitFor()
   assert.match(await page.locator('.board-stats').innerText(), /0 of 2 completed/)
@@ -56,22 +45,33 @@ try {
   assert.match(await detail.locator('.blocker-history summary').innerText(), /Earlier blockers \(1\)/)
 
   await detail.getByRole('tab', { name: /Result/ }).click()
-  await detail.locator('.result-version').first().waitFor()
+  await detail.locator('.result-version .markdown').first().waitFor()
+  await assertTypography(detail)
   assert.match(await detail.locator('.result-pane').innerText(), /Implemented API successfully/)
   assert.match(await detail.locator('.result-actions').innerText(), /Review result/)
 
   await detail.getByRole('tab', { name: /Comments & activity/ }).click()
   await detail.locator('.comment').filter({ hasText: 'Looks good' }).waitFor()
-  await detail.locator('.comment-box textarea').fill('New comment')
+  await detail.locator('.comment-box textarea').fill('**New comment**\n\n<button>project markup</button>\n\n![illustration](/test-image.png)')
   await detail.getByRole('button', { name: 'Comment', exact: true }).click()
   await detail.locator('.comment').filter({ hasText: 'New comment' }).waitFor()
+  assert.equal(await detail.locator('.comment strong').innerText(), 'New comment')
+  assert.equal(await detail.locator('.comment button, .comment img').count(), 0)
+  assert.match(await detail.locator('.comments').innerText(), /<button>project markup<\/button>/)
   assert.match(await detail.locator('.task-detail-tabs button.active').innerText(), /Comments & activity/)
 
   await detail.getByRole('tab', { name: /Execution logs/ }).click()
   await detail.locator('.log-toolbar').waitFor()
   await detail.locator('.log-list').waitFor()
   assert.match(await detail.locator('.log-list').innerText(), /Implementing API/)
-  assert.equal(await detail.locator('.log-live').textContent(), 'Live')
+  assert.equal(await detail.locator('.log-live').count(), 0, 'completed attempt must not appear live')
+  assert.equal(await detail.locator('.log-recorded').textContent(), 'Recorded')
+  await assertTypography(detail)
+  await detail.getByRole('button', { name: 'Execution attempt' }).click()
+  await detail.getByRole('option', { selected: true }).waitFor()
+  await page.keyboard.press('Escape')
+  await detail.getByRole('listbox').waitFor({ state: 'hidden' })
+  assert.ok(await detail.isVisible(), 'Escape must close only the attempt selector')
   assert.equal(await detail.getByRole('button', { name: 'Refresh', exact: true }).count(), 0)
 
   await page.keyboard.press('Escape')
@@ -116,7 +116,14 @@ try {
   await newCard.waitFor()
   await newCard.click()
   await detail.waitFor()
-  await detail.getByRole('button', { name: 'More task actions' }).click()
+  const more = detail.getByRole('button', { name: 'More task actions' })
+  await more.click()
+  await detail.getByRole('menuitem', { name: 'Delete task' }).focus()
+  await page.keyboard.press('Escape')
+  await detail.getByRole('menu').waitFor({ state: 'hidden' })
+  assert.ok(await detail.isVisible(), 'Escape must close only the task menu')
+  assert.ok(await more.evaluate(el => el === document.activeElement))
+  await more.click()
   await page.locator('.task-more-menu').getByRole('menuitem', { name: 'Delete task' }).click()
   await page.locator('.confirm-dialog').waitFor()
   await page.keyboard.press('Escape')
@@ -134,7 +141,7 @@ try {
   await docsCard.dragTo(readyColumn)
   await readyColumn.locator('.task-card').filter({ hasText: 'Write docs' }).waitFor()
   await readyColumn.locator('.task-card').filter({ hasText: 'Write docs' }).dragTo(page.locator('.board-column.in_progress'))
-  await page.waitForTimeout(300)
+  await page.locator('.task-card.dragging').waitFor({ state: 'detached' })
   assert.equal(await page.locator('.board-column.in_progress .task-card').filter({ hasText: 'Write docs' }).count(), 0)
   assert.equal(await readyColumn.locator('.task-card').filter({ hasText: 'Write docs' }).count(), 1)
   await readyColumn.locator('.task-card').filter({ hasText: 'Write docs' }).dragTo(page.locator('.board-column.backlog'))
@@ -153,11 +160,45 @@ try {
   assert.ok(overflow <= 1, `board overflow ${overflow}px on mobile`)
   await page.keyboard.press('Escape')
   await detail.waitFor({ state: 'hidden' })
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'board', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.reload()
+  const row = page.locator('.board-list-row').filter({ hasText: 'Write docs' })
+  await row.waitFor()
+  assert.ok(await row.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight && el.scrollWidth <= el.clientWidth))
+  await row.press('Enter')
+  await detail.waitFor()
+  await page.keyboard.press('Escape')
+  await detail.waitFor({ state: 'hidden' })
+  assert.ok(await row.evaluate(el => el === document.activeElement))
+  await page.getByRole('button', { name: 'Kanban view' }).click()
+  await readyColumn.locator('.task-card').waitFor()
+
+  // Show the previous attempt while the new attempt's first read is still
+  // in flight. Go encodes the unfinished timestamp as its zero time.
+  const replay = structuredClone(taskApi)
+  replay.task.status = 'in_progress'
+  replay.attempts.push({ id: 'second', status: 'running', worker: 'coder', attempt_no: 2, finished_at: '0001-01-01T00:00:00Z' })
+  await page.route('**/api/board/task/detail?*', route => route.fulfill({ json: replay }))
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const liveRequest = '**/api/board/task/logs?*attempt=second'
+  await page.route(liveRequest, async route => {
+    await gate
+    await route.fulfill({ json: { logs: [{ kind: 'assistant', content: 'New attempt' }] } })
+  })
+  await page.goto(`${host}/workspaces/${workspace.slug}/board/${reviewTaskId}`)
+  const requested = page.waitForRequest(liveRequest)
+  await detail.getByRole('tab', { name: 'Execution logs' }).click()
+  await requested
+  await detail.locator('.log-live').waitFor()
+  await detail.getByRole('button', { name: 'Execution attempt' }).click()
+  await detail.getByRole('option', { name: /Attempt #1/ }).click()
+  await detail.locator('.log-recorded').waitFor()
+  await detail.getByText('Implementing API').waitFor()
+  const late = page.waitForResponse(liveRequest)
+  release()
+  await (await late).finished()
+  assert.match(await detail.locator('.log-list').innerText(), /Implementing API/)
+  assert.equal(await detail.locator('.log-live').count(), 0)
+  await assertTypography(detail)
+})

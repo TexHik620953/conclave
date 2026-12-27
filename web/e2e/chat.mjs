@@ -1,47 +1,68 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 import { join } from 'node:path'
+import { assertTypography } from './design.mjs'
 
-const [host, root] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const context = await browser.newContext()
-const page = await context.newPage()
-page.setDefaultTimeout(6000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-const button = name => page.getByRole('button', { name, exact: true })
-const editor = page.getByLabel('Message', { exact: true })
-const idle = () => page.locator('.new-chat:enabled').waitFor()
-const answer = async n => {
-  await page.getByText(`Answer ${n}`, { exact: true }).first().waitFor()
-  await idle()
-}
-const send = async text => {
-  await editor.fill(text)
-  await editor.press('Enter')
-}
-async function layout(width, label) {
-  await page.setViewportSize({ width, height: 740 })
-  await editor.waitFor()
-  for (const selector of ['.chat-shell', '.chat-scroll', '.composer', '.composer-wrap']) {
-    const overflow = await page.locator(selector).evaluate(el => el.scrollWidth - el.clientWidth)
-    assert.ok(overflow <= 1, `${selector} overflow ${overflow}px at ${width}px`)
+await runBrowser(async (page, host, project) => {
+  const button = name => page.getByRole('button', { name, exact: true })
+  const editor = page.getByLabel('Message', { exact: true })
+  const idle = () => page.locator('.new-chat:enabled').waitFor()
+  const answer = async n => {
+    await page.getByText(`Answer ${n}`, { exact: true }).first().waitFor()
+    await idle()
   }
-  if (process.env.CHAT_SHOTS) {
-    await page.screenshot({path: join(process.env.CHAT_SHOTS, `${label}-${width}.png`)})
+  const send = async text => {
+    await editor.fill(text)
+    await editor.press('Enter')
   }
-}
-try {
-  const res = await page.request.post(host + '/api/workspace/open', {data:{path: root}})
-  assert.ok(res.ok(), await res.text())
-  const {workspace} = await res.json()
+  async function layout(width, label, height = 740) {
+    await page.setViewportSize({ width, height })
+    await editor.waitFor()
+    await assertTypography(page.locator('.chat-shell'))
+    const overflow = await page.locator('.chat-shell, .chat-scroll, .composer, .composer-wrap').evaluateAll(
+      items => items.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className))
+    assert.deepEqual(overflow, [], `${label} at ${width}×${height}`)
+    if (process.env.CHAT_SHOTS) {
+      await page.screenshot({path: join(process.env.CHAT_SHOTS, `${label}-${width}.png`), animations: 'disabled'})
+    }
+  }
+  const { workspace } = await openWorkspace(page, host, project)
   await page.goto(`${host}/workspaces/${workspace.slug}`)
   await page.locator('.connection .on').waitFor({state:'attached'})
-  await layout(375, 'empty')
-  await layout(1280, 'empty')
+  for (const [width, height] of [[1280, 720], [320, 568], [640, 320]]) {
+    await layout(width, 'empty', height)
+    await page.waitForFunction(() => {
+      const title = document.querySelector('.empty-state h2').getBoundingClientRect()
+      return title.top >= document.querySelector('.topbar').getBoundingClientRect().bottom &&
+        document.querySelector('.starters').getBoundingClientRect().bottom <= document.querySelector('.chat-scroll').getBoundingClientRect().bottom + 1
+    })
+    await editor.fill('/')
+    const menu = page.getByRole('listbox', { name: 'Commands' })
+    await menu.waitFor()
+    await assertTypography(menu)
+    const box = await menu.boundingBox()
+    assert.ok(box.y >= (await page.locator('.topbar').boundingBox()).height && box.x >= 0 && box.x + box.width <= width &&
+      box.y + box.height <= (await editor.boundingBox()).y, `Commands at ${width}×${height}: ${JSON.stringify(box)}`)
+    await editor.press('End')
+    await menu.getByRole('option', { selected: true }).filter({ hasText: '/help' }).waitFor()
+    await page.waitForFunction(() => {
+      const selected = document.querySelector('.command-menu-list [aria-selected=true]').getBoundingClientRect()
+      const list = document.querySelector('.command-menu-list').getBoundingClientRect()
+      return selected.top >= list.top - 1 && selected.bottom <= list.bottom + 1
+    })
+    await editor.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    assert.ok(await editor.evaluate(el => el === document.activeElement))
+    await editor.fill('')
+    await button('Reasoning effort').click()
+    const effort = page.getByRole('listbox', { name: 'Reasoning effort' })
+    const rect = await effort.boundingBox()
+    assert.ok(rect.y >= 0 && rect.y + rect.height <= height, `Effort at ${width}×${height}: ${JSON.stringify(rect)}`)
+    await page.keyboard.press('Escape')
+    await effort.waitFor({ state: 'hidden' })
+    assert.ok(await button('Reasoning effort').evaluate(el => el === document.activeElement))
+  }
+  await page.setViewportSize({ width: 1280, height: 800 })
   await send('/models')
   await page.getByLabel('Search models').fill('second')
   await page.locator('.model-group button').click()
@@ -89,7 +110,14 @@ try {
   await button('Continue').click()
   await answer(5)
   await layout(320, 'chat')
-  await layout(1280, 'chat')
+  for (const [width, height] of [[1280, 800], [390, 844]]) {
+    await layout(width, 'chat', height)
+    await editor.click()
+    assert.ok(await editor.evaluate(el => el === document.activeElement))
+    await editor.press('Shift+Enter')
+    assert.equal(await editor.inputValue(), '\n')
+    await editor.fill('')
+  }
   await editor.fill('keep this draft')
   await page.locator('.user-actions').last().getByText('Revert').click()
   await button('Revert to input').click()
@@ -126,15 +154,15 @@ try {
   await button('Open source chat').click()
   await page.waitForURL(chat)
   // A second tab takes over the workspace. Stale controls must not affect it.
-  const second = await context.newPage()
-  second.setDefaultTimeout(6000)
+  const { state: { session } } = await (await page.request.get(`${host}/api/state?id=${workspace.id}`)).json()
+  const second = await page.context().newPage()
   await second.goto(chat)
   await second.locator('.new-chat:enabled').click()
   await second.locator('.starters').waitFor()
   const active = second.url()
   for (const action of ['chat/revert', 'chat/fork', 'chat/regenerate', 'chat/continue', 'compact', 'cancel', 'plan-only', 'model', 'effort']) {
     const result = await page.request.post(`${host}/api/${action}`, { data: {
-      id: workspace.id, session_id: chat.split('/').at(-1), mode: 'build', index: 0, operation_id: 'stale-' + action,
+      id: workspace.id, session_id: session.id, mode: session.mode, index: 0, operation_id: 'stale-' + action,
     } })
     assert.equal(result.status(), 409, action)
   }
@@ -145,11 +173,4 @@ try {
   await answer(3)
   assert.equal(await editor.inputValue(), 'Keep unsent text')
   await second.close()
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'chat', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

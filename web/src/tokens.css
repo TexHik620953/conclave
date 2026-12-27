@@ -21,19 +21,40 @@
   --red: #ff8989;
   --yellow: #f7c471;
   --pink: #d9a3a3;
-  --radius: 14px;
+  --radius: 12px;
+  --radius-control: 8px;
+  --control: 40px;
+  --control-small: 32px;
+  --page-inset: 32px;
+  --conversation-width: 800px;
+  --font-ui: "Inter Variable", system-ui, sans-serif;
+  --caption: 12px/16px var(--font-ui);
+  --label: 500 13px/20px var(--font-ui);
+  --body: 14px/20px var(--font-ui);
+  --reading: 15px/24px var(--font-ui);
+  --section: 600 16px/24px var(--font-ui);
+  --dialog-title: 600 20px/28px var(--font-ui);
+  --heading: 600 24px/32px var(--font-ui);
+  --display: 600 32px/40px var(--font-ui);
   --user-bg: #1d2929;
   --user-border: #2f4241;
-  font: 14px/1.5 "Inter Variable", system-ui, sans-serif;
-  letter-spacing: -.012em;
+  font: var(--body);
+  letter-spacing: normal;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+}
+@media (max-width: 740px) {
+  :root, .app-shell[data-mode] {
+    --page-inset: 16px;
+    --display: 600 24px/32px var(--font-ui);
+    --dialog-title: 600 18px/24px var(--font-ui);
+  }
 }
 :root {
   color: var(--text);
   background: var(--bg);
 }
-.app-shell[data-mode="conclave"] {
+.app-shell[data-mode="conclave"], .app-dialog-backdrop[data-mode="conclave"] {
   --accent: #bda7ff;
   --accent-strong: #a28aef;
   --accent-rgb: 189,167,255;

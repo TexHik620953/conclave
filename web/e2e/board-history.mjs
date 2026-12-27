@@ -1,20 +1,8 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
 
-const [host, project, oldId, replacementId, conflictTaskId] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-
-try {
-  const res = await page.request.post(host + '/api/workspace/open', { data: { path: project } })
-  assert.ok(res.ok(), await res.text())
-  const { workspace } = await res.json()
+await runBrowser(async (page, host, project, oldId, replacementId, conflictTaskId) => {
+  const { workspace } = await openWorkspace(page, host, project)
   const wsId = workspace.id
   const base = `${host}/workspaces/${workspace.slug}/board`
 
@@ -44,6 +32,7 @@ try {
   assert.match(await detail.innerText(), new RegExp(oldId + ' · Old replaced task'))
   assert.match(await detail.innerText(), /REPLACES/i)
   const outcome = detail.locator('.detail-outcome')
+  await outcome.locator('.outcome-text').waitFor()
   assert.match(await outcome.innerText(), /approved/i)
   assert.match(await outcome.innerText(), /passed/i)
   assert.match(await outcome.innerText(), /abc123de/)
@@ -58,6 +47,16 @@ try {
   await page.locator('.board-column.cancelled .task-card').waitFor()
   assert.equal(await page.getByRole('button', { name: /^Cancelled/ }).getAttribute('aria-pressed'), 'true')
 
+  // Closing a task returns to its filtered list. Back should leave the list
+  // instead of reopening the dialog we just dismissed.
+  await cancelledCard.click()
+  await detail.waitFor()
+  await page.keyboard.press('Escape')
+  await page.waitForURL(base + '?filter=cancelled')
+  await page.goBack()
+  await page.waitForURL(base)
+  await page.locator('.board-column.done .task-card').first().waitFor()
+
   // Run filter and reload restore the selection.
   await page.getByRole('button', { name: /^Done/ }).click()
   await page.getByLabel('Filter by run').click()
@@ -68,7 +67,7 @@ try {
   await page.reload()
   await page.locator('.task-card').filter({ hasText: 'Replacement task' }).waitFor()
   assert.equal(await page.locator('.task-card').count(), 1)
-  assert.match(await page.locator('.board-actions .app-select-value').innerText(), /run_alpha/)
+  assert.match(await page.getByRole('button', { name: 'Filter by run' }).innerText(), /run_alpha/)
   await page.getByLabel('Filter by run').click()
   await page.getByRole('option', { name: 'All runs' }).click()
   await page.waitForFunction(() => document.querySelectorAll('.task-card').length >= 6)
@@ -130,11 +129,4 @@ try {
   await detail.waitFor({ state: 'hidden' })
   await page.waitForFunction(() => document.activeElement?.id === 'board-title')
   assert.equal(await page.evaluate(() => document.querySelector('.app-shell').hasAttribute('inert')), false)
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'board-history', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})

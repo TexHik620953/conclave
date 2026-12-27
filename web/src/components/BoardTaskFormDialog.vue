@@ -104,7 +104,8 @@ async function save() {
 defineExpose({ openNew, openEdit })
 </script>
 
-<template>    <AppDialog :open="formOpen" panel-class="wide task-modal" title-id="task-form-title" initial-focus="input[placeholder='Short, actionable task title']" fallback-focus="#board-title" @close="formOpen = false">
+<template>
+    <AppDialog :open="formOpen" panel-class="wide task-modal" title-id="task-form-title" initial-focus="#task-title" fallback-focus="#board-title" @close="formOpen = false">
         <header class="modal-head">
           <div>
             <span class="modal-eyebrow">Board task</span>
@@ -120,8 +121,8 @@ defineExpose({ openNew, openEdit })
             <h4>Basics</h4>
             <label class="field full">
               <span>Title <em>*</em></span>
-              <input ref="titleInput" v-model="form.title" :class="{ invalid: formError }" :aria-invalid="!!formError" autofocus placeholder="Short, actionable task title" @input="formError = ''" />
-              <small v-if="formError" class="field-error">{{ formError }}</small>
+              <input id="task-title" ref="titleInput" v-model="form.title" required :class="{ invalid: formError }" :aria-invalid="!!formError" :aria-describedby="formError ? 'task-title-error' : undefined" autofocus placeholder="Short, actionable task title" @input="formError = ''" />
+              <small v-if="formError" id="task-title-error" class="field-error" role="alert">{{ formError }}</small>
             </label>
             <label class="field full">
               <span>Description</span>
@@ -152,15 +153,15 @@ defineExpose({ openNew, openEdit })
             <div class="form-row">
               <div class="field">
                 <span>Complexity <em>*</em></span>
-                <div class="choice-row">
-                  <button v-for="n in 5" :key="n" type="button" :class="{ active: form.complexity === n }" @click="form.complexity = n">{{ n }}</button>
+                <div class="choice-row" role="group" aria-label="Complexity">
+                  <button v-for="n in 5" :key="n" type="button" :aria-pressed="form.complexity === n" :class="{ active: form.complexity === n }" @click="form.complexity = n">{{ n }}</button>
                 </div>
                 <small>1 — trivial · 5 — expert. Determines which worker tier can take it.</small>
               </div>
               <div class="field">
                 <span>Priority <em>*</em></span>
-                <div class="choice-row priority-row">
-                  <button v-for="n in 5" :key="n" type="button" :class="{ active: form.priority === n }" @click="form.priority = n">{{ n }}</button>
+                <div class="choice-row priority-row" role="group" aria-label="Priority">
+                  <button v-for="n in 5" :key="n" type="button" :aria-pressed="form.priority === n" :class="{ active: form.priority === n }" @click="form.priority = n">{{ n }}</button>
                 </div>
                 <small>5 runs first. Lower priority tasks age in the queue.</small>
               </div>
@@ -210,7 +211,7 @@ defineExpose({ openNew, openEdit })
             <label class="field full">
               <span>Write scope</span>
               <input v-model="form.write_scope" placeholder="internal/api, web/src, docs" />
-              <small>Directories or files the worker is expected to change.</small>
+              <small>Files or directories the worker can change. Use paths relative to the repository root.</small>
             </label>
             <label class="field full">
               <span>Acceptance criteria</span>

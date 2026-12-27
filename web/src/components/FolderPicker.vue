@@ -75,7 +75,7 @@ defineExpose({ show })
       <input id="workspace-path" ref="locationInput" v-model="path" :disabled="busy" spellcheck="false" autocomplete="off" placeholder="Paste a folder path" @input="request++; loading = false; error = ''"/>
       <button class="icon-btn" title="Browse this path" aria-label="Browse this path" :disabled="busy || !path.trim()"><ArrowRight/></button>
     </form>
-    <div ref="listing" class="listing" :aria-busy="loading">
+    <div ref="listing" class="listing" :aria-busy="loading" role="group" aria-label="Subfolders">
       <p v-if="loading" role="status">Reading folders…</p>
       <p v-else-if="dirty">Press Enter to browse this path.</p>
       <p v-else-if="!directory?.dirs?.length">No visible subfolders</p>
@@ -101,21 +101,42 @@ defineExpose({ show })
 </template>
 
 <style scoped>
-dialog { padding: clamp(16px,4vw,24px); width: min(570px,94vw); max-height: 92dvh; border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 16px; }
+dialog { padding: 24px; width: min(600px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 16px; }
 dialog::backdrop { background: #030609aa; }
 header, footer, .location, .listing button { display: flex; align-items: center; gap: 8px; }
 header { justify-content: space-between; }
-h2 { font-size: 19px; font-weight: 600; letter-spacing: -.025em; }
-label { display: block; margin: 18px 0 7px; color: var(--muted); font-size: 13px; }
-.icon-btn { flex: none; height: 38px; width: 36px; }
-input { width: 100%; min-width: 0; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); padding: 9px 10px; font-size: 13px; }
-.listing { margin: 12px 0; background: var(--bg-2); border: 1px solid var(--border-soft); border-radius: 10px; height: clamp(130px,32dvh,310px); padding: 6px; overflow: auto; }
-.listing button { text-align: left; width: 100%; padding: 10px; border-radius: 6px; color: var(--muted); }
+h2 { font: var(--dialog-title); }
+label { display: block; margin: 16px 0 8px; color: var(--muted); font: var(--label); }
+.icon-btn { flex: none; height: var(--control); width: var(--control); }
+input { width: 100%; min-width: 0; border-radius: var(--radius-control); border: 1px solid var(--border); background: var(--bg); padding: 0 12px; font: var(--body); height: var(--control); }
+.listing { margin: 12px 0; background: var(--bg-2); border: 1px solid var(--border-soft); border-radius: var(--radius); height: clamp(128px,36dvh,320px); padding: 8px; overflow: auto; }
+.listing button { text-align: left; width: 100%; min-height: 40px; padding: 8px 12px; border-radius: 6px; color: var(--text); font: var(--body); }
 .listing button:hover { color: var(--text); background: var(--panel-2); }
 .listing button span { flex: 1; overflow-wrap: anywhere; }
 .listing button svg:first-child { color: var(--accent); }
+.listing button svg:last-child { color: var(--dim); }
 p { color: var(--muted); padding: 12px; font-size: 13px; overflow-wrap: anywhere; }
 [role=alert] { color: var(--red); padding: 10px 0 0; }
-footer { margin-top: 20px; justify-content: flex-end; }
-@media(max-width: 550px) { input { font-size: 16px; } .location { gap: 4px; } }
+footer { margin-top: 24px; justify-content: flex-end; flex-wrap: wrap; }
+@media(max-width: 550px) {
+  dialog { padding: 16px; }
+  input { font-size: 16px; }
+  .location { display: grid; grid-template-columns: auto auto minmax(0, 1fr); }
+  .location input { grid-column: 1 / -1; grid-row: 1; }
+  .location button:last-child { justify-self: end; width: auto; padding-inline: 12px; gap: 8px; }
+  .location button:last-child::before { content: 'Browse'; font: var(--label); }
+  .listing { height: clamp(120px, 30dvh, 240px); }
+  footer .btn { padding-inline: 12px; }
+}
+@media (min-width: 551px) and (max-height: 480px) {
+  dialog[open] { width: min(760px, calc(100vw - 24px)); padding: 12px; }
+  dialog[open]:has(#new-folder-name) { display: grid; grid-template-columns: minmax(0, 1fr) max(220px, 40%); column-gap: 16px; }
+  header, [role=alert] { grid-column: 1 / -1; }
+  label { margin: 8px 0 4px; }
+  label[for=new-folder-name] { grid-area: 2 / 2; }
+  #new-folder-name { grid-area: 3 / 2; }
+  .listing { height: min(180px, calc(100dvh - 220px)); padding: 4px; margin: 8px 0 0; }
+  footer { margin-top: 8px; align-self: end; }
+  footer .btn { padding-inline: 12px; }
+}
 </style>

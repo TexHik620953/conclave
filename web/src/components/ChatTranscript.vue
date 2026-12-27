@@ -33,11 +33,11 @@ const props = defineProps({
   atBottom: { type: Boolean, default: true },
   unread: { type: Boolean, default: false },
 })
-const emit = defineEmits(['starter', 'revert', 'update:atBottom', 'update:unread'])
+const emit = defineEmits(['starter', 'revert', 'preview', 'update:atBottom', 'update:unread'])
 
 const scroller = ref(null)
+const empty = computed(() => !store.chat.length && !props.run?.goal && !store.pendingQuestion && !store.transcriptLoading)
 const liveSeconds = ref(0)
-const activeActions = ref(-1)
 const thinkingOpen = ref({})
 const thinkingEls = ref({})
 const thinkingAtBottom = ref({})
@@ -83,7 +83,7 @@ async function loadOlder() {
 function onScroll() {
   if (!scroller.value) return
   const el = scroller.value
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  const atBottom = empty.value || el.scrollHeight - el.scrollTop - el.clientHeight < 80
   emit('update:atBottom', atBottom)
   if (atBottom) emit('update:unread', false)
 }
@@ -93,7 +93,6 @@ function jumpBottom(smooth = true) {
   emit('update:atBottom', true)
   emit('update:unread', false)
 }
-function toggleActions(i) { activeActions.value = activeActions.value === i ? -1 : i }
 function toggleThinking(i) {
   thinkingOpen.value[i] = !thinkingOpen.value[i]
   if (thinkingOpen.value[i]) {
@@ -137,12 +136,12 @@ const pendingAskTitle = computed(() => {
   }))
 })
 
-watch(() => [store.chat.length, store.chat.at(-1)?.content, store.chat.at(-1)?.reasoning, store.phase], async () => {
+watch(() => [store.chat.length, store.chat.at(-1)?.content, store.chat.at(-1)?.reasoning, store.phase, props.run?.phase, props.run?.tasks?.map(t => t.status).join(',')], async () => {
   await nextTick()
   stickThinkingToBottom()
   if (!scroller.value) return
-  if (props.atBottom) {
-    scroller.value.scrollTop = scroller.value.scrollHeight
+  if (props.atBottom || empty.value) {
+    scroller.value.scrollTop = empty.value ? 0 : scroller.value.scrollHeight
     emit('update:unread', false)
   } else {
     emit('update:unread', true)
@@ -153,14 +152,21 @@ watch(() => store.pendingQuestion?.id, async id => {
   await nextTick()
   jumpBottom(false)
 })
+// A narrower viewport or a taller composer can push the latest message
+// and plan actions below the fold. Preserve the position for history readers.
+const resize = new ResizeObserver(() => {
+  if (props.atBottom && !empty.value && scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
+})
 onMounted(async () => {
   await nextTick()
   if (scroller.value) {
+    resize.observe(scroller.value)
     emit('update:atBottom', true)
-    scroller.value.scrollTop = scroller.value.scrollHeight
+    if (!empty.value) scroller.value.scrollTop = scroller.value.scrollHeight
   }
 })
 onBeforeUnmount(() => {
+  resize.disconnect()
   clearTimeout(copyTimer)
   if (clock) clearInterval(clock)
 })
@@ -169,23 +175,20 @@ defineExpose({ jumpBottom, scroller })
 
 <template>
   <div ref="scroller" class="chat-scroll" @scroll="onScroll">
-    <div v-if="!store.chat.length" class="empty-state">
-      <div class="empty-mark"><Users v-if="team"/><Mark v-else/></div>
-      <span class="empty-kicker">
-        {{ team ? 'Team session' : planning ? 'Plan mode' : 'Chat' }}
-        <i>·</i>
-        {{ store.workspace.project?.name }}
-      </span>
-      <h2>{{ team ? 'What should the team tackle?' : planning ? 'What should we plan?' : 'What are we building?' }}</h2>
-      <p class="empty-sub" v-if="team">Describe a goal. Review the plan before the team starts work.</p>
-      <p class="empty-sub" v-else-if="planning">Outline the change first. Nothing is edited until you switch to Act and send.</p>
-      <p class="empty-sub" v-else>Ask about the codebase, describe a change, or let the agent run a task in <strong>{{ store.workspace.project?.name }}</strong>.</p>
-      <div v-if="team" class="team-steps">
-        <div><span>1</span><b>Describe the goal</b><small>Say what outcome you need.</small></div>
-        <div><span>2</span><b>Review the plan</b><small>Nothing starts until you approve it.</small></div>
-        <div><span>3</span><b>Track the work</b><small>Tasks land on the Board.</small></div>
+    <div v-if="empty" class="empty-state">
+      <div class="empty-kicker">
+        <Users v-if="team"/><Mark v-else/>
+        <span>{{ store.workspace.project?.name }}</span>
       </div>
-      <p v-if="team" class="team-flow">Plans become tasks on the <button @click="store.view = 'board'">Board</button>; decisions arrive in <button @click="store.view = 'questions'">Questions</button>.</p>
+      <h2>{{ team ? 'What should the team tackle?' : planning ? 'What should we plan?' : 'What are we building?' }}</h2>
+      <p class="empty-sub" v-if="team">Describe a goal. You approve the plan and decide which changes to apply.</p>
+      <p class="empty-sub" v-else-if="planning">Explore the project in read-only mode. Switch to Act to make changes.</p>
+      <p class="empty-sub" v-else>Ask a question, describe a change or start with a suggestion.</p>
+      <div v-if="team" class="team-steps">
+        <div><span>1</span><b>Review the plan</b><small>Check tasks and roles before starting.</small></div>
+        <div><span>2</span><b>Follow the work</b><small>Track tasks on the <button @click="store.view = 'board'">Board</button> and answer <button @click="store.view = 'questions'">Questions</button>.</small></div>
+        <div><span>3</span><b>Review changes</b><small>Inspect the diff and checks before applying.</small></div>
+      </div>
       <div v-if="!team" class="starters">
         <button v-for="[icon, label, hint, text, planOnly] in starters" :key="label" :disabled="!!input.trim() || switching || store.busy" @click="emit('starter', { text, planOnly })">
           <span class="starter-icon"><component :is="icon"/></span>
@@ -200,8 +203,8 @@ defineExpose({ jumpBottom, scroller })
     </div>
     <template v-for="(turn, t) in turns" :key="turn.key">
       <article v-if="turn.kind === 'user'" class="msg user">
-        <div class="prompt-block" @click="toggleActions(turn.index)">{{ turn.item.content }}</div>
-        <div v-if="turn.item.messageIndex !== undefined" :class="['msg-actions', 'user-actions', { visible: activeActions === turn.index }]">
+        <div class="prompt-block">{{ turn.item.content }}</div>
+        <div v-if="turn.item.messageIndex !== undefined" class="msg-actions user-actions">
           <button @click.stop="copyText(turn.item.content, turn.index)">
             <Check v-if="copied === turn.index"/><Copy v-else/>{{ copied === turn.index ? 'Copied' : 'Copy' }}
           </button>
@@ -213,7 +216,7 @@ defineExpose({ jumpBottom, scroller })
 
       <article v-else class="msg assistant turn">
         <div class="assistant-avatar" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M18.2 7.8A7.2 7.2 0 1 0 18.2 16.2"/></svg>
+          <Users v-if="team"/><Mark v-else/>
         </div>
         <template v-for="{ item: m, index: i } in turn.entries" :key="m.id || m.messageIndex || i">
           <div v-if="m.kind === 'assistant'" class="turn-part assistant-part">
@@ -226,7 +229,7 @@ defineExpose({ jumpBottom, scroller })
               </button>
               <pre :ref="el => setThinkingRef(i, el)" :class="['thinking-body', { collapsed: !thinkingOpen[i] }]" @scroll="onThinkingScroll(i, $event)">{{ m.reasoning }}</pre>
             </div>
-            <div v-if="m.streaming && !m.content && !m.reasoning" class="assistant-pending">
+            <div v-if="m.streaming && !m.content && !m.reasoning && !conclave?.running" class="assistant-pending">
               <span class="spinner"></span>
               <span>{{ store.phase || 'thinking…' }}</span>
               <span class="elapsed">{{ elapsed }}s</span>
@@ -316,7 +319,7 @@ defineExpose({ jumpBottom, scroller })
       @action="conclaveAction"
       @preview="emit('preview')"
     />
-    <div v-if="store.busy && !liveInAssistant && !store.pendingQuestion" class="thinking" role="status">
+    <div v-if="store.busy && !conclave?.running && !liveInAssistant && !store.pendingQuestion" class="thinking" role="status">
       <span class="spinner"></span>
       <span class="thinking-phase">{{ store.phase || 'thinking…' }}</span>
       <span class="elapsed">{{ elapsed }}s</span>

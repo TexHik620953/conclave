@@ -8,7 +8,9 @@ import { readSignal, store, toast } from './store'
 // backoff and timer cleanup.
 export function useTaskLogs({ task, attempt, active }) {
   const logs = ref([])
+  let version = 0
   async function load() {
+    const request = ++version
     const taskId = task()?.id
     const attemptId = attempt()
     if (!taskId || !attemptId) {
@@ -16,10 +18,12 @@ export function useTaskLogs({ task, attempt, active }) {
       return true
     }
     try {
-      logs.value = (await api.taskLogs(store.workspace.id, taskId, attemptId, { signal: readSignal() })).logs || []
+      const data = await api.taskLogs(store.workspace.id, taskId, attemptId, { signal: readSignal() })
+      if (request !== version || taskId !== task()?.id || attemptId !== attempt()) return false
+      logs.value = data.logs || []
       return true
     } catch (e) {
-      if (e?.name !== 'AbortError' && !document.hidden) toast(e.message, 'error')
+      if (request === version && e?.name !== 'AbortError' && !document.hidden) toast(e.message, 'error')
       return false
     }
   }
@@ -31,17 +35,13 @@ export function useTaskLogs({ task, attempt, active }) {
   return {
     logs,
     load,
-    refresh() {
-      if (!active()) return load()
-      return poller.trigger()
-    },
     start() {
       if (!active() || document.hidden) { poller.stop(); return }
-      poller.start(false)
-      poller.visibility()
+      poller.start(true)
     },
-    stop() { poller.stop() },
+    stop() { version++; poller.stop() },
     reset() {
+      version++
       logs.value = []
       poller.stop()
     },

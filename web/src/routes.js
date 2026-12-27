@@ -3,6 +3,7 @@ const tabs = ['profiles', 'providers', 'mcp', 'search', 'server']
 const boardFilters = ['active', 'attention', 'done', 'cancelled']
 const tabName = value => tabs.includes(value) ? value : 'profiles'
 const boardFilter = value => boardFilters.includes(value) ? value : ''
+const usageGroup = value => ['sessions', 'runs'].includes(value) ? value : 'models'
 
 function decodeSegment(value) {
   try { return decodeURIComponent(value) } catch { return value }
@@ -36,10 +37,11 @@ export function readRoute(url) {
     question: view === 'questions' ? item : '',
     filter: view === 'board' ? boardFilter(params.get('filter')) : '',
     run: view === 'board' ? (params.get('run') || '') : '',
+    usageGroup: view === 'usage' ? usageGroup(params.get('group')) : 'models',
   }
 }
 
-export function routePath({ workspace, view, configTab, state, openTaskId, openQuestionId, boardFilter: filter, boardRun: run }, global) {
+export function routePath({ workspace, view, configTab, state, openTaskId, openQuestionId, boardFilter: filter, boardRun: run, usageGroup: group }, global) {
   if (global) return `/settings/${tabName(configTab)}`
   if (!workspace) return '/'
   const base = `/workspaces/${encodeURIComponent(workspace.slug)}`
@@ -48,6 +50,7 @@ export function routePath({ workspace, view, configTab, state, openTaskId, openQ
   const section = view === 'chat' && state?.session?.mode === 'conclave' ? 'team' : view
   const item = view === 'chat' ? encodeSession(state?.session?.id || '') : view === 'board' ? openTaskId : view === 'questions' ? openQuestionId : ''
   const params = new URLSearchParams()
+  if (view === 'usage' && usageGroup(group) !== 'models') params.set('group', group)
   if (view === 'board') {
     const chosen = boardFilter(filter)
     if (chosen && chosen !== 'active') params.set('filter', chosen)

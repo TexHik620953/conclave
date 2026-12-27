@@ -51,6 +51,7 @@ export function closeWorkspace() {
   store.compacting = false
   store.pendingQuestion = null
   store.conclave = null
+  store.pendingTeamAction = null
   store.reconcile = null
   store.openTaskId = ''
   store.openQuestionId = ''
@@ -62,6 +63,7 @@ export function closeWorkspace() {
   store.phase = ''
   store.connected = false
   store.usageRevision = 0
+  store.usageGroup = 'models'
   store.questionsRevision = 0
   store.resources = {}
   store.serverGeneration = ''

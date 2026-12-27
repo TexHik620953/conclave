@@ -65,7 +65,8 @@ function openAllWorkspaces() {
   closeWorkspaceMenu()
   closeMenu()
   switchWorkspace()
-}watch(menuOpen, open => {
+}
+watch(menuOpen, open => {
   if (open) menuClose.value?.focus()
 }, { flush: 'post' })
 
@@ -162,7 +163,10 @@ function onCommand(ev) {
   const text = (ev.detail || '').trim()
   if (text === '/models') openModels()
   else if (text === '/board') store.view = 'board'
-  else if (text === '/usage') store.view = 'usage'
+  else if (text === '/usage') {
+    store.usageGroup = 'models'
+    store.view = 'usage'
+  }
   else if (text === '/new') newSession()
   else if (text === '/help') toast('Enter sends · Shift+Enter adds a new line · type / for commands')
   else toast('Unknown command. Try /models, /board, /usage, /new, /compact')
@@ -206,20 +210,20 @@ function openModels() {
         @click="closeMenu(); switchWorkspace()"><Mark/>Conclave</button>
       <WorkspaceSwitcher ref="workspaceSwitcher" :records="workspaceRecords" @open="loadRecent" @select="switchRecentWorkspace" @all="openAllWorkspaces"/>
 
-      <nav class="nav" @click="closeMenu">
+      <nav class="nav" aria-label="Workspace" @click="closeMenu">
         <template v-for="[group, keys] in groups" :key="group">
           <span class="nav-group">{{ group }}</span>
           <button v-for="key in keys" :key="key" :class="{ active: activePage === key }" :aria-current="activePage === key ? 'page' : undefined" :disabled="changingPage || restoring" @click="navigate(key)">
             <component :is="pageMap[key][2]"/>{{ pageMap[key][1] }}
             <em v-if="store.counters[key]" class="nav-count">{{ store.counters[key] }}</em>
-            <em v-if="key === 'board' && store.board.queue?.running" class="live"></em>
+            <em v-if="key === 'board' && store.board.queue?.running" class="live" aria-label="Queue running"></em>
           </button>
         </template>
       </nav>
 
       <div class="side-bottom">
         <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
-        <button class="settings-link" :class="{ active: store.view === 'config' }" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
+        <button class="settings-link" :class="{ active: store.view === 'config' }" :aria-current="store.view === 'config' ? 'page' : undefined" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
         <div class="connection" role="status" aria-live="polite"><span :class="{ dot: true, on: store.connected }"></span>{{ store.connected ? 'Server connected' : 'Server offline' }}</div>
       </div>
     </aside>
@@ -243,8 +247,8 @@ function openModels() {
           </div>
         </div>
         <div class="topbar-controls" v-if="store.view === 'chat'">
-          <button class="btn ghost history-trigger" aria-label="History" title="History" @click="historyPanel.show()"><History/> History</button>
-          <button class="btn new-chat" :disabled="store.busy || changingPage || restoring" @click="newSession()"><Plus/> {{ newLabel(session?.mode) }}</button>
+          <button class="btn ghost history-trigger" aria-label="History" title="History" @click="historyPanel.show()"><History/><span>History</span></button>
+          <button class="btn new-chat" :aria-label="newLabel(session?.mode)" :title="newLabel(session?.mode)" :disabled="store.busy || changingPage || restoring" @click="newSession()"><Plus/><span>{{ newLabel(session?.mode) }}</span></button>
         </div>
       </header>
 

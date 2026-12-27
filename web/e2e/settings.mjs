@@ -1,28 +1,20 @@
 import assert from 'node:assert/strict'
-import { dumpFailure, instrumentPage } from './failure.mjs'
-import { chromium } from 'playwright-core'
+import { runBrowser, openWorkspace } from './browser.mjs'
+import { assertTypography } from './design.mjs'
 
-const [host, project] = process.argv.slice(2)
-const browser = await chromium.launch(process.env.CHROME_BIN
-  ? { executablePath: process.env.CHROME_BIN } : { channel: 'chrome' })
-const page = await browser.newPage()
-page.setDefaultTimeout(8000)
-instrumentPage(page)
-const errors = []
-page.on('pageerror', e => errors.push(e.message))
-const button = (name, exact = true) => page.getByRole('button', { name, exact })
-const tab = name => page.locator('.config-tabs').getByRole('button', { name, exact: true }).click()
-const field = label => page.locator('.config-shell .field').filter({
-  has: page.locator('span', { hasText: new RegExp('^' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') }),
-})
-const choose = async (label, option) => {
-  const control = field(label).locator('.app-select')
-  await control.locator('.app-select-trigger').click()
-  await control.getByRole('option', { name: option, exact: true }).click()
-}
-const config = async () => (await page.request.get(host + '/api/config')).json()
+await runBrowser(async (page, host, project) => {
+  const button = (name, exact = true) => page.getByRole('button', { name, exact })
+  const tab = name => page.locator('.config-tabs').getByRole('button', { name, exact: true }).click()
+  const field = (label, parent = page.locator('.config-shell')) => parent.locator('.field').filter({
+    has: page.locator('span', { hasText: new RegExp('^' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$') }),
+  })
+  const choose = async (label, option, parent) => {
+    const control = field(label, parent).locator('.app-select')
+    await control.locator('.app-select-trigger').click()
+    await control.getByRole('option', { name: option, exact: true }).click()
+  }
+  const config = async () => (await page.request.get(host + '/api/config')).json()
 
-try {
   await page.goto(host + '/settings/providers')
   await page.getByRole('heading', { name: 'Providers & models' }).waitFor()
   await page.locator('.provider-item.active').filter({ hasText: 'fake' }).waitFor()
@@ -59,6 +51,14 @@ try {
   const chainText = await chain.innerText()
   for (const role of ['Chat', 'Coordinator', 'Workers', 'Retry']) assert.match(chainText, new RegExp(role, 'i'))
   assert.match(chainText, /Up to \d+ concurrent workers/)
+  const worker = chain.locator('.worker-route').filter({ hasText: 'coder' })
+  await worker.waitFor()
+  assert.match(await worker.innerText(), /fake\/model\s*·\s*medium/)
+  assert.match(await worker.innerText(), /fake\/model\s*·\s*high/)
+  const coder = profileEditor.locator('.worker-row').filter({ has: button('Remove worker coder') })
+  await choose('Retry model', 'ollama/qwen3.5:9b', coder)
+  assert.match(await worker.innerText(), /ollama\/qwen3\.5:9b\s*·\s*high/)
+  await choose('Retry model', 'Same as model', coder)
   await choose('Agent effort', 'high')
   await page.locator('.dirty-pill').waitFor()
   assert.match(await profileEditor.locator('.save-profile').innerText(), /affects: Chat/)
@@ -84,7 +84,7 @@ try {
   await tab('MCP servers')
   await page.locator('.provider-item.active').filter({ hasText: 'local' }).waitFor()
   assert.ok(await field('Name').locator('input').isDisabled())
-  assert.equal(await field('Command').locator('input').inputValue(), 'npx -y pkg')
+  assert.equal(await field('Command').locator('input').inputValue(), 'fixture-mcp --stdio')
   assert.equal(await field('Environment, KEY=VALUE per line').locator('textarea').inputValue(), 'TOKEN=${SOME_MCP_TOKEN}')
   await page.locator('.provider-side .provider-item.add').click()
   await page.getByRole('heading', { name: 'New MCP server' }).waitFor()
@@ -92,11 +92,13 @@ try {
   await choose('Transport', 'http')
   await field('Server URL').locator('input').fill('https://example.com/mcp')
   await field('Headers, KEY=VALUE per line').locator('textarea').fill('Authorization=Bearer ${MCP_TOKEN}')
+  await page.getByRole('checkbox', { name: 'Enabled' }).uncheck()
   await button('Save MCP server').click()
   await page.getByText('MCP server saved').waitFor()
   await page.locator('.provider-side .provider-item').filter({ hasText: 'remote' }).waitFor()
   cfg = await config()
   assert.equal(cfg.mcp.remote.type, 'http')
+  assert.equal(cfg.mcp.remote.enabled, false)
   assert.equal(cfg.mcp.remote.url, 'https://example.com/mcp')
   assert.equal(cfg.mcp.remote.headers.Authorization, 'Bearer ${MCP_TOKEN}')
   assert.ok(await field('Name').locator('input').isDisabled())
@@ -149,33 +151,57 @@ try {
   assert.equal(cfg.server.address, '127.0.0.1:8899')
   assert.equal(await page.getByText(/config saved but not applied/).count(), 0)
 
-  for (const width of [1024, 640, 390, 320]) {
-    await page.setViewportSize({ width, height: 740 })
-    for (const name of ['Models', 'Profiles', 'MCP servers', 'Web search', 'Server']) {
-      await tab(name)
-      const overflow = await page.locator('.config-shell').evaluate(el => el.scrollWidth - el.clientWidth)
+  // Mount each section once. Only Profiles needs the low-height popup check.
+  for (const name of ['Models', 'MCP servers', 'Web search', 'Server', 'Profiles']) {
+    await tab(name)
+    for (const width of [1024, 768, 320]) {
+      await page.setViewportSize({ width, height: 740 })
+      const overflow = await page.locator('.config-shell, .config-tabs, .config-body, .worker-row, .provider-side').evaluateAll(
+        items => Math.max(...items.map(el => el.scrollWidth - el.clientWidth)))
       assert.ok(overflow <= 1, `${name} overflows by ${overflow}px at ${width}px`)
     }
+    await assertTypography(page.locator('.config-shell'))
   }
-  const opened = await page.request.post(host + '/api/workspace/open', {data: {path: project}})
-  assert.ok(opened.ok())
-  const {workspace} = await opened.json()
+  const select = coder.getByRole('button', { name: 'Retry model', exact: true })
+  const list = coder.getByRole('listbox')
+  for (const [width, height] of [[320, 740], [640, 320]]) {
+    await page.emulateMedia({ reducedMotion: height < 500 ? 'reduce' : 'no-preference' })
+    await page.setViewportSize({ width, height })
+    await select.click()
+    await list.waitFor()
+    assert.ok(await list.evaluate(el => {
+      const box = el.getBoundingClientRect()
+      return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth &&
+        el.clientHeight >= 40 && el.scrollWidth <= el.clientWidth + 1 && el.contains(document.activeElement)
+    }), `retry list clipped or unfocused at ${width}×${height}`)
+    await page.keyboard.press('End')
+    assert.ok(await list.getByRole('option').last().evaluate(el => el === document.activeElement))
+    await page.keyboard.press('Escape')
+    await list.waitFor({ state: 'hidden' })
+    assert.ok(await select.evaluate(el => el === document.activeElement))
+  }
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const { workspace } = await openWorkspace(page, host, project)
   await page.goto(`${host}/workspaces/${workspace.slug}/settings/profiles`)
-  const scope = page.locator('.profile-scope-row')
-  await scope.waitFor()
-  assert.match(await scope.innerText(), /For this project/)
-  assert.match(await scope.innerText(), /Default for new projects/)
+  await button('For this project').waitFor()
+  assert.equal(await button('Remove override').count(), 0)
+  await choose('Agent effort', 'low')
+  await button('Save for this project').click()
+  await button('Remove override').waitFor()
+  assert.equal((await config()).profiles.default.agent.effort, 'high')
+  await button('Global profile').click()
+  assert.equal(await button('Remove override').count(), 0)
+  assert.equal(await button('Delete profile').count(), 0)
+  await button('For this project').click()
+  await button('Remove override').click()
+  await button('Confirm delete').click()
+  await page.getByText('Project override removed').waitFor()
+  assert.equal(await field('Agent effort').locator('.app-select-value').innerText(), 'high')
+  assert.equal(await button('Remove override').count(), 0)
   const policy = page.locator('.policy-panel[open]')
   await policy.waitFor()
   assert.match(await policy.locator('[data-permission="shell"]').innerText(), /deny · global/)
   assert.match(await policy.locator('.policy-conflict').innerText(), /Workspace requested allow/)
   assert.match(await policy.locator('[data-permission="network"]').innerText(), /deny · workspace/)
   assert.ok(await policy.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
-  assert.deepEqual(errors, [])
-} catch (e) {
-  await dumpFailure(page, 'settings', errors)
-  console.error(page.url(), await page.locator('body').innerText(), errors)
-  throw e
-} finally {
-  await browser.close()
-}
+})
