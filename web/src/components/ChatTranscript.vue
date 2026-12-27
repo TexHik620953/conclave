@@ -84,9 +84,14 @@ async function loadOlder() {
     if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight - previousHeight + previousTop
   }
 }
+let observedWidth = 0
+let observedHeight = 0
 function onScroll() {
   if (!scroller.value) return
   const el = scroller.value
+  // A queued scroll can see the new layout before the resize callback has
+  // restored the bottom position. Keep the previous follow state until then.
+  if (el.clientWidth !== observedWidth || el.clientHeight !== observedHeight) return
   const atBottom = empty.value || el.scrollHeight - el.scrollTop - el.clientHeight < 80
   emit('update:atBottom', atBottom)
   if (atBottom) emit('update:unread', false)
@@ -159,7 +164,11 @@ watch(() => store.pendingQuestion?.id, async id => {
 // A narrower viewport or a taller composer can push the latest message
 // and plan actions below the fold. Preserve the position for history readers.
 const resize = new ResizeObserver(() => {
-  if (props.atBottom && !empty.value && scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
+  const el = scroller.value
+  if (!el) return
+  observedWidth = el.clientWidth
+  observedHeight = el.clientHeight
+  if (props.atBottom && !empty.value) el.scrollTop = el.scrollHeight
 })
 onMounted(async () => {
   await nextTick()

@@ -45,6 +45,12 @@ await runBrowser(async (page, host, project) => {
       assert.match(await planTasks.last().innerText(), /After: FIX/)
       const sizes = [[1280, 800], [390, 844], [320, 690]]
       for (const [width, height] of sizes) {
+        // A pending scroll event can arrive after layout but before ResizeObserver.
+        await page.evaluate(() => {
+          window.addEventListener('resize', () => {
+            document.querySelector('.chat-scroll').dispatchEvent(new Event('scroll'))
+          }, { once: true })
+        })
         await page.setViewportSize({ width, height })
         await assertTypography(banner)
         assert.ok(await banner.evaluate(el => el.scrollWidth <= el.clientWidth))
