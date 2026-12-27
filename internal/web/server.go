@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/texhik/conclave/internal/app"
@@ -16,6 +17,8 @@ import (
 var embedded embed.FS
 
 type Server struct {
+	lifecycle  sync.RWMutex
+	trash      func(string) error
 	mu         sync.Mutex
 	workspaces map[string]*workspace
 	registry   *workspaceRegistry
@@ -46,7 +49,7 @@ type workspace struct {
 }
 
 func NewServer() *Server {
-	return &Server{workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), operations: map[string]*operationEntry{}}
+	return &Server{trash: moveToTrash, workspaces: map[string]*workspace{}, registry: newRegistry(), global: event.New(), generation: domain.NewID("gen"), operations: map[string]*operationEntry{}}
 }
 
 func (ws *workspace) noteEvent(ev domain.Event) {
@@ -105,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/fs", s.fsList)
 	mux.HandleFunc("/api/workspace/open", s.openWorkspace)
 	mux.HandleFunc("/api/workspace", s.deleteWorkspace)
+	mux.Handle("POST /api/workspace/trash", http.NewCrossOriginProtection().Handler(s.idempotent(s.trashWorkspace)))
 	mux.HandleFunc("/api/workspaces", s.workspacesList)
 	mux.HandleFunc("/api/state", s.state)
 	mux.HandleFunc("/api/transcript", s.transcript)
@@ -157,5 +161,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/ws", s.websocket)
 	mux.HandleFunc("/ws/global", s.globalWebsocket)
 	mux.Handle("/", spaHandler())
-	return s.journal.observeAPI(mux)
+	// Closing an App must not race a command starting work or an open
+	// recreating the database. Websocket subscriptions end via App.Close.
+	return s.journal.observeAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			_, pattern := mux.Handler(r)
+			if pattern == "POST /api/workspace/trash" || (pattern == "/api/workspace" && r.Method == http.MethodDelete) {
+				s.lifecycle.Lock()
+				defer s.lifecycle.Unlock()
+			} else {
+				s.lifecycle.RLock()
+				defer s.lifecycle.RUnlock()
+			}
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }

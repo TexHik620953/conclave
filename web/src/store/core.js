@@ -42,6 +42,7 @@ export const store = reactive({
   workspaceNames: {},
   usageRevision: 0,
   usageGroup: 'models',
+  usageDays: '',
   questionsRevision: 0,
   resyncRevision: 0,
   transcriptMessages: [],

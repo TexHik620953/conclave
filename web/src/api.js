@@ -53,7 +53,7 @@ export const api = {
   questions: (id, status = '', opts = {}) => request('/api/questions?id=' + encodeURIComponent(id) + '&status=' + encodeURIComponent(status), opts),
   deleteQuestion: (id, setId) => request('/api/questions?id=' + encodeURIComponent(id) + '&set_id=' + encodeURIComponent(setId) + '&operation_id=' + encodeURIComponent(newOperationId()), { method: 'DELETE' }),
   answerQuestions: (id, setId, answers) => request('/api/questions/answer', { method: 'POST', body: JSON.stringify({ id, set_id: setId, answers }) }),
-  usage: (id, group = 'models', opts = {}) => request('/api/usage?id=' + encodeURIComponent(id) + '&group=' + group, opts),
+  usage: (id, group = 'models', { days, ...opts } = {}) => request('/api/usage?id=' + encodeURIComponent(id) + (days ? '&days=' + encodeURIComponent(days) : '') + '&group=' + group, opts),
   agents: (id, opts = {}) => request('/api/agents?id=' + encodeURIComponent(id), opts),
   config: (workspaceId) => request('/api/config' + (workspaceId ? '?id=' + encodeURIComponent(workspaceId) : '')),
   saveProvider: (payload) => request('/api/config/providers', { method: 'POST', body: JSON.stringify(payload) }),
@@ -76,6 +76,9 @@ export const api = {
   fs: (path = '') => request('/api/fs?path=' + encodeURIComponent(path)),
   workspaces: () => request('/api/workspaces'),
   forgetWorkspace: (id) => request('/api/workspace?id=' + encodeURIComponent(id), { method: 'DELETE' }),
+  trashWorkspace: (ws, scope, confirmation) => request('/api/workspace/trash', {
+    method: 'POST', body: JSON.stringify({ id: ws.id, last_opened: ws.last_opened, scope, confirmation }),
+  }),
   openWorkspace: (path, create = false) => request('/api/workspace/open', {
     method: 'POST', body: JSON.stringify({ path, create, new_only: create }),
   }),
@@ -147,8 +150,8 @@ function subscribe(path, handlers, onStatus) {
   return () => { closed = true; clearTimeout(retry); ws.close() }
 }
 
-export function connectGlobalEvents(handlers) {
-  return subscribe('/ws/global', handlers)
+export function connectGlobalEvents(handlers, onStatus) {
+  return subscribe('/ws/global', handlers, onStatus)
 }
 
 export function connectEvents(id, handlers, onStatus) {

@@ -48,6 +48,15 @@ func TestAggregatesByModelAndSession(t *testing.T) {
 	if !sessions[0].LastUsedAt.Equal(base.Add(2 * time.Minute)) {
 		t.Fatalf("last used = %s", sessions[0].LastUsedAt)
 	}
+	since := base.Add(time.Minute)
+	models, err = u.ByModelSince(ctx, since)
+	if err != nil || len(models) != 1 || models[0].InputTokens != 75 || models[0].Tasks != 1 {
+		t.Fatalf("model period: %+v %v", models, err)
+	}
+	sessions, err = u.BySessionSince(ctx, since)
+	if err != nil || len(sessions) != 2 || len(sessions[1].TaskIDs) != 1 || sessions[1].TaskIDs[0] != "T-2" || sessions[1].InputTokens != 50 {
+		t.Fatalf("session period: %+v %v", sessions, err)
+	}
 }
 
 func TestAggregatesIgnoreEmptySessionAndTaskCounts(t *testing.T) {

@@ -6,15 +6,23 @@ import { refreshTranscript, scheduleTranscriptRefresh } from './transcript.js'
 import { scheduleBoardRefresh, refreshBoard } from './board.js'
 import { createEventHandler } from './events.js'
 
-export async function openWorkspace(path, create, view = 'chat') {
+export async function openWorkspace(path, create, view = 'chat', mode = '') {
   const version = ++runtime.workspaceVersion
-  const payload = await api.openWorkspace(path, create)
+  let payload = await api.openWorkspace(path, create)
   if (version !== runtime.workspaceVersion) return
+  // Resolve a direct Chat / Team shortcut before rendering or pushing the URL.
+  if (mode && mode !== payload.state.session.mode) {
+    payload = await api.openSession(payload.workspace.id, '', mode)
+    if (version !== runtime.workspaceVersion) return
+    if (payload.missing) throw new Error('Conversation not found. Open the workspace to choose a conversation.')
+  }
   closeWorkspace()
   store.workspace = payload.workspace
   store.view = view
   applyPayload(payload, true)
+  const openedVersion = runtime.workspaceVersion
   await refreshTranscript(true)
+  if (openedVersion !== runtime.workspaceVersion) return
   let opened = false
   store._disconnect = connectEvents(store.workspace.id, handleEvent, connected => {
     store.connected = connected
@@ -64,6 +72,7 @@ export function closeWorkspace() {
   store.connected = false
   store.usageRevision = 0
   store.usageGroup = 'models'
+  store.usageDays = ''
   store.questionsRevision = 0
   store.resources = {}
   store.serverGeneration = ''

@@ -105,8 +105,16 @@ func (r *workspaceRegistry) register(path, name, key string) {
 		}
 		slug = uniqueSlug(name, path, used)
 	}
+	// Reopens can share a clock tick on Windows. The timestamp is both the
+	// browser's millisecond sort key and the version checked by Trash.
+	opened := time.Now().Truncate(time.Millisecond)
+	for _, item := range r.items {
+		if !opened.After(item.LastOpened) {
+			opened = item.LastOpened.Truncate(time.Millisecond).Add(time.Millisecond)
+		}
+	}
 	r.items[path] = WorkspaceRecord{
-		Path: path, Name: name, Slug: slug, Key: key, LastOpened: time.Now(),
+		Path: path, Name: name, Slug: slug, Key: key, LastOpened: opened,
 	}
 	r.saveLocked()
 }

@@ -88,6 +88,7 @@ export function useWorkspaceRoute({
       store.boardFilter = route.filter
       store.boardRun = route.run
       store.usageGroup = route.usageGroup
+      store.usageDays = route.usageDays
     } catch (e) {
       toast(e.message, 'error')
       closeWorkspace()

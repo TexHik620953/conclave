@@ -159,14 +159,19 @@ func insert(ctx context.Context, db interface {
 }
 
 func (s *Service) ByModel(ctx context.Context) ([]ModelAgg, error) {
+	return s.ByModelSince(ctx, time.Time{})
+}
+
+func (s *Service) ByModelSince(ctx context.Context, since time.Time) ([]ModelAgg, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT u.provider,u.model,
 		SUM(u.input_tokens),SUM(u.output_tokens),SUM(u.cached_tokens),SUM(u.reasoning_tokens),SUM(u.requests),SUM(u.transport_retries),
 		COALESCE((SELECT l.last_context FROM usage_records l WHERE l.provider=u.provider AND l.model=u.model ORDER BY julianday(l.created_at) DESC, l.rowid DESC LIMIT 1),0),
 		COALESCE((SELECT l.context_window FROM usage_records l WHERE l.provider=u.provider AND l.model=u.model ORDER BY julianday(l.created_at) DESC, l.rowid DESC LIMIT 1),0),
 		COUNT(DISTINCT CASE WHEN u.session_id<>'' THEN u.session_id END),
 		COUNT(DISTINCT CASE WHEN u.task_id<>'' THEN u.task_id END)
-		FROM usage_records u GROUP BY u.provider,u.model
-		ORDER BY SUM(u.input_tokens)+SUM(u.output_tokens) DESC, u.provider, u.model`)
+		FROM usage_records u WHERE (?1='' OR julianday(u.created_at)>=julianday(?1))
+		GROUP BY u.provider,u.model
+		ORDER BY SUM(u.input_tokens)+SUM(u.output_tokens) DESC, u.provider, u.model`, cutoff(since))
 	if err != nil {
 		return nil, err
 	}
@@ -183,10 +188,22 @@ func (s *Service) ByModel(ctx context.Context) ([]ModelAgg, error) {
 }
 
 func (s *Service) BySession(ctx context.Context) ([]SessionAgg, error) {
+	return s.BySessionSince(ctx, time.Time{})
+}
+
+func cutoff(since time.Time) string {
+	if since.IsZero() {
+		return ""
+	}
+	return since.UTC().Format(time.RFC3339Nano)
+}
+
+func (s *Service) BySessionSince(ctx context.Context, since time.Time) ([]SessionAgg, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT session_id,provider,model,
 		SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),SUM(reasoning_tokens),SUM(requests),SUM(transport_retries),
 		MAX(last_context),MAX(context_window),COUNT(DISTINCT CASE WHEN task_id<>'' THEN task_id END),MAX(created_at)
-		FROM usage_records GROUP BY session_id,provider,model`)
+		FROM usage_records WHERE (?1='' OR julianday(created_at)>=julianday(?1))
+		GROUP BY session_id,provider,model`, cutoff(since))
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +241,8 @@ func (s *Service) BySession(ctx context.Context) ([]SessionAgg, error) {
 		return nil, err
 	}
 	rows.Close()
-	taskRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT session_id,task_id FROM usage_records WHERE task_id<>'' ORDER BY session_id,task_id`)
+	taskRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT session_id,task_id FROM usage_records WHERE task_id<>''
+		AND (?1='' OR julianday(created_at)>=julianday(?1)) ORDER BY session_id,task_id`, cutoff(since))
 	if err != nil {
 		return nil, err
 	}

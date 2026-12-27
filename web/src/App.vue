@@ -1,9 +1,8 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Bell, Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, History, Kanban, Menu, MessageSquare, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { Activity, Bell, Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, FolderOpen, FolderPlus, Folders, History, Kanban, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Pin, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
-import AppDialog from './components/AppDialog.vue'
 import Notifications from './components/Notifications.vue'
 import WorkspaceHome from './components/WorkspaceHome.vue'
 import Mark from './components/Mark.vue'
@@ -32,8 +31,19 @@ const historyPanel = ref(null)
 const modelPicker = ref(null)
 const settings = ref(null)
 const notifications = ref(null)
+const home = ref(null)
+const homeFilters = [
+  { key: 'all', label: 'All projects', icon: Folders },
+  { key: 'pinned', label: 'Pinned', icon: Pin },
+  { key: 'running', label: 'Running', icon: Activity },
+  { key: 'questions', label: 'Questions', icon: CircleHelp },
+]
+const homeFilter = shallowRef(homeFilters[0])
+const globalConnected = ref(false)
+const connected = computed(() => store.workspace ? store.connected : globalConnected.value)
 const canLeaveSettings = () => settings.value?.canLeave() ?? true
 const globalConfigOpen = ref(false)
+const inSettings = computed(() => globalConfigOpen.value || store.view === 'config')
 const { workspaceRecords, recentError, recentLoading, loadRecent, scheduleReload, dispose: disposeRecents } = useRecentWorkspaces()
 const pages = [
   ['chat', modeLabel('build'), MessageSquare], ['conclave', modeLabel('conclave'), Users], ['board', 'Board', Kanban],
@@ -43,9 +53,16 @@ const pages = [
 const pageMap = Object.fromEntries(pages.map(p => [p[0], p]))
 const groups = [
   ['Conversations', ['chat', 'conclave']],
-  ['Project', ['board', 'questions']],
-  ['Activity', ['agents', 'usage']],
+  ['Project', ['board', 'questions', 'agents', 'usage']],
 ]
+const compact = ref(false)
+const sidebarKey = 'conclave.compactSidebar'
+try { compact.value = localStorage.getItem(sidebarKey) === 'true' } catch { /* Optional preference */ }
+function toggleSidebar() {
+  compact.value = !compact.value
+  try { localStorage.setItem(sidebarKey, String(compact.value)) } catch { /* Optional preference */ }
+}
+const recentSessions = computed(() => store.sessions.filter(s => s.title !== 'New session').slice(0, 5))
 const menuOpen = ref(false)
 const menuButton = ref(null)
 const menuClose = ref(null)
@@ -104,13 +121,14 @@ watch(pendingShell, pending => {
 }, { immediate: true })
 
 
-async function navigate(key) {
+async function navigate(key, id = '') {
+  if (changingPage.value || restoring.value) return
   if (settings.value && !await canLeaveSettings()) return
   if (key !== 'chat' && key !== 'conclave') { store.view = key; return }
   const mode = key === 'chat' ? 'build' : 'conclave'
-  if (session.value?.mode !== mode) {
+  if (session.value?.mode !== mode || (id && session.value?.id !== id)) {
     changingPage.value = true
-    try { if (!await openSession('', mode)) return }
+    try { if (!await openSession(id, mode)) return }
     finally { changingPage.value = false }
   }
   store.view = 'chat'
@@ -125,7 +143,7 @@ onMounted(() => {
   narrow.addEventListener('change', closeMenu)
   window.addEventListener('conclave-command', onCommand)
   window.addEventListener('conclave-config-warning', onConfigWarning)
-  store.globalDisconnect = globalEvents.connect()
+  store.globalDisconnect = globalEvents.connect(value => { globalConnected.value = value })
   restoreRoute()
 })
 onBeforeUnmount(() => {
@@ -160,9 +178,28 @@ function onConfigWarning(event) {
 async function switchWorkspace() {
   if (settings.value && !await canLeaveSettings()) return
   closeWorkspaceMenu()
+  homeFilter.value = homeFilters[0]
+  home.value?.clearSearch()
   globalConfigOpen.value = false
   closeWorkspace()
   loadRecent()
+}
+function showSettings() {
+  closeMenu()
+  if (inSettings.value) return
+  if (store.workspace) store.view = 'config'
+  else {
+    store.configTab = 'profiles'
+    globalConfigOpen.value = true
+  }
+}
+async function selectHomeFilter(item) {
+  if (globalConfigOpen.value) {
+    if (!await canLeaveSettings()) return
+    globalConfigOpen.value = false
+    loadRecent()
+  }
+  homeFilter.value = item
 }
 
 function onCommand(ev) {
@@ -194,60 +231,66 @@ function openModels() {
   </div>
 
   <template v-if="ready">
-  <div v-if="globalConfigOpen" class="global-config-page">
-    <header class="global-config-head">
-      <div class="global-config-inner">
-        <button class="global-config-back" @click="switchWorkspace">← Workspaces</button>
-        <span class="global-config-sep">/</span>
-        <span class="global-config-title"><Settings2/> Settings</span>
-      </div>
-    </header>
-    <ConfigView ref="settings" />
-  </div>
-
-  <WorkspaceHome v-else-if="!store.workspace" :records="workspaceRecords" :loading="recentLoading" :error="recentError"
-    @refresh="loadRecent" @settings="store.configTab = 'profiles'; globalConfigOpen = true"/>
-
-  <div v-else class="app-shell" :data-mode="session?.mode || 'build'" :data-view="activePage" @keydown.esc="closeMenu">
+  <div class="app-shell" :class="{ compact }" :data-mode="session?.mode || 'build'" :data-view="store.workspace ? activePage : 'home'" @keydown.esc="closeMenu">
     <div v-if="menuOpen" class="menu-shade" @click="closeMenu"></div>
     <aside id="workspace-menu" class="sidebar" :class="{ expanded: menuOpen }">
-      <button ref="menuClose" class="menu-close icon-btn" aria-label="Close navigation" @click="closeMenu"><X/></button>
-      <button class="brand brand-home" type="button" title="All workspaces" aria-label="All workspaces"
-        @click="closeMenu(); switchWorkspace()"><Mark/>Conclave</button>
-      <WorkspaceSwitcher ref="workspaceSwitcher" :records="workspaceRecords" @open="loadRecent" @select="switchRecentWorkspace" @all="openAllWorkspaces"/>
-
-      <nav class="nav" aria-label="Workspace" @click="closeMenu">
+      <div class="sidebar-head">
+        <button class="brand" title="All workspaces" aria-label="All workspaces" :disabled="home?.busy" @click="openAllWorkspaces"><Mark/><span>Conclave</span></button>
+        <button class="collapse-sidebar icon-btn" :title="compact ? 'Expand sidebar' : 'Collapse sidebar'" :aria-label="compact ? 'Expand sidebar' : 'Collapse sidebar'" @click="toggleSidebar"><PanelLeftOpen v-if="compact"/><PanelLeftClose v-else/></button>
+        <button ref="menuClose" class="menu-close icon-btn" aria-label="Close navigation" @click="closeMenu"><X/></button>
+      </div>
+      <nav v-if="!store.workspace" class="nav home-nav" aria-label="Workspaces" @click="closeMenu">
+        <span class="nav-group"><span>Workspaces</span></span>
+        <template v-for="item in homeFilters" :key="item.key">
+          <span v-if="item.key === 'running'" class="nav-group"><span>Activity</span></span>
+          <button :class="{ active: !globalConfigOpen && homeFilter.key === item.key }" :aria-pressed="!globalConfigOpen && homeFilter.key === item.key"
+            :title="item.label" @click="selectHomeFilter(item)">
+            <component :is="item.icon"/><span>{{ item.label }}</span>
+            <em v-if="item.key === 'questions' && workspaceRecords.some(ws => ws.pending_questions)" class="live" aria-label="Pending questions"></em>
+          </button>
+        </template>
+      </nav>
+      <nav v-else class="nav" aria-label="Workspace" @click="closeMenu">
         <template v-for="[group, keys] in groups" :key="group">
-          <span class="nav-group">{{ group }}</span>
-          <button v-for="key in keys" :key="key" :class="{ active: activePage === key }" :aria-current="activePage === key ? 'page' : undefined" :disabled="changingPage || restoring" @click="navigate(key)">
-            <component :is="pageMap[key][2]"/>{{ pageMap[key][1] }}
+          <span class="nav-group"><span>{{ group }}</span></span>
+          <button v-for="key in keys" :key="key" :class="{ active: activePage === key }" :data-page="key" :title="pageMap[key][1] + (store.counters[key] ? ` (${store.counters[key]})` : '')" :aria-current="activePage === key ? 'page' : undefined" :disabled="changingPage || restoring" @click="navigate(key)">
+            <component :is="pageMap[key][2]"/><span>{{ pageMap[key][1] }}</span>
             <em v-if="store.counters[key]" class="nav-count">{{ store.counters[key] }}</em>
             <em v-if="key === 'board' && store.board.queue?.running" class="live" aria-label="Queue running"></em>
           </button>
         </template>
       </nav>
 
+      <section v-if="recentSessions.length" class="sidebar-recent" aria-label="Recent conversations">
+        <h2 class="nav-group">Recent conversations</h2>
+        <button v-for="s in recentSessions" :key="s.id + s.mode" :data-page="s.mode === 'conclave' ? 'conclave' : 'chat'"
+          :title="`${modeLabel(s.mode)} · ${titleOf(s)}`" :aria-label="`Open ${modeLabel(s.mode)}: ${titleOf(s)}`"
+          :aria-current="store.view === 'chat' && session?.id === s.id && session.mode === s.mode ? 'true' : undefined"
+          :disabled="changingPage || restoring || (store.busy && (session?.id !== s.id || session?.mode !== s.mode))"
+          @click="closeMenu(); navigate(s.mode === 'conclave' ? 'conclave' : 'chat', s.id)">
+          <Users v-if="s.mode === 'conclave'"/><MessageSquare v-else/><span>{{ titleOf(s) }}</span>
+        </button>
+      </section>
       <div class="side-bottom">
-        <button class="settings-link" :class="{ active: store.view === 'config' }" :aria-current="store.view === 'config' ? 'page' : undefined" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
-        <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
-        <div class="connection">
-          <span :class="{ dot: true, on: store.connected }"></span>
-          <span role="status">{{ store.connected ? 'Server connected' : 'Server offline' }}</span>
-          <button class="notice-history" title="Recent notifications" aria-label="Recent notifications" @click="closeMenu(); notifications.show()"><Bell/></button>
+        <button class="settings-link" title="Settings" :class="{ active: inSettings }" :aria-current="inSettings ? 'page' : undefined" :disabled="home?.busy" @click="showSettings"><Settings2/><span>Settings</span></button>
+        <button class="notice-history" title="Notifications" aria-label="Recent notifications" @click="closeMenu(); notifications.show()"><Bell/><span>Notifications</span></button>
+        <button class="logs-link" title="Server logs" @click="closeMenu(); openLogs()"><SquareTerminal/><span>Server logs</span></button>
+        <div class="connection" :title="connected ? 'Server connected' : 'Server offline'">
+          <span :class="{ dot: true, on: connected }"></span>
+          <span role="status">{{ connected ? 'Server connected' : 'Server offline' }}</span>
         </div>
       </div>
     </aside>
 
-    <main class="main" :inert="menuOpen" :key="store.workspace.id">
+    <main class="main" :inert="menuOpen" :key="store.workspace?.id || 'home'">
       <header class="topbar">
         <div class="topbar-title">
           <div class="topbar-crumb">
             <button ref="menuButton" class="menu-open icon-btn" aria-controls="workspace-menu" :aria-expanded="menuOpen" aria-label="Open navigation" @click="menuOpen = true"><Menu/></button>
-            <span class="workspace-name" :title="store.workspace.path">{{ store.workspace.project?.name }}</span>
-            <ChevronRight class="slash"/>
+            <WorkspaceSwitcher v-if="store.workspace" ref="workspaceSwitcher" :records="workspaceRecords" @open="loadRecent" @select="switchRecentWorkspace" @all="openAllWorkspaces"/>
           </div>
           <div class="title-line" :class="{ 'has-session': store.view === 'chat' && session }">
-            <h1>{{ pages.find(([key]) => key === activePage)?.[1] || 'Settings' }}</h1>
+            <h1>{{ globalConfigOpen ? 'Global settings' : !store.workspace ? 'Workspaces' : pageMap[activePage]?.[1] || 'Settings' }}</h1>
             <template v-if="store.view === 'chat' && session">
               <ChevronRight class="slash"/>
               <span class="session-title" :title="sessionTitle">
@@ -256,7 +299,13 @@ function openModels() {
             </template>
           </div>
         </div>
-        <div class="topbar-controls" v-if="store.view === 'chat'">
+        <div v-if="!store.workspace" class="topbar-controls">
+          <template v-if="!globalConfigOpen && workspaceRecords.length">
+            <button class="btn ghost" aria-label="Create folder" title="Create folder" :disabled="home?.busy" @click="home.showPicker(true)"><FolderPlus/><span>Create folder</span></button>
+            <button class="btn primary" aria-label="Open folder" title="Open folder" :disabled="home?.busy" @click="home.showPicker(false)"><FolderOpen/><span>Open folder</span></button>
+          </template>
+        </div>
+        <div class="topbar-controls" v-else-if="store.view === 'chat'">
           <button class="btn ghost history-trigger" aria-label="History" title="History" @click="historyPanel.show()"><History/><span>History</span></button>
           <button class="btn new-chat" :aria-label="newLabel(session?.mode)" :title="newLabel(session?.mode)" :disabled="store.busy || changingPage || restoring" @click="newSession()"><Plus/><span>{{ newLabel(session?.mode) }}</span></button>
         </div>
@@ -277,7 +326,10 @@ function openModels() {
       </div>
 
       <div class="content">
-        <ChatView v-if="store.view === 'chat'" :key="`${session?.id}:${session?.mode}`">
+        <ConfigView v-if="inSettings" ref="settings"/>
+        <WorkspaceHome v-else-if="!store.workspace" ref="home" :records="workspaceRecords" :loading="recentLoading" :error="recentError"
+          :filter="homeFilter.key" :heading="homeFilter.label" @refresh="loadRecent" @reset="homeFilter = homeFilters[0]"/>
+        <ChatView v-else-if="store.view === 'chat'" :key="`${session?.id}:${session?.mode}`">
           <template #status>
             <ModelStatus v-if="effectiveModel.includes('/')" :workspace="store.workspace.id" :model="effectiveModel"/>
           </template>
@@ -292,15 +344,14 @@ function openModels() {
         <QuestionsView v-else-if="store.view === 'questions'" />
         <UsageView v-else-if="store.view === 'usage'" />
         <AgentsView v-else-if="store.view === 'agents'" />
-        <ConfigView ref="settings" v-else />
       </div>
     </main>
 
-    <ChatHistory ref="historyPanel" />
-    <ProjectBindingDialog :project-binding="projectBinding"/>
+    <ChatHistory v-if="store.workspace" ref="historyPanel" />
+    <ProjectBindingDialog v-if="store.workspace" :project-binding="projectBinding"/>
     <ServerLogsDialog v-if="store.logsOpen"/>
 
-    <ModelPickerDialog ref="modelPicker" :current-model="effectiveModel"/>
+    <ModelPickerDialog v-if="store.workspace" ref="modelPicker" :current-model="effectiveModel"/>
   </div>
   </template>
   <Notifications ref="notifications"/>

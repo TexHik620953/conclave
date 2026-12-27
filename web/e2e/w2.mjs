@@ -39,4 +39,7 @@ await runBrowser(async (page, host, project) => {
   assert.ok(created.ok, await created.text())
   await page.locator('.connection .on').waitFor({ state: 'attached' })
   await page.locator('.task-card').filter({ hasText: 'Reconnect task' }).waitFor()
+  await page.locator('.sidebar-recent button').first().click()
+  await page.waitForURL('**/chat/*')
+  await page.locator('.chat-scroll').getByText('Message 119', { exact: true }).first().waitFor()
 })

@@ -27,7 +27,7 @@ async function load(more = false) {
   loading.value = true
   error.value = copyStatus.value = ''
   try {
-    const data = await api.logs({ id: store.workspace.id, q: query.value.trim(), issues: issues.value, limit }, signal)
+    const data = await api.logs({ id: store.workspace?.id || '', q: query.value.trim(), issues: issues.value, limit }, signal)
     if (signal.aborted) return
     entries.value = data.logs
     total.value = data.total
@@ -60,7 +60,7 @@ onBeforeUnmount(() => { request?.abort(); clearTimeout(timer); clearTimeout(copy
   <AppDialog open panel-class="logs-modal" title-id="server-logs-title" initial-focus="input" fallback-focus=".logs-link" @close="store.logsOpen = false">
     <header class="modal-head">
       <div><h3 id="server-logs-title">Server logs</h3>
-        <p>{{ store.workspace.project.name }} and server events · Newest first</p>
+        <p>{{ store.workspace ? `${store.workspace.project.name} and server events` : 'Server events only' }} · Newest first</p>
       </div>
       <button class="modal-close" aria-label="Close server logs" @click="store.logsOpen = false"><X/></button>
     </header>

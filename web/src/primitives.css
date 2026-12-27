@@ -555,8 +555,6 @@
 .task-blockers button:hover, .blocker-list button:hover { border-color: var(--yellow); }
 .blocker-list { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
 
-.global-config-page { height: 100dvh; display: flex; flex-direction: column; background: var(--bg); }
-.global-config-page .config-shell { flex: 1; min-height: 0; }
 .project-pill { overflow-wrap: anywhere; }
 .menu-open, .menu-close { display: none; }
 .app-shell :is(.search, .tabs) {
@@ -567,14 +565,11 @@
 .modal-backdrop { grid-template-columns: minmax(0,1fr); }
 @media (max-width: 1000px) {
   .menu-open, .menu-close { display: block; flex: none; }
-  .menu-close { position: absolute; top: 20px; right: 12px; font-size: 20px; }
-  .sidebar .brand { padding-right: 36px; }
   .sidebar.expanded { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 88vw); z-index: 81; }
   .menu-shade { position: fixed; inset: 0; background: #0009; z-index: 80; }
   .page-head { flex-wrap: wrap; gap: 10px; }
 }
 @media (max-width: 640px) {
-  .global-config-back { display: inline-flex; font-size: 12px; }
 }
 
 .result-pane { display: flex; flex-direction: column; gap: 16px; }

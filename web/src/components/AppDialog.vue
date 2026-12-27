@@ -62,7 +62,7 @@ function onKeydown(event) {
 
 function syncInert() {
   const inert = dialogStack.length > 0
-  document.querySelectorAll('.app-shell, .global-config-page').forEach(el => {
+  document.querySelectorAll('.app-shell').forEach(el => {
     if (inert) el.setAttribute('inert', '')
     else el.removeAttribute('inert')
   })

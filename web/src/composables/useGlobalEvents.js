@@ -19,8 +19,13 @@ export function useGlobalEvents({ globalConfigOpen, isNavigating, scheduleRecent
     scheduleRecentReload(() => !store.workspace && !globalConfigOpen.value && !isNavigating())
   }
 
-  function connect() {
-    return connectGlobalEvents(handleGlobalEvent)
+  function connect(onStatus) {
+    let opened = false
+    return connectGlobalEvents(handleGlobalEvent, connected => {
+      onStatus?.(connected)
+      if (connected && opened) scheduleRecentReload(() => !store.workspace && !globalConfigOpen.value && !isNavigating())
+      if (connected) opened = true
+    })
   }
 
   return { handleGlobalEvent, connect }

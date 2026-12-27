@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1128,20 +1129,34 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 		return
 	}
+	var since time.Time
+	switch r.URL.Query().Get("days") {
+	case "":
+	case "1", "7", "30":
+		days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+		since = time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	default:
+		httpError(w, fmt.Errorf("unsupported usage period"), http.StatusBadRequest)
+		return
+	}
 	if r.URL.Query().Get("group") == "runs" {
 		runs, err := ws.App.Usage().ByRun(r.Context())
 		if err != nil {
 			httpError(w, err, http.StatusInternalServerError)
 			return
 		}
-		if runs == nil {
-			runs = []usage.RunAgg{}
+		selected := make([]usage.RunAgg, 0, len(runs))
+		for _, run := range runs {
+			if !run.StartedAt.Before(since) {
+				selected = append(selected, run)
+			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"runs": runs, "revision": ws.portfolio()["usage"]})
+		titles, _ := ws.App.SessionTitles(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"runs": selected, "titles": titles, "revision": ws.portfolio()["usage"]})
 		return
 	}
 	if r.URL.Query().Get("group") == "sessions" {
-		sessions, err := ws.App.Usage().BySession(r.Context())
+		sessions, err := ws.App.Usage().BySessionSince(r.Context(), since)
 		if err != nil {
 			httpError(w, err, http.StatusInternalServerError)
 			return
@@ -1156,7 +1171,7 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles, "revision": ws.portfolio()["usage"]})
 		return
 	}
-	models, err := ws.App.Usage().ByModel(r.Context())
+	models, err := ws.App.Usage().ByModelSince(r.Context(), since)
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -1541,7 +1556,7 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"forgotten": true})
 		return
 	}
-	if ws.App.State().Busy || ws.App.Queue().Running() || ws.App.Conclave().Running() {
+	if s.workspaceActive(ws) {
 		httpError(w, fmt.Errorf("workspace is active; stop agents and queue before forgetting it"), http.StatusConflict)
 		return
 	}
@@ -1567,6 +1582,8 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 		item := map[string]any{"path": rec.Path, "name": rec.Name, "key": rec.Key, "last_opened": rec.LastOpened, "exists": rec.Exists, "active": false, "state": "idle", "running_agents": 0, "open_tasks": 0, "pending_questions": 0}
 		item["id"] = workspaceID(rec.Path)
 		item["slug"] = rec.Slug
+		item["can_trash"] = s.trash != nil
+		item["folder_protection"] = folderProtection(rec.Path)
 		if ws := byPath[rec.Path]; ws != nil {
 			st := ws.App.State()
 			open, _ := ws.App.Tracker().CountOpen(context.Background())
