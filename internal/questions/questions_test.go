@@ -13,17 +13,14 @@ import (
 	"github.com/texhik/conclave/internal/tracker"
 )
 
-func TestAutonomousQuestionBlocksAndUnblocksTask(t *testing.T) {
+func questionServices(t *testing.T) (*Service, *tracker.Service) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { _ = st.Close() })
 	tr, err := tracker.New(st.DB(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	task, err := tr.Create(context.Background(), tracker.CreateInput{Title: "q", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker"}, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,23 +28,40 @@ func TestAutonomousQuestionBlocksAndUnblocksTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := q.Create(context.Background(), Set{TaskID: task.ID, Title: "Need decision", Category: "decision", Questions: []Question{{ID: "q1", Text: "Which?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "A"}}}}}, true)
+	t.Cleanup(q.bus.Close)
+	return q, tr
+}
+
+func TestAutonomousQuestionBlocksAndUnblocksTask(t *testing.T) {
+	ctx := t.Context()
+	q, tr := questionServices(t)
+	task, err := tr.Create(ctx, tracker.CreateInput{Title: "q", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker"}, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := tr.Get(context.Background(), task.ID)
+	set, err := q.Create(ctx, Set{TaskID: task.ID, Title: "Need decision", Category: "decision", Questions: []Question{{ID: "q1", Text: "Which?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "A"}}}}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tr.Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.Status != tracker.StatusBlocked {
 		t.Fatalf("status = %s", got.Status)
 	}
-	_, err = q.Answer(context.Background(), set.ID, map[string]Question{"q1": {ID: "q1", Selected: []string{"a"}}}, "human")
+	_, err = q.Answer(ctx, set.ID, map[string]Question{"q1": {ID: "q1", Selected: []string{"a"}}}, "human")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ = tr.Get(context.Background(), task.ID)
+	got, err = tr.Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.Status != tracker.StatusReady {
 		t.Fatalf("after answer status = %s", got.Status)
 	}
-	answered, err := q.Get(context.Background(), set.ID)
+	answered, err := q.Get(ctx, set.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,20 +71,8 @@ func TestAutonomousQuestionBlocksAndUnblocksTask(t *testing.T) {
 }
 
 func TestInteractiveQuestionsStayOutOfProjectBoard(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	tr, err := tracker.New(st.DB(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	q, err := New(st.DB(), tr, event.New())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx := t.Context()
+	q, tr := questionServices(t)
 	interactive, err := q.Create(ctx, Set{
 		SessionID: "ses_1", AgentID: "main", Title: "Fruit?",
 		Questions: []Question{{ID: "q1", Text: "Fruit?", Type: "single", Required: true, Options: []Option{{ID: "a", Label: "Apple"}}}},
@@ -126,20 +128,8 @@ func TestInteractiveQuestionsStayOutOfProjectBoard(t *testing.T) {
 }
 
 func TestQuestionValidation(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	tr, err := tracker.New(st.DB(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	q, err := New(st.DB(), tr, event.New())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx := t.Context()
+	q, _ := questionServices(t)
 	for name, questions := range map[string][]Question{
 		"empty":         {},
 		"no text":       {{ID: "q1", Type: "text"}},
@@ -202,37 +192,41 @@ func TestQuestionValidation(t *testing.T) {
 	}
 }
 
+func TestAnswerArrivesBeforeAskToolWaits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q, _ := questionServices(t)
+	set, err := q.Create(ctx, Set{Questions: []Question{{ID: "name", Text: "Name?", Type: "text"}}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// question.created can reach the UI before the tool calls Wait.
+	if _, err := q.Answer(ctx, set.ID, map[string]Question{"name": {CustomText: " Ada "}}, "human"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.Wait(ctx, set)
+	if err != nil || got.Answers["name"].CustomText != "Ada" || got.AnsweredBy != "human" {
+		t.Fatalf("early answer = %+v, err %v", got, err)
+	}
+}
+
 func TestAskToolCleansUpInteractiveQuestionAfterAnswer(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	tr, err := tracker.New(st.DB(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	q, err := New(st.DB(), tr, event.New())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	q, _ := questionServices(t)
+	events, unsubscribe := q.bus.Subscribe()
+	defer unsubscribe()
 	args := json.RawMessage(`{"title":"Fruit?","questions":[{"id":"q1","text":"Fruit?","type":"single","required":true,"options":[{"id":"a","label":"Apple"},{"id":"b","label":"Banana"}]}]}`)
 	done := make(chan error, 1)
 	go func() {
 		_, err := (AskTool{Svc: q}).Run(ctx, tools.Env{SessionID: "ses_1", AgentID: "main"}, args)
 		done <- err
 	}()
-	var set *Set
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if sets, _ := q.List(ctx, ""); len(sets) == 1 {
-			set = &sets[0]
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if set == nil {
+	var set Set
+	select {
+	case ev := <-events:
+		set = ev.Payload.(Set)
+	case <-ctx.Done():
 		t.Fatal("ask_user did not create an interactive question")
 	}
 	if _, err := q.Answer(ctx, set.ID, map[string]Question{"q1": {ID: "q1", Selected: []string{"a"}}}, "human"); err != nil {
@@ -243,7 +237,7 @@ func TestAskToolCleansUpInteractiveQuestionAfterAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
 		t.Fatal("ask_user did not resume after the answer")
 	}
 	if sets, _ := q.List(ctx, ""); len(sets) != 0 {

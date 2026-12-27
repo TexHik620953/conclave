@@ -246,22 +246,40 @@ func (s *Service) Delete(ctx context.Context, setID string) error {
 	if err != nil {
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM question_sets WHERE id=?`, setID)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM question_sets WHERE id=?`, setID); err != nil {
+		return err
+	}
 	if set.TaskID != "" {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM task_blockers WHERE task_id=? AND kind='question' AND ref_id=?`, set.TaskID, setID)
 		if s.tracker != nil && s.unblocked(ctx, set.TaskID) {
 			_ = s.tracker.SetTaskStatus(ctx, set.TaskID, tracker.StatusReady, "question")
 		}
 	}
-	s.mu.Lock()
-	if ch := s.waiters[setID]; ch != nil {
-		ch <- AnswerSet{SetID: setID, Cancelled: true}
-	}
-	s.mu.Unlock()
+	s.deliver(AnswerSet{SetID: setID, Cancelled: true})
 	if s.bus != nil {
 		s.bus.Publish(domain.Event{Time: time.Now(), SessionID: set.SessionID, TaskID: set.TaskID, Type: "question.deleted", Text: set.Title, Payload: set})
 	}
 	return nil
+}
+
+func (set *Set) answerSet() AnswerSet {
+	answers := make(map[string]Question, len(set.Questions))
+	for _, q := range set.Questions {
+		answers[q.ID] = q
+	}
+	return AnswerSet{SetID: set.ID, Answers: answers, AnsweredBy: set.AnsweredBy}
+}
+
+func (s *Service) deliver(answer AnswerSet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch := s.waiters[answer.SetID]; ch != nil {
+		// An answer and a deletion may overlap. Only the first wakes the tool.
+		select {
+		case ch <- answer:
+		default:
+		}
+	}
 }
 
 func (s *Service) Wait(ctx context.Context, set *Set) (AnswerSet, error) {
@@ -270,6 +288,18 @@ func (s *Service) Wait(ctx context.Context, set *Set) (AnswerSet, error) {
 	s.waiters[set.ID] = ch
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.waiters, set.ID); s.mu.Unlock() }()
+	// Create publishes question.created before the tool can register. Subscribe
+	// first, then recover any answer or deletion that already reached SQLite.
+	saved, err := s.Get(ctx, set.ID)
+	if err == sql.ErrNoRows {
+		return AnswerSet{SetID: set.ID, Cancelled: true}, nil
+	}
+	if err != nil {
+		return AnswerSet{}, err
+	}
+	if saved.Status == "answered" {
+		return saved.answerSet(), nil
+	}
 	select {
 	case <-ctx.Done():
 		return AnswerSet{}, ctx.Err()
@@ -294,9 +324,14 @@ func (s *Service) Answer(ctx context.Context, setID string, answers map[string]Q
 	set.AnsweredAt = &now
 	set.AnsweredBy = by
 	data, _ := json.Marshal(set.Questions)
-	_, err = s.db.ExecContext(ctx, `UPDATE question_sets SET status=?,data=?,answered_at=?,answered_by=? WHERE id=?`, set.Status, data, now.Format(time.RFC3339Nano), by, set.ID)
+	result, err := s.db.ExecContext(ctx, `UPDATE question_sets SET status=?,data=?,answered_at=?,answered_by=? WHERE id=? AND status <> 'answered'`, set.Status, data, now.Format(time.RFC3339Nano), by, set.ID)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, fmt.Errorf("question set is already answered or deleted")
 	}
 	if set.TaskID != "" && s.tracker != nil {
 		_, _ = s.db.ExecContext(ctx, `UPDATE task_blockers SET resolved_at=? WHERE task_id=? AND kind='question' AND ref_id=?`, now.Format(time.RFC3339Nano), set.TaskID, set.ID)
@@ -305,15 +340,7 @@ func (s *Service) Answer(ctx context.Context, setID string, answers map[string]Q
 		}
 	}
 	s.publish(*set, "question.answered")
-	normalized := make(map[string]Question, len(set.Questions))
-	for _, q := range set.Questions {
-		normalized[q.ID] = q
-	}
-	s.mu.Lock()
-	if ch := s.waiters[set.ID]; ch != nil {
-		ch <- AnswerSet{SetID: set.ID, Answers: normalized, AnsweredBy: by}
-	}
-	s.mu.Unlock()
+	s.deliver(set.answerSet())
 	return set, nil
 }
 
