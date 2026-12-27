@@ -88,12 +88,13 @@ type Capabilities struct {
 }
 
 type Profile struct {
-	Agent    AgentConfig    `yaml:"agent" json:"agent"`
-	Master   AgentConfig    `yaml:"master" json:"master"`
-	Workers  []WorkerConfig `yaml:"workers" json:"workers"`
-	Limits   Limits         `yaml:"limits" json:"limits"`
-	Timeouts TimeoutConfig  `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
-	Runtime  RuntimeConfig  `yaml:"runtime,omitempty" json:"runtime,omitempty"`
+	TeamInstructions string         `yaml:"team_instructions,omitempty" json:"team_instructions,omitempty"`
+	Agent            AgentConfig    `yaml:"agent" json:"agent"`
+	Master           AgentConfig    `yaml:"master" json:"master"`
+	Workers          []WorkerConfig `yaml:"workers" json:"workers"`
+	Limits           Limits         `yaml:"limits" json:"limits"`
+	Timeouts         TimeoutConfig  `yaml:"timeouts,omitempty" json:"timeouts,omitempty"`
+	Runtime          RuntimeConfig  `yaml:"runtime,omitempty" json:"runtime,omitempty"`
 }
 
 // RuntimeConfig switches optional runtime policies separately for new runs.
@@ -147,16 +148,17 @@ type AgentConfig struct {
 }
 
 type WorkerConfig struct {
-	ID          string   `yaml:"id" json:"id"`
-	Model       string   `yaml:"model" json:"model"`
-	Effort      string   `yaml:"effort" json:"effort"`
-	RetryModel  string   `yaml:"retry_model,omitempty" json:"retry_model,omitempty"`
-	RetryEffort string   `yaml:"retry_effort,omitempty" json:"retry_effort,omitempty"`
-	Complexity  []int    `yaml:"complexity,omitempty" json:"complexity,omitempty"`
-	Instances   int      `yaml:"instances" json:"instances"`
-	Tools       []string `yaml:"tools,omitempty" json:"tools,omitempty"`
-	Prompt      string   `yaml:"prompt,omitempty" json:"prompt,omitempty"`
-	MaxSteps    int      `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
+	ID             string   `yaml:"id" json:"id"`
+	Responsibility string   `yaml:"responsibility,omitempty" json:"responsibility,omitempty"`
+	Model          string   `yaml:"model" json:"model"`
+	Effort         string   `yaml:"effort" json:"effort"`
+	RetryModel     string   `yaml:"retry_model,omitempty" json:"retry_model,omitempty"`
+	RetryEffort    string   `yaml:"retry_effort,omitempty" json:"retry_effort,omitempty"`
+	Complexity     []int    `yaml:"complexity,omitempty" json:"complexity,omitempty"`
+	Instances      int      `yaml:"instances" json:"instances"`
+	Tools          []string `yaml:"tools,omitempty" json:"tools,omitempty"`
+	Prompt         string   `yaml:"prompt,omitempty" json:"prompt,omitempty"`
+	MaxSteps       int      `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
 }
 
 type VerificationConfig struct {

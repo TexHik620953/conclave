@@ -66,6 +66,20 @@
 .profile-scope-row button:disabled { opacity: .55; }
 
 /* Role assignments and editable worker rows */
+.settings-confirm.workflow-dialog { width: min(540px, 100%); }
+.workflow-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.workflow-choices button { min-height: 40px; padding: 6px; border: 1px solid var(--border); border-radius: 8px; font: var(--label); }
+.workflow-choices button:hover { background: var(--panel-3); }
+.workflow-choices button[aria-pressed=true] { border-color: #bda7ff; color: #bda7ff; background: #282439; }
+.workflow-preview { padding: 12px; background: var(--bg-2); border-radius: 8px; display: grid; gap: 8px; }
+.workflow-preview b { font: var(--label); color: #bda7ff; }
+.workflow-preview small { font: var(--caption); color: var(--muted); }
+.config-shell .workflow-field textarea { min-height: 64px; resize: vertical; font: var(--body); }
+.worker-access { font: var(--label); min-height: 40px; display: flex; align-items: center; color: var(--accent-2); }
+@media (max-width: 480px) {
+  .settings-confirm.workflow-dialog { padding: 16px; gap: 12px; }
+  .workflow-choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .profile-mobile { display: none; }
 .profile-defaults { border-top: 1px solid var(--border); padding: 16px 4px 4px; margin-top: 16px; }
 .profile-chain-card { gap: 10px; padding-block: 16px; }

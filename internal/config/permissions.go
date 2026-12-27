@@ -45,6 +45,11 @@ func (c *Config) decodeLayer(b []byte, workspace bool) error {
 	}
 	parent, search := c.Permissions, c.Search
 	providers := c.Providers
+	if workspace {
+		// YAML merges into existing maps in place. Detach the global map
+		// before decoding this layer so a project cannot change connections.
+		c.Providers = nil
+	}
 	if err := doc.Decode(c); err != nil {
 		return err
 	}

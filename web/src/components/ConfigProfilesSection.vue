@@ -4,6 +4,7 @@ import { ChevronDown, Globe, MessageSquare, ShieldCheck, SlidersHorizontal, User
 import { api } from '../api'
 import { store, switchProfile } from '../store'
 import { effortLabel, profilePayload, validDuration } from '../configForm'
+import { workerAccess, workflowProfile, workflows } from '../workflows'
 import AppDialog from './AppDialog.vue'
 import AppSelect from './AppSelect.vue'
 import ConfigEffort from './ConfigEffort.vue'
@@ -31,6 +32,8 @@ const workers = ref(null)
 const limits = ref(null)
 const defaultsOpen = ref(false)
 const creating = ref(false)
+const template = ref(null)
+const permissions = computed(() => Object.fromEntries(props.cfg.permissions.map(p => [p.name, p.value])))
 const newName = ref('')
 const createError = ref('')
 const hasOverride = name => props.cfg.workspace_overrides.includes(name)
@@ -45,7 +48,7 @@ const activeVersion = computed(() => selected.value === active.value && !editing
 const changed = computed(() => {
   if (!form.value) return []
   const after = profilePayload(form.value)
-  const labels = { agent: 'Chat', master: 'Coordinator', workers: 'Workers', limits: 'Limits', timeouts: 'Timeouts' }
+  const labels = { agent: 'Chat', master: 'Coordinator', team_instructions: 'Workflow', workers: 'Workers', limits: 'Limits', timeouts: 'Timeouts' }
   return Object.keys(labels).filter(k => JSON.stringify(after[k]) !== JSON.stringify(baseline.value[k])).map(k => labels[k])
 })
 const dirty = computed(() => creating.value ? !!newName.value.trim() : changed.value.length > 0)
@@ -129,20 +132,26 @@ async function activate() {
   finally { busy.value = false }
 }
 function startAdd() {
+  template.value = null
   newName.value = ''
   createError.value = ''
   creating.value = true
+}
+function chooseTemplate(item) {
+  if (!newName.value || newName.value === template.value?.name) newName.value = item?.name || ''
+  template.value = item
+  createError.value = ''
 }
 async function create() {
   const name = newName.value.trim()
   if (!name) return
   if (names.value.includes(name)) { createError.value = 'This profile name is already in use.'; return }
   if (!models.value.length) { createError.value = 'Add a model in Models first.'; return }
-  const template = source.value || {
+  const base = source.value || {
     agent: { model: models.value[0], effort: 'medium' }, master: { model: '', effort: 'high' },
     workers: [], limits: { max_parallel: 8, max_iterations: 6 },
   }
-  await update(() => api.saveProfile(name, template), 'Profile created', () => {
+  await update(() => api.saveProfile(name, workflowProfile(base, template.value)), 'Profile created', () => {
     creating.value = false
     load(name, false)
   }, message => { createError.value = message })
@@ -177,6 +186,7 @@ const invalid = computed(() => {
   for (const w of p.workers) {
     if (!w.id || ids.has(w.id)) return `Choose a unique role for ${w.id || 'each worker'}.`
     ids.add(w.id)
+    if (['reviewer', 'verifier'].includes(w.id) && workerAccess(w, {}) === 'Edit') return `${w.id}: select read-only tools for final review.`
     if (!models.value.includes(w.model) || (w.retry_model && !models.value.includes(w.retry_model))) return `${w.id}: select configured models for both attempts.`
     if (!positive(w.instances) || badSteps(w.max_steps)) return `${w.id}: instances and max steps must be positive whole numbers.`
   }
@@ -205,7 +215,7 @@ defineExpose({ dirty, reveal, addLabel: 'New profile', addDisabled: dirty, start
             <span v-if="name === cfg.default_profile" class="mini-badge">Default</span>
             <span v-if="store.workspace && name === active" class="mini-badge accent">Active</span>
           </span>
-          <small :title="cfg.profiles[name].agent.model">{{ cfg.profiles[name].agent.model.split('/').at(-1) }} · {{ cfg.profiles[name].workers.length }} roles</small>
+          <small :title="cfg.profiles[name].workers.map(w => w.id).join(', ')">{{ cfg.profiles[name].workers.length }} roles · {{ cfg.profiles[name].workers.map(w => w.id).join(', ') }}</small>
         </button>
       </div>
       <div class="profile-mobile">
@@ -247,7 +257,7 @@ defineExpose({ dirty, reveal, addLabel: 'New profile', addDisabled: dirty, start
         <p v-if="externalProviders.length" class="external-notice"><Globe/><span>Code and context may be sent to <b>{{ externalProviders.join(', ') }}</b>.</span></p>
         <p v-if="currentChat" class="config-note">The current chat keeps {{ currentChat }}. Switch models in Chat to change it.</p>
       </section>
-      <ConfigWorkers ref="workers" :key="selected + local" :profile="form" :models="models" :model-info="modelInfo" :providers="cfg.providers" @limits="showLimits" />
+      <ConfigWorkers ref="workers" :key="selected + local" :profile="form" :models="models" :model-info="modelInfo" :providers="cfg.providers" :permissions="permissions" @limits="showLimits" />
       <details ref="limits" class="editor-card advanced-settings">
         <summary><SlidersHorizontal/>Limits and timeouts <span>{{ form.limits.max_parallel }} parallel · {{ form.limits.max_iterations }} iterations</span></summary>
         <div class="form-row">
@@ -283,9 +293,19 @@ defineExpose({ dirty, reveal, addLabel: 'New profile', addDisabled: dirty, start
       </div>
     </div>
     <div v-else class="config-empty"><h3>No saved profiles</h3><p>Create a profile to assign models and workers.</p></div>
-    <AppDialog :open="creating" panel-class="settings-confirm" title-id="new-profile-title" initial-focus="input" :close-on-backdrop="!newName" @close="!busy && (creating = false)">
+    <AppDialog :open="creating" panel-class="settings-confirm workflow-dialog" title-id="new-profile-title" initial-focus="input" :close-on-backdrop="!newName" @close="!busy && (creating = false)">
       <h3 id="new-profile-title">New global profile</h3>
-      <p v-if="selected">Copies the saved settings of <b>{{ selected }}</b>{{ local && hasOverride(selected) ? ' from this project' : '' }}. The active and default profiles stay the same.</p>
+      <p v-if="selected">Use model assignments from <b>{{ selected }}</b>{{ local && hasOverride(selected) ? ' in this project' : '' }}. Creating a profile keeps your active and default profiles unchanged.</p>
+      <div class="workflow-choices" role="group" aria-label="Team workflow">
+        <button :disabled="busy" :aria-pressed="!template" @click="chooseTemplate(null)">{{ selected ? 'Copy profile' : 'Basic profile' }}</button>
+        <button v-for="item in workflows" :key="item.name" :disabled="busy" :aria-pressed="template?.name === item.name" @click="chooseTemplate(item)">{{ item.name }}</button>
+      </div>
+      <div v-if="template" class="workflow-preview">
+        <b>{{ template.roles.join(' · ') }}</b>
+        <p>{{ template.instructions }}</p>
+        <small>Uses the workflow’s tool permissions. Review them before activation. Chat keeps its own Plan / Act mode.</small>
+      </div>
+      <p v-else-if="selected">Copies all saved roles, tool permissions, limits and Team instructions.</p>
       <label class="field new-profile"><span>Profile name</span><input v-model="newName" :disabled="busy" placeholder="Profile name" @keyup.enter="create"/></label>
       <p v-if="createError" class="error-text" role="alert">{{ createError }}</p>
       <div class="editor-actions">

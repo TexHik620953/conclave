@@ -161,7 +161,25 @@ back to `8192` unless a smaller usable request budget was supplied.
 
 ## Profiles
 
-A profile controls model routing.
+In **Settings → Profiles → New profile**, choose a workflow or copy the selected
+profile. Templates reuse the selected profile’s Chat, coordinator and matching
+worker models, retry settings and limits. New roles use a related role’s model
+when possible, then fall back to Chat. Each workflow defines its own tools,
+complexities and instructions. Creating a profile leaves the active selection
+and global default unchanged.
+
+| Workflow | Team assignments |
+|---|---|
+| Analysis | Researcher gathers evidence; analyst summarizes requirements and risks. |
+| Development | Coder implements changes, senior handles C4–5, researcher investigates dependencies. |
+| Testing | Researcher identifies risks; tester and verifier run available checks without file editing tools. |
+| Full cycle | Analysis and research, implementation, testing and final verification. |
+| Code review | Researcher and reviewer inspect changes and report findings without file editing tools. |
+
+`team_instructions` guides planning. Each worker’s `responsibility` is shown to
+the coordinator and included in that worker’s instructions. Changing the role
+keeps its configured tools. **Effective access** reflects the current permission
+policy. Chat’s **Plan / Act** switch is independent of Team worker access.
 
 ### Agent
 
@@ -193,6 +211,7 @@ Workers execute board tasks.
 | Field | Description |
 |---|---|
 | `id` | Worker role, for example `coder`, `senior`, `researcher` |
+| `responsibility` | Focus for the worker within its assigned task |
 | `model` | Model reference |
 | `effort` | `low`, `medium`, `high` or `ultra` |
 | `retry_model`, `retry_effort` | Optional changes after a failed attempt. Each omitted value keeps its first-attempt setting. |

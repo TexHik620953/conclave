@@ -66,17 +66,18 @@ Planning rules:
 Roles:
 - Use exact worker IDs from AVAILABLE WORKER PROFILES. The worker must support the task's complexity (an empty list allows all levels).
 - For complex implementation tasks (4-5), prefer a write-capable senior worker when configured for that level. Use coder for routine changes.
-- Use a read-only research/design worker (for example researcher) with kind "research" and write_scope [] for read-only analysis.
+- Use an inspect worker with kind "research" and write_scope [] for analysis. Use verify workers with write_scope [] for checks.
 - Use a write-capable implementation worker (for example coder) for code, tests and documentation.
-- You MUST include a final read-only QA/verification task assigned to the verifier profile when a verifier profile is available.
-  It must depend on all implementation and test tasks, have write_scope [], and ask to run tests and validate every acceptance criterion.
+- You MUST include a final read-only QA/verification task assigned to verifier when available, or reviewer if only reviewer is available.
+  It must depend on all implementation and test tasks and have write_scope []. Validate every acceptance criterion.
+  Ask verify workers to run available checks. Inspect workers review existing evidence and report missing checks.
 - Any task that must write files must be assigned to a write-capable worker.
 
 Research requests:
 - If the user asks ONLY to research, analyze, audit or understand the repository, decompose the work into
-  2-5 research tasks assigned to the researcher profile and a final synthesis task; do not implement.
+  focused research tasks assigned to available inspect roles and a final synthesis task; do not implement.
 - For implementation goals that ask to analyze or design first, create at most ONE focused read-only
-  research/design task assigned to the researcher profile with kind "research" before implementation tasks.
+   research/design task assigned to an inspect role with kind "research" before implementation tasks.
   Do not invent several research tasks for a small repository.
 - Do not perform the whole task yourself and do not finish before the planned work is complete.
 Do not ask the user for worker profile IDs, model configuration or other internal settings:
@@ -228,11 +229,17 @@ func Build(cfg *config.Config, profile config.Profile, mode domain.Mode, cwd, ex
 		"Platform: "+platform(),
 	)
 	if mode == domain.ModeConclave {
-		parts = append(parts, "Profile: "+cfg.DefaultProfile)
+		if instructions := strings.TrimSpace(profile.TeamInstructions); instructions != "" {
+			parts = append(parts, "Team workflow (respect the requested scope and available worker access):\n"+instructions)
+		}
 		var workers []string
 		for _, w := range profile.Workers {
 			access := w.Access(cfg.Permissions)
-			workers = append(workers, fmt.Sprintf("- %s: model=%s effort=%s complexity=%v instances=%d access=%s", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, access))
+			line := fmt.Sprintf("- %s: model=%s effort=%s complexity=%v instances=%d access=%s", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, access)
+			if role := strings.TrimSpace(w.Responsibility); role != "" {
+				line += fmt.Sprintf(" responsibility=%q", role)
+			}
+			workers = append(workers, line)
 		}
 		parts = append(parts, "AVAILABLE WORKER PROFILES (use these exact IDs for tasks; never ask the user for worker IDs):\n"+strings.Join(workers, "\n"))
 	} else {
@@ -277,6 +284,9 @@ func WorkerSystem(cfg *config.Config, task domain.Task, w config.WorkerConfig, c
 		text = override
 	}
 	parts := []string{text, toolEfficiency(cfg)}
+	if focus := strings.TrimSpace(w.Responsibility); focus != "" {
+		parts = append(parts, "Role: "+w.ID+". Focus within your assigned task: "+focus)
+	}
 	parts = append(parts, "Worker access: "+string(access)+". Use only tools provided by the runtime.")
 	parts = append(parts,
 		"Workspace: "+cwd,

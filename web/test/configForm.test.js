@@ -1,6 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { formatCommand, optionalInt, parsePairs, profilePayload, splitCommand, validDuration, workerCapacity } from '../src/configForm.js'
+import { workerAccess, workflowProfile, workflows } from '../src/workflows.js'
+
+test('workflows keep model routing and grant edits only to development roles', () => {
+  const base = { agent: { model: 'p/chat' }, workers: [{ id: 'coder', model: 'p/code', retry_model: 'p/retry' }] }
+  for (const template of workflows) {
+    const { workers } = workflowProfile(base, template)
+    const editors = workers.filter(w => workerAccess(w, {}) === 'Edit')
+    assert.deepEqual(editors.map(w => w.id), ['Development', 'Full cycle'].includes(template.name) ? ['coder', 'senior'] : [])
+    for (const w of workers) {
+      assert.equal(workerAccess(w, { write: 'deny', shell: 'deny' }), 'Inspect')
+      assert.equal(w.model, w.id === 'coder' ? 'p/code' : 'p/chat')
+      if (w.id === 'coder') assert.equal(w.retry_model, 'p/retry')
+    }
+  }
+})
 
 test('parsePairs reads KEY=VALUE lines and ignores blanks/comments', () => {
   assert.deepEqual(parsePairs('A=1\n\n# note\nB = two=2', 'Headers'), { A: '1', B: 'two=2' })

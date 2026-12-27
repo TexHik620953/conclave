@@ -117,6 +117,15 @@ func TestValidatePlanRequiresOrderingAndQA(t *testing.T) {
 	if err := svc.validatePlan(&base); err != nil {
 		t.Fatalf("valid plan rejected: %v", err)
 	}
+	svc.profile.Workers = []config.WorkerConfig{{ID: "analyst", Model: "fake/m", Tools: []string{"read_file"}}}
+	analysis := domain.Plan{Tasks: []domain.Task{{ID: "spec", WorkerID: "analyst"}}}
+	if err := svc.validatePlan(&analysis); err != nil || analysis.Tasks[0].Kind != "research" {
+		t.Fatalf("inspect role should plan research: %v", err)
+	}
+	analysis.Tasks[0].WriteScope = []string{"spec.md"}
+	if err := svc.validatePlan(&analysis); err == nil {
+		t.Fatal("read-only analyst received a write scope")
+	}
 }
 
 func TestPlanChecksWorkerComplexityBeforeCreatingBoardTasks(t *testing.T) {

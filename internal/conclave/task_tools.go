@@ -211,7 +211,7 @@ func (t listWorkersTool) Spec() llm.Tool {
 func (t listWorkersTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
 	var b strings.Builder
 	for _, w := range t.profile.Workers {
-		fmt.Fprintf(&b, "%s model=%s effort=%s complexity=%v instances=%d tools=%s\n", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, strings.Join(w.Tools, ","))
+		fmt.Fprintf(&b, "%s model=%s effort=%s complexity=%v instances=%d access=%s responsibility=%q tools=%s\n", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, w.Access(env.Permissions), w.Responsibility, strings.Join(w.Tools, ","))
 	}
 	if b.Len() == 0 {
 		return "no worker profiles", nil

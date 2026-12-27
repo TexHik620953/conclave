@@ -45,6 +45,7 @@ verification: {commands: ["go vet ./..."]}
 		name, override string
 	}{
 		{"profile", ""},
+		{"provider", "providers: {ollama: {base_url: 'https://other.example/v1'}}"},
 		{"restrict", "permissions: {allow_private_network: false, yolo: false}\nverification: {commands: []}"},
 		{"expand", "permissions: {shell: allow, write: allow, network: allow, outside_cwd: allow}"},
 		{"search", "search: {base_url: 'https://example.org', max_results: 0}"},
@@ -71,6 +72,9 @@ verification: {commands: ["go vet ./..."]}
 			}
 			if cfg.DefaultProfile != "local" || cfg.Server.Address != "127.0.0.1:9999" || cfg.Search.Provider != "brave" {
 				t.Fatal("omitted global settings changed")
+			}
+			if cfg.Providers["ollama"].BaseURL != OllamaProvider().BaseURL {
+				t.Fatal("project configuration replaced the global connection")
 			}
 			if tc.name == "search" {
 				if cfg.Search.APIKey != "" || cfg.Search.MaxResults != 5 {

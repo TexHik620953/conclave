@@ -496,7 +496,7 @@ func (s *Service) SendWithDraft(ctx context.Context, text string, draft *domain.
 		effort = "high"
 	}
 	system := prompt.Build(s.cfg, s.profile, domain.ModeConclave, s.cwd,
-		"Call submit_plan ONCE when the task DAG is ready. After submit_plan succeeds, stop calling tools and reply with a short plan summary. The user must approve the plan before workers start.")
+		"Active profile: "+s.profileLabel()+"\nCall submit_plan ONCE when the task DAG is ready. After submit_plan succeeds, stop calling tools and reply with a short plan summary. The user must approve the plan before workers start.")
 	streamed := false
 	s.resetTurnStop()
 	rt := agent.New(agent.Config{
@@ -1355,8 +1355,12 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 		if !workerMatchesTask(w, t.WorkerID, t.Complexity) {
 			return fmt.Errorf("task %q: worker %q supports %v, choose a worker that supports complexity %d", t.ID, w.ID, w.Complexity, t.Complexity)
 		}
+		access := w.Access(s.cfg.Permissions)
+		if access != config.Write && len(t.WriteScope) != 0 {
+			return fmt.Errorf("task %q: worker %q is read-only and requires write_scope []", t.ID, w.ID)
+		}
 		if t.Kind == "" {
-			if strings.EqualFold(w.ID, "researcher") || strings.EqualFold(w.ID, "research") {
+			if access == config.Inspect {
 				t.Kind = "research"
 			} else {
 				t.Kind = "work"
@@ -1382,9 +1386,12 @@ func (s *Service) validatePlan(plan *domain.Plan) error {
 	var verifierID string
 	for _, w := range s.profile.Workers {
 		id := strings.ToLower(w.ID)
-		if id == "verifier" || id == "reviewer" {
+		if id == "verifier" {
 			verifierID = w.ID
 			break
+		}
+		if id == "reviewer" {
+			verifierID = w.ID
 		}
 	}
 	for i := range plan.Tasks {

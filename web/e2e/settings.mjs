@@ -124,6 +124,21 @@ await runBrowser(async (page, host, project) => {
   await page.getByText('Profile deleted').waitFor()
   await page.locator('.profile-side .profile-item').filter({ hasText: 'alt2' }).waitFor({ state: 'detached' })
 
+  await button('New profile').click()
+  await button('Testing').click()
+  await button('Create profile').click()
+  await button('Edit worker tester').click()
+  await choose('Worker tools', 'Inspect files')
+  await page.getByLabel('Responsibility', { exact: true }).fill('Review failing cases')
+  await button('Save profile').click()
+  await page.getByText('Profile saved').waitFor()
+  const testing = (await config()).profiles.Testing
+  assert.match(testing.team_instructions, /test cases/)
+  assert.deepEqual(testing.workers.map(w => w.id), ['researcher', 'tester', 'verifier'])
+  assert.equal(testing.workers[1].responsibility, 'Review failing cases')
+  assert.ok(!testing.workers[1].tools.includes('run_check'))
+  assert.ok(testing.workers[2].tools.includes('run_check'))
+
   await tab('MCP servers')
   await page.locator('.provider-item.active').filter({ hasText: 'local' }).waitFor()
   const command = field('Command').locator('input')

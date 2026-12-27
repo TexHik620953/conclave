@@ -2,12 +2,13 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { ChevronDown, Plus, Trash2 } from '@lucide/vue'
 import { effortLabel, workerCapacity } from '../configForm'
+import { roles, roleDefaults, toolSetName, toolSets, workerAccess } from '../workflows'
 import AppSelect from './AppSelect.vue'
 import ConfigEffort from './ConfigEffort.vue'
 
-const props = defineProps({ profile: Object, models: Array, modelInfo: Object, providers: Object })
+const props = defineProps({ profile: Object, models: Array, modelInfo: Object, providers: Object, permissions: Object })
 defineEmits(['limits'])
-const roles = ['coder', 'senior', 'verifier', 'reviewer', 'tester', 'integrator', 'researcher', 'docs']
+const roleNames = Object.keys(roles)
 const levels = [1, 2, 3, 4, 5]
 const expanded = ref(-1)
 const list = ref(null)
@@ -21,7 +22,24 @@ watch(() => props.profile, (profile, previous) => {
 
 function choices(id) {
   const taken = new Set(workers.value.map(w => w.id))
-  return [id, ...roles.filter(role => !taken.has(role))]
+  return [id, ...roleNames.filter(role => !taken.has(role))]
+}
+function setRole(w, id) {
+  if (!w.responsibility || w.responsibility === roles[w.id]?.[1]) w.responsibility = roleDefaults(id).responsibility
+  w.id = id
+}
+function toolOptions(w) {
+  const current = toolSetName(w)
+  const options = [
+    { value: 'inspect', label: 'Inspect files' },
+    { value: 'verify', label: 'Inspect + run checks' },
+    { value: 'edit', label: 'Edit files' },
+    { value: 'develop', label: 'Edit files + shell' },
+  ]
+  if (current === 'custom' || current === 'default') {
+    options.unshift({ value: current, label: current === 'custom' ? 'Custom tools' : 'Default tools' })
+  }
+  return options
 }
 function complexity(values) {
   const sorted = [...values].sort()
@@ -51,10 +69,10 @@ async function addWorker() {
   const used = new Set(workers.value.map(w => w.id))
   let n = 1
   while (used.has(`worker-${n}`)) n++
-  const id = roles.find(role => !used.has(role)) || `worker-${n}`
+  const id = roleNames.find(role => !used.has(role)) || `worker-${n}`
   workers.value.push({
-    id, model: props.profile.agent.model, effort: 'medium', retry_model: '', retry_effort: '',
-    instances: 1, complexity: [1, 2, 3],
+    ...roleDefaults(id), model: props.profile.agent.model, effort: 'medium', retry_model: '', retry_effort: '',
+    instances: 1, complexity: [1, 2, 3, 4, 5],
   })
   expanded.value = workers.value.length - 1
   await nextTick()
@@ -78,21 +96,32 @@ defineExpose({ reveal })
       </div>
       <button class="btn small" :disabled="!models.length" @click="addWorker"><Plus/>Add worker</button>
     </div>
+    <label class="field workflow-field"><span>Team instructions</span>
+      <textarea v-model="profile.team_instructions" rows="2" placeholder="How should the coordinator plan and sequence work?"/>
+    </label>
     <div v-if="workers.length" ref="list" class="worker-list">
       <div class="worker-columns column-labels" aria-hidden="true"><span>Role / slots</span><span>First attempt</span><span>Retry</span></div>
       <div v-for="(w, i) in workers" :key="i" class="worker-entry">
         <button class="worker-route worker-columns" :aria-expanded="expanded === i" :aria-label="`Edit worker ${w.id}`"
           @click="expanded = expanded === i ? -1 : i">
-          <span class="worker-title"><b>{{ w.id }}</b><small>{{ complexity(w.complexity) }} · {{ w.instances }} {{ w.instances === 1 ? 'slot' : 'slots' }}</small></span>
+          <span class="worker-title"><b>{{ w.id }}</b><small>{{ workerAccess(w, permissions) }} · {{ complexity(w.complexity) }} · {{ w.instances }} {{ w.instances === 1 ? 'slot' : 'slots' }}</small></span>
           <span :title="w.model"><i>First attempt</i>{{ w.model.split('/').slice(1).join('/') }}<small>{{ details(w.model, w.effort) }}</small></span>
           <span v-if="sameRetry(w)" class="same-retry"><i>Retry</i>Same as first attempt</span>
           <span v-else :title="w.retry_model || w.model"><i>Retry</i>{{ (w.retry_model || w.model).split('/').slice(1).join('/') }}<small>{{ details(w.retry_model || w.model, w.retry_effort || w.effort) }}</small></span>
           <ChevronDown/>
         </button>
         <div v-if="expanded === i" class="worker-row">
-          <div class="field"><span>Worker role</span><AppSelect v-model="w.id" :options="choices(w.id)" :disabled="w.id === 'researcher'" aria-label="Worker role"/></div>
+          <div class="field"><span>Worker role</span><AppSelect :model-value="w.id" :options="choices(w.id)" :disabled="w.id === 'researcher'" aria-label="Worker role" @change="setRole(w, $event)"/></div>
           <button v-if="w.id !== 'researcher'" class="btn small ghost danger" :aria-label="`Remove worker ${w.id}`" @click="removeWorker(i)"><Trash2/>Remove</button>
           <span v-else class="config-note">Built-in role</span>
+          <label class="field full workflow-field"><span>Responsibility</span>
+            <textarea v-model="w.responsibility" rows="2" placeholder="What should this worker focus on?"/>
+          </label>
+          <div class="field"><span>Worker tools</span>
+            <AppSelect :model-value="toolSetName(w)" :options="toolOptions(w)" aria-label="Worker tools" @change="toolSets[$event] && (w.tools = [...toolSets[$event]])"/>
+          </div>
+          <div class="field"><span>Effective access</span><b class="worker-access">{{ workerAccess(w, permissions) }}</b></div>
+          <p class="config-note">Changing the role keeps its tools. {{ workerAccess(w, permissions) === 'Verify' ? 'Checks require a configured or detected command.' : 'Project permissions apply.' }}</p>
           <div class="field model"><span>Model</span><AppSelect v-model="w.model" :options="models" aria-label="Worker model"/></div>
           <div class="field"><span>Effort</span><ConfigEffort v-model="w.effort" :model="modelInfo[w.model]" label="Worker effort"/></div>
           <div class="field retry_model"><span>Retry model</span><AppSelect v-model="w.retry_model" :options="retryModels" aria-label="Retry model"/></div>
@@ -107,7 +136,7 @@ defineExpose({ reveal })
             <label class="field"><span>Instances</span><input v-model.number="w.instances" type="number" min="1"/></label>
             <label class="field"><span>Max steps</span><input v-model.number="w.max_steps" type="number" min="1" placeholder="Default"/></label>
           </div>
-          <p class="config-note">Tools: {{ w.tools?.join(', ') || 'Default worker tools, including file writes when allowed' }}.</p>
+          <p class="config-note">Configured tools: {{ w.tools?.join(', ') || 'Default worker tools, including file writes when allowed' }}.</p>
         </div>
       </div>
     </div>

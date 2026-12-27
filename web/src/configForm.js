@@ -117,6 +117,7 @@ export function validDuration(text) {
 
 export function profilePayload(form) {
   const profile = JSON.parse(JSON.stringify(form))
+  if (!profile.team_instructions?.trim()) delete profile.team_instructions
   profile.agent ||= { model: '', effort: 'medium' }
   profile.master ||= { model: '', effort: 'high' }
   profile.timeouts ||= {}
@@ -132,6 +133,7 @@ export function profilePayload(form) {
     profile.timeouts[field] = String(profile.timeouts[field] || '').trim()
   }
   profile.workers = (profile.workers || []).map(w => {
+    if (!w.responsibility?.trim()) delete w.responsibility
     const steps = optionalInt(w.max_steps)
     if (steps === undefined) delete w.max_steps
     else w.max_steps = steps

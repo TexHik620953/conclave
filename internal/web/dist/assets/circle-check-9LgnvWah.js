@@ -1,1 +1,0 @@
-import{c}from"./index-Hhs7CN0W.js";const e={name:"circle-check",size:24,node:[["circle",{cx:"12",cy:"12",r:"10",key:"1mglay"}],["path",{d:"m16 9-5.5 5.5L8 12",key:"xofnsj"}]],aliases:["check-circle-2"]},i=c(e);export{i as C};
