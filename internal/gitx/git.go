@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -37,12 +38,27 @@ func (r Repo) Head(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
+// MatchesAttempt identifies the commit made between recording an intent
+// and saving the resulting SHA. Never infer ownership from a branch alone.
+func (r Repo) MatchesAttempt(ctx context.Context, head, parent, attempt string) (bool, error) {
+	out, err := r.git(ctx, "show", "-s", "--format=%P%n%B", head)
+	if err != nil {
+		return false, err
+	}
+	parents, message, _ := strings.Cut(out, "\n")
+	return parents == parent && strings.HasSuffix(strings.TrimSpace(message), "\n\nConclave-Attempt: "+attempt), nil
+}
+
 func (r Repo) Dirty(ctx context.Context) (bool, error) {
-	out, err := r.git(ctx, "status", "--porcelain")
+	out, err := r.StatusPorcelain(ctx)
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(out) != "", nil
+}
+
+func (r Repo) StatusPorcelain(ctx context.Context) (string, error) {
+	return r.git(ctx, "status", "--porcelain", "--untracked-files=all")
 }
 
 // Snapshot creates a hidden commit of the current working tree, including
@@ -87,7 +103,7 @@ func (r Repo) Snapshot(ctx context.Context) (string, error) {
 	if _, err := run("read-tree", head); err != nil {
 		return "", err
 	}
-	if _, err := run("add", "-A"); err != nil {
+	if _, err := run("add", "-A", "--", ".", ":(exclude).conclave"); err != nil {
 		return "", err
 	}
 	tree, err := run("write-tree")
@@ -108,9 +124,68 @@ func (r Repo) Snapshot(ctx context.Context) (string, error) {
 	return strings.TrimSpace(commit), nil
 }
 
+// Worktree describes one entry from `git worktree list --porcelain`.
+type Worktree struct {
+	Path   string
+	Head   string
+	Branch string
+	Bare   bool
+}
+
+// Worktrees returns the worktrees registered with the repository.
+func (r Repo) Worktrees(ctx context.Context) ([]Worktree, error) {
+	out, err := r.git(ctx, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	var result []Worktree
+	var current *Worktree
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			if current != nil && current.Path != "" {
+				result = append(result, *current)
+				current = nil
+			}
+			continue
+		}
+		if current == nil {
+			current = &Worktree{}
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			current.Path = filepath.Clean(strings.TrimPrefix(line, "worktree "))
+		case strings.HasPrefix(line, "HEAD "):
+			current.Head = strings.TrimPrefix(line, "HEAD ")
+		case strings.HasPrefix(line, "branch "):
+			current.Branch = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
+		case line == "bare":
+			current.Bare = true
+		}
+	}
+	if current != nil && current.Path != "" {
+		result = append(result, *current)
+	}
+	return result, nil
+}
+
 func (r Repo) WorktreeAdd(ctx context.Context, dir, branch, base string) error {
 	_, err := r.git(ctx, "worktree", "add", "-b", branch, dir, base)
 	return err
+}
+
+func (r Repo) WorktreeAddDetached(ctx context.Context, dir, base string) error {
+	_, err := r.git(ctx, "worktree", "add", "--detach", dir, base)
+	return err
+}
+
+func (r Repo) RevParse(ctx context.Context, rev string) (string, error) {
+	out, err := r.git(ctx, "rev-parse", "--verify", rev)
+	return strings.TrimSpace(out), err
+}
+
+func (r Repo) BranchHead(ctx context.Context, branch string) (string, error) {
+	return r.RevParse(ctx, "refs/heads/"+branch)
 }
 
 func (r Repo) WorktreeRemove(ctx context.Context, dir string, force bool) error {
@@ -129,16 +204,183 @@ func (r Repo) PruneWorktrees(ctx context.Context) error {
 }
 
 func (r Repo) CommitAll(ctx context.Context, message string) (string, error) {
-	if _, err := r.git(ctx, "add", "-A"); err != nil {
+	return r.CommitScoped(ctx, message, nil)
+}
+
+func (r Repo) ChangedFrom(ctx context.Context, base string) ([]string, error) {
+	out, err := r.git(ctx, "diff", "--name-only", base)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (r Repo) Untracked(ctx context.Context) ([]string, error) {
+	out, err := r.git(ctx, "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (r Repo) ResetMixed(ctx context.Context, base string) error {
+	_, err := r.git(ctx, "reset", "--mixed", base)
+	return err
+}
+
+func (r Repo) ResetHard(ctx context.Context, base string) error {
+	if _, err := r.git(ctx, "reset", "--hard", base); err != nil {
+		return err
+	}
+	_, err := r.git(ctx, "clean", "-fd")
+	return err
+}
+
+func (r Repo) RestorePaths(ctx context.Context, base string, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	args := append([]string{"checkout", base, "--"}, paths...)
+	_, err := r.git(ctx, args...)
+	return err
+}
+
+func (r Repo) RemoveUntracked(ctx context.Context, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	args := append([]string{"clean", "-f", "--"}, paths...)
+	_, err := r.git(ctx, args...)
+	return err
+}
+
+func PathInScopes(rel string, scopes []string) bool {
+	return pathInScope(rel, scopes)
+}
+
+// DiscardOutsideScopes restores or removes working tree changes whose paths
+// are not allowed by scopes. Read-only tasks discard every change. It returns
+// the paths that were discarded, if any.
+func (r Repo) DiscardOutsideScopes(ctx context.Context, base string, scopes []string, readOnly bool) ([]string, error) {
+	if base == "" {
+		return nil, nil
+	}
+	if readOnly {
+		changed, _ := r.ChangedFrom(ctx, base)
+		untracked, _ := r.Untracked(ctx)
+		if err := r.ResetHard(ctx, base); err != nil {
+			return nil, err
+		}
+		discarded := append(changed, untracked...)
+		sort.Strings(discarded)
+		return discarded, nil
+	}
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	if err := r.ResetMixed(ctx, base); err != nil {
+		return nil, err
+	}
+	changed, err := r.ChangedFrom(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+	var restore []string
+	for _, p := range changed {
+		if !pathInScope(p, scopes) {
+			restore = append(restore, p)
+		}
+	}
+	if err := r.RestorePaths(ctx, base, restore); err != nil {
+		return nil, err
+	}
+	untracked, err := r.Untracked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var remove []string
+	for _, p := range untracked {
+		if !pathInScope(p, scopes) {
+			remove = append(remove, p)
+		}
+	}
+	if err := r.RemoveUntracked(ctx, remove); err != nil {
+		return nil, err
+	}
+	discarded := append(restore, remove...)
+	sort.Strings(discarded)
+	return discarded, nil
+}
+
+// CommitScoped commits only changes whose paths are allowed by scopes. An
+// empty scope list preserves CommitAll behavior. Build artifacts or temporary
+// files outside the task write scope are left uncommitted.
+func (r Repo) CommitScoped(ctx context.Context, message string, scopes []string) (string, error) {
+	if len(scopes) == 0 {
+		if _, err := r.git(ctx, "add", "-A"); err != nil {
+			return "", err
+		}
+		staged, err := r.git(ctx, "status", "--porcelain")
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(staged) == "" {
+			return r.Head(ctx)
+		}
+		if _, err := r.git(ctx, "commit", "--no-gpg-sign", "-m", message); err != nil {
+			return "", err
+		}
+		return r.Head(ctx)
+	}
+	paths := map[string]bool{}
+	if out, err := r.git(ctx, "diff", "--name-only", "HEAD"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				paths[filepath.ToSlash(p)] = true
+			}
+		}
+	}
+	if out, err := r.git(ctx, "ls-files", "--others", "--exclude-standard"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if p := strings.TrimSpace(line); p != "" {
+				paths[filepath.ToSlash(p)] = true
+			}
+		}
+	}
+	var allowed []string
+	for p := range paths {
+		if pathInScope(p, scopes) {
+			allowed = append(allowed, p)
+		}
+	}
+	if len(allowed) == 0 {
+		return r.Head(ctx)
+	}
+	sort.Strings(allowed)
+	args := append([]string{"add", "--"}, allowed...)
+	if _, err := r.git(ctx, args...); err != nil {
 		return "", err
 	}
-	out, err := r.git(ctx, "status", "--porcelain")
+	staged, err := r.git(ctx, "diff", "--cached", "--name-only")
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(out) == "" {
-		h, err := r.Head(ctx)
-		return h, err
+	if strings.TrimSpace(staged) == "" {
+		return r.Head(ctx)
 	}
 	if _, err := r.git(ctx, "commit", "--no-gpg-sign", "-m", message); err != nil {
 		return "", err
@@ -146,17 +388,93 @@ func (r Repo) CommitAll(ctx context.Context, message string) (string, error) {
 	return r.Head(ctx)
 }
 
+func pathInScope(rel string, scopes []string) bool {
+	rel = filepath.ToSlash(rel)
+	for _, raw := range scopes {
+		scope := strings.TrimSpace(filepath.ToSlash(raw))
+		if scope == "" {
+			continue
+		}
+		scope = strings.TrimPrefix(scope, "./")
+		scope = strings.TrimSuffix(scope, "/")
+		if strings.ContainsAny(scope, "*?[") {
+			if ok, _ := filepath.Match(scope, rel); ok {
+				return true
+			}
+			if ok, _ := filepath.Match(scope+"/*", rel); ok {
+				return true
+			}
+			continue
+		}
+		if rel == scope || strings.HasPrefix(rel, scope+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func (r Repo) Merge(ctx context.Context, branch, message string) error {
-	_, err := r.git(ctx, "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd := exec.CommandContext(ctx, "git", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		_, _ = r.git(ctx, "merge", "--abort")
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, strings.TrimSpace(string(out)))
 	}
-	return err
+	return nil
+}
+
+// MergeConclave is used for temporary verification merges where no user
+// identity may be configured.
+func (r Repo) MergeConclave(ctx context.Context, branch, message string) error {
+	cmd := exec.CommandContext(ctx, "git", "-c", "user.name=conclave", "-c", "user.email=conclave@localhost", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", message)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_, _ = r.git(ctx, "merge", "--abort")
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func (r Repo) Diff(ctx context.Context, base string) (string, error) {
 	out, err := r.git(ctx, "diff", "--stat", "--patch", base)
 	return out, err
+}
+
+// A task can leave HEAD at its starting point or produce multiple commits.
+// Compare the two recorded trees, independent of the current checkout.
+func (r Repo) commitDiff(ctx context.Context, base, head, format string) (string, error) {
+	if base == "" || head == "" {
+		return "", fmt.Errorf("both base and result commits are required")
+	}
+	if base == head {
+		return "", nil
+	}
+	return r.git(ctx, "diff", "--no-ext-diff", "--no-textconv", format, "--end-of-options", base, head, "--")
+}
+
+func (r Repo) DiffFiles(ctx context.Context, base, head string) ([]string, error) {
+	out, err := r.commitDiff(ctx, base, head, "--name-only")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (r Repo) DiffStat(ctx context.Context, base, head string) (string, error) {
+	return r.commitDiff(ctx, base, head, "--stat")
+}
+
+func (r Repo) DiffPatch(ctx context.Context, base, head string) (string, error) {
+	return r.commitDiff(ctx, base, head, "--patch")
 }
 
 func (r Repo) CheckoutMerge(ctx context.Context, branch string) error {
@@ -167,8 +485,61 @@ func (r Repo) CheckoutMerge(ctx context.Context, branch string) error {
 	if dirty {
 		return fmt.Errorf("workspace has uncommitted changes; commit or stash them before /apply")
 	}
-	_, err = r.git(ctx, "merge", "--no-ff", "--no-gpg-sign", branch, "-m", "conclave: apply "+branch)
-	return err
+	cmd := exec.CommandContext(ctx, "git", "merge", "--no-ff", "--no-gpg-sign", branch, "-m", "conclave: apply "+branch)
+	cmd.Dir = r.Dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		_, _ = r.git(ctx, "merge", "--abort")
+		text := strings.TrimSpace(string(out))
+		if strings.Contains(text, "CONFLICT") || strings.Contains(text, "Automatic merge failed") {
+			return fmt.Errorf("merge conflict applying %s: %s", branch, text)
+		}
+		return fmt.Errorf("git merge %s: %w: %s", branch, err, text)
+	}
+	return nil
+}
+
+// PreviewMerge merges branch into a detached copy of targetSHA without
+// touching the user's worktree and reports files, conflicts and diff.
+func (r Repo) PreviewMerge(ctx context.Context, targetSHA, branch string) ([]string, []string, string, error) {
+	parent, err := os.MkdirTemp("", "conclave-preview-*")
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer os.RemoveAll(parent)
+	dir := filepath.Join(parent, "work")
+	if err := r.WorktreeAddDetached(ctx, dir, targetSHA); err != nil {
+		return nil, nil, "", err
+	}
+	defer func() {
+		_ = r.WorktreeRemove(context.Background(), dir, true)
+		_ = r.PruneWorktrees(context.Background())
+	}()
+	wt := Repo{Dir: dir}
+	mergeArgs := []string{"-c", "user.name=conclave", "-c", "user.email=conclave@localhost", "merge", "--no-ff", "--no-gpg-sign", "--no-commit", branch}
+	mergeOut, mergeErr := wt.git(ctx, mergeArgs...)
+	conflicts := splitGitLines(func() string { out, _ := wt.git(ctx, "diff", "--name-only", "--diff-filter=U"); return out }())
+	files := splitGitLines(func() string { out, _ := wt.git(ctx, "diff", "--name-only", targetSHA); return out }())
+	diff, _ := wt.git(ctx, "diff", "--no-color", targetSHA)
+	_, _ = wt.git(ctx, "merge", "--abort")
+	if mergeErr != nil {
+		if len(conflicts) > 0 {
+			return files, conflicts, diff, nil
+		}
+		return nil, nil, "", fmt.Errorf("%w: %s", mergeErr, strings.TrimSpace(mergeOut))
+	}
+	return files, conflicts, diff, nil
+}
+
+func splitGitLines(out string) []string {
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if p := strings.TrimSpace(line); p != "" {
+			paths = append(paths, filepath.ToSlash(p))
+		}
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 func (r Repo) BranchExists(ctx context.Context, branch string) bool {
@@ -307,5 +678,15 @@ func (r Repo) CurrentBranch(ctx context.Context) (string, error) {
 
 func (r Repo) HasCommit(ctx context.Context, hash string) bool {
 	_, err := r.git(ctx, "cat-file", "-e", hash+"^{commit}")
+	return err == nil
+}
+
+func (r Repo) Contains(ctx context.Context, ref string) bool {
+	return r.ContainsIn(ctx, ref, "HEAD")
+}
+
+// ContainsIn reports whether ref is an ancestor of target.
+func (r Repo) ContainsIn(ctx context.Context, ref, target string) bool {
+	_, err := r.git(ctx, "merge-base", "--is-ancestor", ref, target)
 	return err == nil
 }

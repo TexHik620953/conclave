@@ -1,5 +1,8 @@
 # Conclave documentation
 
+- [Аудит продукта и roadmap (RU)](roadmap/README.md) — проверка версии `6369a7d`, Team, архитектура, производительность и UX.
+- [Аудит интерфейса (RU)](ui-ux-audit.md) — скриншоты, проверка Chat и Team, мобильная доска, результаты тестов и рекомендации по клиентам.
+
 - [Architecture](architecture.md) — packages, state machines, concurrency,
   persistence, multi-repository workspaces and checkpoints.
 - [Configuration](configuration.md) — providers, models, profiles, workers,

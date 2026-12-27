@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,10 +16,16 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/board"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/gitx"
+	"github.com/texhik/conclave/internal/harness"
+	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/store"
+	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/tui"
+	"github.com/texhik/conclave/internal/usage"
 	"github.com/texhik/conclave/internal/web"
 )
 
@@ -49,10 +56,24 @@ func run() error {
 		return configCmd(cwd, args)
 	case "models":
 		return modelsCmd(cwd, args)
+	case "login":
+		return loginCmd(args)
+	case "logout":
+		return logoutCmd(args)
 	case "run":
 		return runHeadless(cwd, args)
 	case "sessions":
 		return sessionsCmd()
+	case "board":
+		return boardCmd(cwd, args)
+	case "metrics":
+		return metricsCmd(cwd, args)
+	case "backup":
+		return backupCmd(cwd, args)
+	case "cleanup":
+		return cleanupCmd(cwd, args)
+	case "bench":
+		return benchCmd(cwd, args)
 	case "serve":
 		return serveCmd(args)
 	case "tui":
@@ -89,7 +110,7 @@ func configCmd(cwd string, args []string) error {
 			return err
 		}
 		fmt.Println("created", path)
-		fmt.Println("set DEEPSEEK_API_KEY and/or OPENROUTER_API_KEY, then run `conclave`")
+		fmt.Println("set OPENROUTER_API_KEY for free OpenRouter models (local Ollama is always available), then run `conclave`")
 		return nil
 	case "path":
 		fmt.Println(config.ProjectPath(cwd))
@@ -127,6 +148,51 @@ func modelsCmd(cwd string, args []string) error {
 	return nil
 }
 
+func loginCmd(args []string) error {
+	provider := "openai"
+	if len(args) > 0 {
+		provider = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if provider != "openai" && provider != "chatgpt" {
+		return fmt.Errorf("usage: conclave login [openai]")
+	}
+	login, err := llm.BeginChatGPTLogin()
+	if err != nil {
+		return err
+	}
+	fmt.Println("Open this URL to sign in with ChatGPT:")
+	fmt.Println(login.AuthURL)
+	if err := llm.OpenBrowser(login.AuthURL); err != nil {
+		fmt.Fprintln(os.Stderr, "could not open the browser automatically:", err)
+	}
+	fmt.Println("Waiting for browser sign-in...")
+	creds, err := login.Wait(context.Background())
+	if err != nil {
+		return err
+	}
+	label := creds.Email
+	if label == "" {
+		label = creds.Subject
+	}
+	fmt.Printf("Signed in with ChatGPT as %s\n", label)
+	return nil
+}
+
+func logoutCmd(args []string) error {
+	provider := "openai"
+	if len(args) > 0 {
+		provider = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if provider != "openai" && provider != "chatgpt" {
+		return fmt.Errorf("usage: conclave logout [openai]")
+	}
+	if err := llm.LogoutChatGPT(context.Background()); err != nil {
+		return err
+	}
+	fmt.Println("Signed out of ChatGPT.")
+	return nil
+}
+
 func serveCmd(args []string) error {
 	addr := "127.0.0.1:8787"
 	if cfg, err := config.LoadGlobalOnly(); err == nil && cfg.Server.Address != "" {
@@ -145,7 +211,9 @@ func serveCmd(args []string) error {
 			return nil
 		}
 	}
-	srv := &http.Server{Addr: addr, Handler: web.NewServer().Handler(), ReadHeaderTimeout: 10 * time.Second}
+	server := web.NewServer()
+	server.EnableServerLogs()
+	srv := &http.Server{Addr: addr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -158,6 +226,462 @@ func serveCmd(args []string) error {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	return nil
+}
+
+func boardCmd(cwd string, args []string) error {
+	repair := false
+	adoptRun := ""
+	for i, arg := range args {
+		switch arg {
+		case "audit":
+		case "--repair":
+			repair = true
+		case "adopt":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: conclave board adopt <run_id>")
+			}
+			adoptRun = args[i+1]
+		default:
+			if adoptRun == "" {
+				return fmt.Errorf("usage: conclave board audit [--repair] | adopt <run_id>")
+			}
+		}
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(abs, ".conclave", "conclave.db")
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("no board database at %s", path)
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if adoptRun != "" {
+		tr, err := tracker.New(st.DB(), abs)
+		if err != nil {
+			return err
+		}
+		review, err := tr.List(ctx, tracker.Filter{Status: []tracker.TaskStatus{tracker.StatusReview}, Limit: 1000})
+		if err != nil {
+			return err
+		}
+		adopted := 0
+		for _, task := range review {
+			if task.RunID != "" || task.BatchID != "" {
+				continue
+			}
+			if err := tr.AdoptRunMembership(ctx, task.ID, adoptRun); err != nil {
+				return err
+			}
+			fmt.Printf("adopted %s -> %s\n", task.ID, adoptRun)
+			adopted++
+		}
+		if adopted == 0 {
+			fmt.Println("No unowned Review tasks to adopt.")
+		}
+		return nil
+	}
+	var issues []tracker.Issue
+	if repair {
+		tr, err := tracker.New(st.DB(), abs)
+		if err != nil {
+			return err
+		}
+		if _, err := tr.RecoverInterrupted(ctx, "board audit --repair"); err != nil {
+			return err
+		}
+		issues, err = tr.Audit(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		issues, err = tracker.AuditDB(ctx, st.DB(), "")
+		if err != nil {
+			return err
+		}
+	}
+	for _, issue := range issues {
+		fmt.Printf("%s: %s\n", issue.TaskID, issue.Detail)
+	}
+	if len(issues) > 0 {
+		if repair {
+			return fmt.Errorf("%d board discrepancies remain", len(issues))
+		}
+		return fmt.Errorf("%d board discrepancies; run `conclave board audit --repair`", len(issues))
+	}
+	fmt.Println("No board discrepancies.")
+	return nil
+}
+
+func metricsCmd(cwd string, args []string) error {
+	action := "export"
+	dbPath := ""
+	outPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "export":
+			action = "export"
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--out":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			outPath = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave metrics export [--db path] [--out file]")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave metrics export [--db path] [--out file]")
+		}
+	}
+	if action != "export" {
+		return fmt.Errorf("usage: conclave metrics export [--db path] [--out file]")
+	}
+	if dbPath == "" {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return err
+		}
+		dbPath = filepath.Join(abs, ".conclave", "conclave.db")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("no workspace database at %s", dbPath)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	u, err := usage.New(st.DB())
+	if err != nil {
+		return err
+	}
+	data, err := u.ExportJSON(context.Background())
+	if err != nil {
+		return err
+	}
+	if outPath != "" {
+		if err := os.WriteFile(outPath, append(data, '\n'), 0o600); err != nil {
+			return err
+		}
+		fmt.Println("wrote", outPath)
+		return nil
+	}
+	fmt.Println(string(data))
+	return nil
+}
+
+func backupCmd(cwd string, args []string) error {
+	dbPath, outPath := "", ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			outPath = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave backup [--db path] --out backup.db")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave backup [--db path] --out backup.db")
+		}
+	}
+	if outPath == "" {
+		return fmt.Errorf("usage: conclave backup [--db path] --out backup.db")
+	}
+	if dbPath == "" {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return err
+		}
+		dbPath = filepath.Join(abs, ".conclave", "conclave.db")
+	}
+	summary, err := store.BackupDatabase(context.Background(), dbPath, outPath)
+	if err != nil {
+		return err
+	}
+	raw, _ := json.MarshalIndent(summary, "", "  ")
+	fmt.Println(string(raw))
+	return nil
+}
+
+func cleanupCmd(cwd string, args []string) error {
+	apply, asJSON := false, false
+	for _, arg := range args {
+		switch arg {
+		case "--apply", "--confirm":
+			apply = true
+		case "--json":
+			asJSON = true
+		case "-h", "--help":
+			fmt.Println("usage: conclave cleanup [--apply] [--json]")
+			return nil
+		default:
+			return fmt.Errorf("usage: conclave cleanup [--apply] [--json]")
+		}
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	protected := activeTeamRuns(ctx, abs)
+	var all []board.CleanupCandidate
+	for _, repoDir := range gitx.DiscoverRepos(ctx, abs) {
+		candidates, err := board.PlanWorktreeCleanup(ctx, repoDir, abs, protected...)
+		if err != nil {
+			return err
+		}
+		all = append(all, candidates...)
+	}
+	if asJSON {
+		raw, _ := json.MarshalIndent(all, "", "  ")
+		fmt.Println(string(raw))
+	} else {
+		for _, candidate := range all {
+			state := "SKIP"
+			if candidate.Safe {
+				state = "SAFE"
+			}
+			fmt.Printf("%s %s [%s]: %s\n", state, candidate.Path, candidate.Branch, candidate.Reason)
+		}
+		if len(all) == 0 {
+			fmt.Println("No Conclave Board worktrees to clean.")
+		}
+	}
+	if !apply {
+		return nil
+	}
+	removed, err := board.ApplyWorktreeCleanup(ctx, abs, all, protected...)
+	for _, path := range removed {
+		fmt.Println("removed", path)
+	}
+	return err
+}
+
+// activeTeamRuns returns short run directory names whose runs must not be
+// cleaned: only completed/cancelled runs are safe to remove worktrees from.
+func activeTeamRuns(ctx context.Context, workspaceRoot string) []string {
+	dbPath := filepath.Join(workspaceRoot, ".conclave", "conclave.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil
+	}
+	defer st.Close()
+	rows, err := st.DB().QueryContext(ctx, `SELECT id FROM runs WHERE phase NOT IN (?,?)`, string(domain.RunCompleted), string(domain.RunCancelled))
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		short := strings.TrimPrefix(id, "run_")
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		out = append(out, short)
+	}
+	return out
+}
+
+func benchCmd(cwd string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md] | collect ...")
+	}
+	if args[0] == "collect" {
+		return benchCollectCmd(cwd, args[1:])
+	}
+	if args[0] != "report" {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md] | collect ...")
+	}
+	input, output := "", ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--input", "-i":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s needs a path", args[i])
+			}
+			i++
+			input = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("%s needs a path", args[i])
+			}
+			i++
+			output = args[i]
+		case "-h", "--help":
+			fmt.Println("usage: conclave bench report --input observations.json [--out report.md]")
+			return nil
+		default:
+			return fmt.Errorf("unknown bench option %q", args[i])
+		}
+	}
+	if input == "" {
+		return fmt.Errorf("usage: conclave bench report --input observations.json [--out report.md]")
+	}
+	data, err := os.ReadFile(input)
+	if err != nil {
+		return err
+	}
+	observations, err := harness.LoadObservations(data)
+	if err != nil {
+		return err
+	}
+	markdown := harness.Markdown(harness.Analyze(observations))
+	if output != "" {
+		if err := os.WriteFile(output, []byte(markdown), 0o600); err != nil {
+			return err
+		}
+		fmt.Println("wrote", output)
+		return nil
+	}
+	fmt.Print(markdown)
+	return nil
+}
+
+func benchCollectCmd(cwd string, args []string) error {
+	dbPath, variant, scenario, output := "", "", "live", ""
+	appendMode := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--db":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--db needs a path")
+			}
+			i++
+			dbPath = args[i]
+		case "--variant":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--variant needs A or B")
+			}
+			i++
+			variant = strings.ToUpper(strings.TrimSpace(args[i]))
+		case "--scenario":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--scenario needs a name")
+			}
+			i++
+			scenario = args[i]
+		case "--out", "-o":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--out needs a path")
+			}
+			i++
+			output = args[i]
+		case "--append":
+			appendMode = true
+		case "-h", "--help":
+			fmt.Println("usage: conclave bench collect --db path --variant A|B [--scenario name] [--out file] [--append]")
+			return nil
+		default:
+			return fmt.Errorf("unknown collect option %q", args[i])
+		}
+	}
+	if variant != "A" && variant != "B" {
+		return fmt.Errorf("--variant must be A or B")
+	}
+	if dbPath == "" {
+		dbPath = filepath.Join(cwd, ".conclave", "conclave.db")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("no workspace database at %s", dbPath)
+	}
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	rows, err := st.DB().QueryContext(ctx, "SELECT data FROM runs ORDER BY created_at, rowid")
+	if err != nil {
+		return err
+	}
+	var runs []*domain.Run
+	for rows.Next() {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			rows.Close()
+			return err
+		}
+		var run domain.Run
+		if err := json.Unmarshal(data, &run); err != nil {
+			continue
+		}
+		runs = append(runs, &run)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	active := map[string]int64{}
+	requests := map[string]int{}
+	if u, err := usage.New(st.DB()); err == nil {
+		if aggs, err := u.ByRun(ctx); err == nil {
+			for _, agg := range aggs {
+				active[agg.RunID] = agg.UnionActiveMS
+				requests[agg.RunID] = agg.Requests
+			}
+		}
+	}
+	observations := harness.CollectObservations(runs, harness.CollectOptions{
+		Variant: variant, Scenario: scenario, ActiveMS: active, Requests: requests,
+	})
+	if appendMode && output != "" {
+		if data, err := os.ReadFile(output); err == nil {
+			previous, err := harness.LoadObservations(data)
+			if err != nil {
+				return err
+			}
+			nextRun := 1
+			for _, o := range previous {
+				if o.Scenario == scenario && o.Variant == variant && o.Run >= nextRun {
+					nextRun = o.Run + 1
+				}
+			}
+			for i := range observations {
+				observations[i].Run = nextRun + i
+			}
+			observations = append(previous, observations...)
+		}
+	}
+	raw, err := json.MarshalIndent(observations, "", "  ")
+	if err != nil {
+		return err
+	}
+	if output != "" {
+		if err := os.WriteFile(output, append(raw, '\n'), 0o600); err != nil {
+			return err
+		}
+		fmt.Printf("wrote %s (%d observations)\n", output, len(observations))
+		return nil
+	}
+	fmt.Println(string(raw))
 	return nil
 }
 
@@ -277,11 +801,20 @@ Usage:
   conclave config validate      validate configuration
   conclave config path          print the project config path
   conclave models               list configured models
+  conclave login [openai]       sign in with ChatGPT for OpenAI plan usage
+  conclave logout [openai]      sign out of ChatGPT
   conclave sessions             list recent sessions
+  conclave board audit [--repair]  report or repair Board state without approving results
+  conclave board adopt <run_id> attach only unowned Review tasks to a run explicitly
+  conclave metrics export [--db path] [--out file]  export anonymized timing/token metrics
+  conclave backup [--db path] --out backup.db       verified consistent SQLite snapshot
+  conclave cleanup [--apply]                         list or remove merged clean Board worktrees
+  conclave bench report --input file [--out file]   summarize A/B experiment observations
+  conclave bench collect --db file --variant A|B [--scenario name] [--out file] [--append]  collect A/B observations from workspace runs
   conclave version
 
 Environment:
-  DEEPSEEK_API_KEY, OPENROUTER_API_KEY   provider keys
+  OPENROUTER_API_KEY                     free OpenRouter models key
   CONCLAVE_DB                            override the SQLite database path
   CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT       first-token timeout (default 180s)
   CONCLAVE_LLM_IDLE_TIMEOUT              stream idle timeout (default 180s)

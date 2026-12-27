@@ -1,16 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/texhik/conclave/internal/llm"
+	"github.com/texhik/conclave/internal/proc"
 )
 
 type shellTool struct{}
@@ -40,6 +40,9 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	if strings.TrimSpace(in.Command) == "" {
 		return "", fmt.Errorf("command is empty")
 	}
+	if env.ReadOnly {
+		return "", &ScopeError{Message: "shell is disabled for read-only workers; use run_check if available"}
+	}
 	if in.Timeout <= 0 {
 		in.Timeout = 120
 	}
@@ -48,39 +51,41 @@ func (shellTool) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	}
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(in.Timeout)*time.Second)
 	defer cancel()
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/sh"
+	cmd, err := proc.Command(cctx, env.Cwd, in.Command)
+	if err != nil {
+		return "", err
 	}
-	cmd := exec.CommandContext(cctx, shell, "-lc", in.Command)
-	cmd.Dir = env.Cwd
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	stdout, stderr := proc.NewOutput(48_000), proc.NewOutput(16_000)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err = cmd.Run()
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit: ")
 	if err == nil {
 		b.WriteString("0\n")
-	} else if ee, ok := err.(*exec.ExitError); ok {
-		fmt.Fprintf(&b, "%d\n", ee.ExitCode())
 	} else if cctx.Err() == context.DeadlineExceeded {
 		b.WriteString("timeout\n")
+	} else if cctx.Err() != nil {
+		b.WriteString("cancelled\n")
+	} else if ee, ok := err.(*exec.ExitError); ok {
+		fmt.Fprintf(&b, "%d\n", ee.ExitCode())
 	} else {
 		fmt.Fprintf(&b, "error: %v\n", err)
 	}
-	if stdout.Len() > 0 {
+	if text := stdout.String(); text != "" {
 		b.WriteString("stdout:\n")
-		b.WriteString(clip(stdout.String(), 80_000))
+		b.WriteString(text)
 		b.WriteString("\n")
 	}
-	if stderr.Len() > 0 {
+	if text := stderr.String(); text != "" {
 		b.WriteString("stderr:\n")
-		b.WriteString(clip(stderr.String(), 40_000))
+		b.WriteString(text)
 		b.WriteString("\n")
 	}
 	return b.String(), nil
 }
+
+var gitReadFlag = regexp.MustCompile(`^(--(short|stat|name-only|name-status|oneline|cached|staged|summary|numstat|all|list|show-current|abbrev-ref|porcelain|graph|no-color|patch)|-[pbuav]+|-n[0-9]+|--max-count=[0-9]+|--)$`)
 
 type gitTool struct{}
 
@@ -110,11 +115,21 @@ func (gitTool) Run(ctx context.Context, env Env, args json.RawMessage) (string, 
 	if !ok {
 		return "", fmt.Errorf("git subcommand %q is not allowed", first[0])
 	}
-	cmd := exec.CommandContext(ctx, "git", first...)
-	cmd.Dir = env.Cwd
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), fmt.Errorf("git: %w", err)
+	if first[0] == "branch" && !(len(first) == 2 && first[1] == "--show-current") {
+		first = append([]string{"branch", "--list"}, first[1:]...)
 	}
-	return clip(string(out), 100_000), nil
+	for _, arg := range first[1:] {
+		if strings.HasPrefix(arg, "-") && !gitReadFlag.MatchString(arg) {
+			return "", fmt.Errorf("unsupported read-only git option %q", arg)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false"}, first...)...)
+	cmd.Dir = env.Cwd
+	out := proc.NewOutput(60_000)
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	if err != nil {
+		return out.String(), fmt.Errorf("git: %w", err)
+	}
+	return out.String(), nil
 }

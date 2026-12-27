@@ -2,74 +2,42 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// UpsertProvider writes a provider definition into the project config without
-// touching the global config or other project settings.
-func UpsertProvider(cwd, name string, p Provider) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("provider name is empty")
+func validateBaseURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("URL is required")
 	}
-	doc, path, err := readProjectDoc(cwd)
-	if err != nil {
-		return err
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("enter an http(s) URL")
 	}
-	providers := ensureMap(doc, "providers")
-	entry := map[string]any{}
-	if old, ok := providers[name].(map[string]any); ok {
-		entry = old
-	}
-	entry["base_url"] = p.BaseURL
-	if p.APIKey != "" {
-		entry["api_key"] = p.APIKey
-	}
-	if p.MaxParallel > 0 {
-		entry["max_parallel"] = p.MaxParallel
-	}
-	if p.Models != nil {
-		entry["models"] = modelsToMap(p.Models)
-	}
-	providers[name] = entry
-	return writeProjectDoc(path, doc)
+	return nil
 }
 
-// UpsertModel adds or replaces one model under a provider in the project
-// config. The provider itself may live in the global config.
-func UpsertModel(cwd, provider, model string, m Model) error {
-	provider = strings.TrimSpace(provider)
-	model = strings.TrimSpace(model)
-	if provider == "" || model == "" {
-		return fmt.Errorf("provider and model are required")
+func cleanStringMap(in map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range in {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		out[k] = v
 	}
-	doc, path, err := readProjectDoc(cwd)
-	if err != nil {
-		return err
+	if len(out) == 0 {
+		return nil
 	}
-	providers := ensureMap(doc, "providers")
-	entry := map[string]any{}
-	if old, ok := providers[provider].(map[string]any); ok {
-		entry = old
-	}
-	models := ensureMap(entry, "models")
-	models[model] = map[string]any{
-		"context":    m.Context,
-		"max_output": m.MaxOutput,
-		"capabilities": map[string]any{
-			"tools":     m.Capabilities.Tools,
-			"reasoning": m.Capabilities.Reasoning,
-			"effort":    m.Capabilities.Effort,
-		},
-	}
-	entry["models"] = models
-	providers[provider] = entry
-	return writeProjectDoc(path, doc)
+	return out
 }
 
 func readProjectDoc(cwd string) (map[string]any, string, error) {
@@ -152,10 +120,57 @@ func readGlobalDoc() (map[string]any, string, error) {
 	return doc, path, nil
 }
 
+func providerEntry(p Provider) map[string]any {
+	entry := map[string]any{"base_url": p.BaseURL}
+	if p.APIKey != "" {
+		entry["api_key"] = p.APIKey
+	}
+	if p.Auth != "" {
+		entry["auth"] = p.Auth
+	}
+	if p.MaxParallel > 0 {
+		entry["max_parallel"] = p.MaxParallel
+	}
+	if len(p.Headers) > 0 {
+		entry["headers"] = p.Headers
+	}
+	if len(p.Models) > 0 {
+		entry["models"] = modelsToMap(p.Models)
+	}
+	return entry
+}
+
+func ensureOllamaDoc(doc map[string]any) {
+	providers := ensureMap(doc, "providers")
+	if _, ok := providers["ollama"]; ok {
+		return
+	}
+	providers["ollama"] = providerEntry(OllamaProvider())
+}
+
+// ensureGlobalOllama persists the built-in Ollama provider into an existing
+// global config so it is always present across workspaces.
+func ensureGlobalOllama() {
+	if _, err := os.Stat(GlobalPath()); err != nil {
+		return
+	}
+	doc, path, err := readGlobalDoc()
+	if err != nil {
+		return
+	}
+	providers := ensureMap(doc, "providers")
+	if _, ok := providers["ollama"]; ok {
+		return
+	}
+	providers["ollama"] = providerEntry(OllamaProvider())
+	_ = writeGlobalDoc(doc, path)
+}
+
 func writeGlobalDoc(doc map[string]any, path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	ensureOllamaDoc(doc)
 	b, err := yaml.Marshal(doc)
 	if err != nil {
 		return err
@@ -175,6 +190,19 @@ func UpsertGlobalProvider(name string, p Provider) error {
 	if name == "" {
 		return fmt.Errorf("provider name is required")
 	}
+	if strings.ContainsAny(name, "/ \t\r\n") {
+		return fmt.Errorf("provider name cannot contain spaces or slashes")
+	}
+	if err := validateBaseURL(p.BaseURL); err != nil {
+		return fmt.Errorf("provider base URL: %w", err)
+	}
+	p.BaseURL = strings.TrimSpace(p.BaseURL)
+	if strings.EqualFold(strings.TrimSpace(p.Auth), "chatgpt") {
+		if strings.TrimRight(p.BaseURL, "/") != "https://api.openai.com/v1" {
+			return fmt.Errorf("ChatGPT sign-in requires the OpenAI API address")
+		}
+		p.Auth = "chatgpt"
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
@@ -183,13 +211,30 @@ func UpsertGlobalProvider(name string, p Provider) error {
 	entry := map[string]any{}
 	if old, ok := providers[name].(map[string]any); ok {
 		entry = old
+		previous, _ := old["base_url"].(string)
+		if strings.TrimRight(previous, "/") != strings.TrimRight(p.BaseURL, "/") {
+			key, _ := old["api_key"].(string)
+			auth, _ := old["auth"].(string)
+			headers, _ := old["headers"].(map[string]any)
+			if strings.EqualFold(strings.TrimSpace(auth), "chatgpt") || len(headers) != 0 {
+				return fmt.Errorf("create a separate provider for a new URL when using ChatGPT or custom headers")
+			}
+			if key != "" && strings.TrimSpace(p.APIKey) == "" {
+				return fmt.Errorf("enter a new key or remove the saved key before changing the provider URL")
+			}
+		}
 	}
 	entry["base_url"] = p.BaseURL
 	if p.APIKey != "" {
 		entry["api_key"] = p.APIKey
 	}
+	if p.Auth != "" {
+		entry["auth"] = p.Auth
+	}
 	if p.MaxParallel > 0 {
 		entry["max_parallel"] = p.MaxParallel
+	} else {
+		delete(entry, "max_parallel")
 	}
 	if p.Headers != nil {
 		entry["headers"] = p.Headers
@@ -212,19 +257,19 @@ func UpsertGlobalModel(provider, model string, m Model) error {
 		return err
 	}
 	providers := ensureMap(doc, "providers")
-	entry := map[string]any{}
-	if old, ok := providers[provider].(map[string]any); ok {
-		entry = old
+	entry, ok := providers[provider].(map[string]any)
+	if !ok {
+		return fmt.Errorf("provider %q not found", provider)
 	}
 	models := ensureMap(entry, "models")
-	models[model] = map[string]any{
-		"context":    m.Context,
-		"max_output": m.MaxOutput,
-		"capabilities": map[string]any{
-			"tools":     m.Capabilities.Tools,
-			"reasoning": m.Capabilities.Reasoning,
-			"effort":    m.Capabilities.Effort,
-		},
+	// Preserve per-model settings that aren't part of the editor (effort_map).
+	item := ensureMap(models, model)
+	item["context"] = m.Context
+	item["max_output"] = m.MaxOutput
+	item["capabilities"] = map[string]any{
+		"tools":     m.Capabilities.Tools,
+		"reasoning": m.Capabilities.Reasoning,
+		"effort":    m.Capabilities.Effort,
 	}
 	entry["models"] = models
 	providers[provider] = entry
@@ -251,42 +296,39 @@ func SetGlobalKey(provider, key string) error {
 	return writeGlobalDoc(doc, path)
 }
 
+// CheckModelRemoval checks the whole provider when model is empty. Never
+// silently redirect prompts or code to a different provider on deletion.
+func (c *Config) CheckModelRemoval(provider, model string) error {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "ollama" && model != "" && len(c.Providers[provider].Models) == 1 {
+		return fmt.Errorf("Ollama needs at least one configured model; add another model first")
+	}
+	for name, profile := range c.Profiles {
+		refs := []string{profile.Agent.Model, profile.Master.Model}
+		for _, w := range profile.Workers {
+			refs = append(refs, w.Model, w.RetryModel)
+		}
+		for _, ref := range refs {
+			p, id, ok := strings.Cut(ref, "/")
+			if ok && p == provider && (model == "" || id == model) {
+				return fmt.Errorf("model %q is used by profile %q; switch it before deleting", ref, name)
+			}
+		}
+	}
+	return nil
+}
+
 func DeleteGlobalProvider(name string) error {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "ollama" {
+		return fmt.Errorf("provider \"ollama\" is built in and cannot be removed")
+	}
 	cfg, err := LoadGlobalOnly()
 	if err != nil {
 		return err
 	}
-	var fallback string
-	used := false
-	for pname, profile := range cfg.Profiles {
-		refs := []string{profile.Agent.Model, profile.Master.Model}
-		for _, w := range profile.Workers {
-			refs = append(refs, w.Model)
-		}
-		for _, ref := range refs {
-			if strings.HasPrefix(ref, name+"/") {
-				used = true
-				_ = pname
-				break
-			}
-		}
-	}
-	if used {
-		var candidates []string
-		for pname, provider := range cfg.Providers {
-			if pname == name {
-				continue
-			}
-			for model := range provider.Models {
-				candidates = append(candidates, pname+"/"+model)
-			}
-		}
-		if len(candidates) == 0 {
-			return fmt.Errorf("provider %q is used by profiles and there is no other configured model; add another provider/model first", name)
-		}
-		sort.Strings(candidates)
-		fallback = candidates[0]
+	if err := cfg.CheckModelRemoval(name, ""); err != nil {
+		return err
 	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
@@ -294,53 +336,17 @@ func DeleteGlobalProvider(name string) error {
 	}
 	providers := ensureMap(doc, "providers")
 	delete(providers, name)
-	if fallback != "" {
-		profiles, _ := doc["profiles"].(map[string]any)
-		for _, raw := range profiles {
-			profile, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, key := range []string{"agent", "master"} {
-				entry, ok := profile[key].(map[string]any)
-				if !ok {
-					continue
-				}
-				if ref, _ := entry["model"].(string); strings.HasPrefix(ref, name+"/") {
-					entry["model"] = fallback
-				}
-			}
-			workers, _ := profile["workers"].([]any)
-			for _, wr := range workers {
-				worker, ok := wr.(map[string]any)
-				if !ok {
-					continue
-				}
-				if ref, _ := worker["model"].(string); strings.HasPrefix(ref, name+"/") {
-					worker["model"] = fallback
-				}
-			}
-		}
-	}
 	return writeGlobalDoc(doc, path)
 }
 
 func DeleteGlobalModel(provider, model string) error {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	cfg, err := LoadGlobalOnly()
-	if err == nil {
-		ref := provider + "/" + model
-		for pname, profile := range cfg.Profiles {
-			refs := []string{profile.Agent.Model, profile.Master.Model}
-			for _, w := range profile.Workers {
-				refs = append(refs, w.Model)
-			}
-			for _, r := range refs {
-				if r == ref {
-					return fmt.Errorf("model %q is used by profile %q; switch it before deleting", ref, pname)
-				}
-			}
-		}
+	if err != nil {
+		return err
+	}
+	if err := cfg.CheckModelRemoval(provider, model); err != nil {
+		return err
 	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
@@ -358,22 +364,34 @@ func DeleteGlobalModel(provider, model string) error {
 	return writeGlobalDoc(doc, path)
 }
 
-// LoadGlobalOnly loads just ~/.config/conclave/config.yaml.
-func LoadGlobalOnly() (*Config, error) {
+// LoadGlobalRaw loads the global config without expanding environment
+// placeholders, so editing settings never writes expanded secrets back.
+func LoadGlobalRaw() (*Config, error) {
 	cfg := Default()
 	b, err := os.ReadFile(GlobalPath())
 	if err != nil {
 		if os.IsNotExist(err) {
+			ensureOllamaProvider(&cfg)
 			return &cfg, nil
 		}
 		return nil, err
 	}
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
+	if err := cfg.decodeLayer(b, false); err != nil {
 		return nil, err
 	}
+	ensureOllamaProvider(&cfg)
 	cfg.Path = GlobalPath()
-	cfg.expandEnv()
 	return &cfg, nil
+}
+
+// LoadGlobalOnly loads just ~/.config/conclave/config.yaml.
+func LoadGlobalOnly() (*Config, error) {
+	cfg, err := LoadGlobalRaw()
+	if err != nil {
+		return nil, err
+	}
+	cfg.expandEnv()
+	return cfg, nil
 }
 
 func MaskKey(key string) string {
@@ -385,92 +403,6 @@ func MaskKey(key string) string {
 		return "••••"
 	}
 	return key[:4] + "••••" + key[len(key)-4:]
-}
-
-// MigrateProjectToGlobal moves provider keys and provider definitions from the
-// project config into the global config and removes secrets from the project.
-func MigrateProjectToGlobal(cwd string) error {
-	projectPath := ProjectPath(cwd)
-	pb, err := os.ReadFile(projectPath)
-	if err != nil {
-		return nil
-	}
-	pdoc := map[string]any{}
-	if err := yaml.Unmarshal(pb, &pdoc); err != nil {
-		return err
-	}
-	providersAny, _ := pdoc["providers"].(map[string]any)
-	if len(providersAny) == 0 {
-		return nil
-	}
-	gdoc, gpath, err := readGlobalDoc()
-	if err != nil {
-		return err
-	}
-	globalProviders := ensureMap(gdoc, "providers")
-	changed := false
-	dirtyProject := false
-	for name, raw := range providersAny {
-		pentry, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		gentry, _ := globalProviders[name].(map[string]any)
-		if gentry == nil {
-			gentry = map[string]any{}
-		}
-		before := len(gentry)
-		for k, v := range pentry {
-			if k == "api_key" {
-				if _, exists := gentry["api_key"]; !exists && v != nil {
-					gentry[k] = v
-					changed = true
-				}
-				delete(pentry, "api_key")
-				dirtyProject = true
-				continue
-			}
-			if _, exists := gentry[k]; !exists {
-				gentry[k] = v
-				changed = true
-			}
-		}
-		if len(gentry) > before || globalProviders[name] == nil {
-			globalProviders[name] = gentry
-			changed = true
-		}
-		providersAny[name] = pentry
-	}
-	// Move profiles only when the global config has none.
-	if _, ok := gdoc["profiles"]; !ok {
-		if profiles, ok := pdoc["profiles"].(map[string]any); ok && len(profiles) > 0 {
-			gdoc["profiles"] = profiles
-			changed = true
-		}
-	}
-	if _, ok := gdoc["default_profile"]; !ok {
-		if dp, ok := pdoc["default_profile"]; ok {
-			gdoc["default_profile"] = dp
-			changed = true
-		}
-	}
-	if changed {
-		if err := writeGlobalDoc(gdoc, gpath); err != nil {
-			return err
-		}
-	}
-	if dirtyProject || len(providersAny) > 0 {
-		// Providers and profiles are global now. Leaving them in the project
-		// config would re-import deleted providers or stale profile models.
-		delete(pdoc, "providers")
-		delete(pdoc, "profiles")
-		b, err := yaml.Marshal(pdoc)
-		if err != nil {
-			return err
-		}
-		_ = os.WriteFile(projectPath, b, 0o600)
-	}
-	return nil
 }
 
 func UpsertGlobalProfile(name string, profile Profile) error {
@@ -501,6 +433,22 @@ func UpsertGlobalProfile(name string, profile Profile) error {
 }
 
 func DeleteGlobalProfile(name string) error {
+	// The default profile is the fallback when a workspace profile is missing.
+	// Keep it in place so deleting another profile cannot break workspaces.
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("profile name is required")
+	}
+	cfg, err := LoadGlobalOnly()
+	if err != nil {
+		return err
+	}
+	if _, ok := cfg.Profiles[name]; !ok {
+		return fmt.Errorf("profile %q not found", name)
+	}
+	if name == cfg.DefaultProfile {
+		return fmt.Errorf("profile %q is the default and cannot be deleted; set another default profile first", name)
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
@@ -515,33 +463,45 @@ func UpsertGlobalMCP(name string, srv MCPServer) error {
 	if name == "" {
 		return fmt.Errorf("MCP server name is required")
 	}
+	typ := strings.ToLower(strings.TrimSpace(srv.Type))
+	switch typ {
+	case "", "stdio", "local":
+		typ = "stdio"
+	case "http", "remote", "sse":
+		typ = "http"
+	default:
+		return fmt.Errorf("MCP transport %q must be stdio or http", srv.Type)
+	}
+	// Rebuild the entry instead of editing the old map so switching transports
+	// or clearing headers/environment removes stale fields.
+	entry := map[string]any{"type": typ}
+	switch typ {
+	case "stdio":
+		if len(srv.Command) == 0 || strings.TrimSpace(srv.Command[0]) == "" {
+			return fmt.Errorf("command is required for a stdio MCP server")
+		}
+		entry["command"] = srv.Command
+		if env := cleanStringMap(srv.Env); len(env) > 0 {
+			entry["environment"] = env
+		}
+	case "http":
+		rawURL := strings.TrimSpace(srv.URL)
+		if err := validateBaseURL(rawURL); err != nil {
+			return fmt.Errorf("MCP server URL: %w", err)
+		}
+		entry["url"] = rawURL
+		if headers := cleanStringMap(srv.Headers); len(headers) > 0 {
+			entry["headers"] = headers
+		}
+	}
+	if srv.Enabled != nil {
+		entry["enabled"] = *srv.Enabled
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
 	}
 	servers := ensureMap(doc, "mcp")
-	entry := map[string]any{}
-	if old, ok := servers[name].(map[string]any); ok {
-		entry = old
-	}
-	if srv.Type != "" {
-		entry["type"] = srv.Type
-	}
-	if len(srv.Command) > 0 {
-		entry["command"] = srv.Command
-	}
-	if srv.URL != "" {
-		entry["url"] = srv.URL
-	}
-	if len(srv.Headers) > 0 {
-		entry["headers"] = srv.Headers
-	}
-	if len(srv.Env) > 0 {
-		entry["environment"] = srv.Env
-	}
-	if srv.Enabled != nil {
-		entry["enabled"] = *srv.Enabled
-	}
 	servers[name] = entry
 	return writeGlobalDoc(doc, path)
 }
@@ -557,23 +517,59 @@ func DeleteGlobalMCP(name string) error {
 }
 
 func SetGlobalSearch(s SearchConfig) error {
+	provider := strings.ToLower(strings.TrimSpace(s.Provider))
+	switch provider {
+	case "tavily", "brave", "searxng", "exa":
+	case "":
+		return fmt.Errorf("search provider is required")
+	default:
+		return fmt.Errorf("unknown search provider %q", s.Provider)
+	}
+	baseURL := strings.TrimSpace(s.BaseURL)
+	if provider == "searxng" {
+		if err := validateBaseURL(baseURL); err != nil {
+			return fmt.Errorf("SearXNG base URL: %w", err)
+		}
+	}
+	maxResults := s.MaxResults
+	if maxResults <= 0 {
+		maxResults = 5
+	}
+	if maxResults > 20 {
+		return fmt.Errorf("max results must be between 1 and 20")
+	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {
 		return err
 	}
 	entry := ensureMap(doc, "search")
-	if s.Provider != "" {
-		entry["provider"] = s.Provider
+	previous, _ := entry["provider"].(string)
+	if previous == "" {
+		previous = "tavily"
 	}
-	if s.APIKey != "" {
-		entry["api_key"] = s.APIKey
+	if !strings.EqualFold(previous, provider) || provider == "searxng" {
+		delete(entry, "api_key")
 	}
-	if s.BaseURL != "" {
-		entry["base_url"] = s.BaseURL
+	entry["provider"] = provider
+	if provider != "searxng" && strings.TrimSpace(s.APIKey) != "" {
+		entry["api_key"] = strings.TrimSpace(s.APIKey)
 	}
-	if s.MaxResults > 0 {
-		entry["max_results"] = s.MaxResults
+	if provider == "searxng" {
+		entry["base_url"] = baseURL
+	} else {
+		delete(entry, "base_url")
 	}
+	entry["max_results"] = maxResults
+	return writeGlobalDoc(doc, path)
+}
+
+func ClearGlobalSearchKey() error {
+	doc, path, err := readGlobalDoc()
+	if err != nil {
+		return err
+	}
+	entry := ensureMap(doc, "search")
+	delete(entry, "api_key")
 	return writeGlobalDoc(doc, path)
 }
 
@@ -589,6 +585,76 @@ func SetWorkspaceProfile(cwd, name string) error {
 		delete(doc, "workspace_profile")
 	} else {
 		doc["workspace_profile"] = name
+	}
+	return writeProjectDoc(path, doc)
+}
+
+// WorkspaceProfileOverrides returns profile names defined in the project
+// config. Those profiles replace same-named global profiles for this workspace.
+func WorkspaceProfileOverrides(cwd string) []string {
+	b, err := os.ReadFile(ProjectPath(cwd))
+	if err != nil {
+		return nil
+	}
+	var raw struct {
+		Profiles map[string]Profile `yaml:"profiles"`
+	}
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(raw.Profiles))
+	for name := range raw.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// UpsertWorkspaceProfile saves a profile override into the project config.
+func UpsertWorkspaceProfile(cwd, name string, profile Profile) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("profile name is required")
+	}
+	doc, path, err := readProjectDoc(cwd)
+	if err != nil {
+		return err
+	}
+	b, err := yaml.Marshal(map[string]any{"profile": profile})
+	if err != nil {
+		return err
+	}
+	var wrapper map[string]any
+	if err := yaml.Unmarshal(b, &wrapper); err != nil {
+		return err
+	}
+	entry, _ := wrapper["profile"].(map[string]any)
+	if entry == nil {
+		entry = map[string]any{}
+	}
+	profiles := ensureMap(doc, "profiles")
+	profiles[name] = entry
+	return writeProjectDoc(path, doc)
+}
+
+func DeleteWorkspaceProfile(cwd, name string) error {
+	doc, path, err := readProjectDoc(cwd)
+	if err != nil {
+		return err
+	}
+	profiles, ok := doc["profiles"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("profile %q has no workspace override", name)
+	}
+	name = strings.TrimSpace(name)
+	if _, ok := profiles[name]; !ok {
+		return fmt.Errorf("profile %q has no workspace override", name)
+	}
+	delete(profiles, name)
+	if len(profiles) == 0 {
+		delete(doc, "profiles")
+	} else {
+		doc["profiles"] = profiles
 	}
 	return writeProjectDoc(path, doc)
 }
@@ -617,6 +683,14 @@ func SetGlobalServerAddress(address string) error {
 	address = strings.TrimSpace(address)
 	if address == "" {
 		return fmt.Errorf("listen address is required")
+	}
+	_, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("listen address must be HOST:PORT, for example 127.0.0.1:8787")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("listen port must be between 1 and 65535")
 	}
 	doc, path, err := readGlobalDoc()
 	if err != nil {

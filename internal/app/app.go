@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +39,7 @@ type App struct {
 	store           *store.Store
 	bus             *event.Bus
 	session         *domain.Session
+	previous        map[domain.Mode]*domain.Session
 	cwd             string
 	clients         map[string]llm.Client
 	clientMu        sync.Mutex
@@ -99,6 +102,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 	if err := os.MkdirAll(filepath.Join(abs, ".conclave"), 0o755); err != nil {
 		return nil, err
 	}
+	config.EnsureLocalIgnore(abs)
 	st, err := store.Open(filepath.Join(abs, ".conclave", "conclave.db"))
 	if err != nil {
 		return nil, err
@@ -120,6 +124,8 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		st.Close()
 		return nil, err
 	}
+	// No agent is waiting for an in-chat question after a restart.
+	_ = qsvc.CleanupPendingInteractive(ctx)
 	a := &App{
 		cfg: cfg, profile: profile, profileName: profileName, profileOverride: profileOverride, store: st, bus: bus,
 		cwd: abs, clients: map[string]llm.Client{},
@@ -129,15 +135,12 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		usage:     usg,
 		questions: qsvc,
 	}
-	if n, err := st.ImportLegacy(ctx, abs); err == nil && n > 0 {
-		bus.Publish(domain.Event{Time: time.Now(), Type: "session.imported", Text: fmt.Sprintf("imported %d legacy session(s)", n)})
-	}
 	sess, err := st.LatestSession(ctx, abs)
 	if err != nil {
 		st.Close()
 		return nil, err
 	}
-	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc})
+	a.queue = board.New(board.Deps{Config: cfg, Profile: profile, ProfileName: profileName, Tracker: tr, Bus: bus, Cwd: abs, Client: a.clientUnlocked, Usage: usg, Questions: qsvc, DisableContextBudget: !profile.Runtime.ContextBudgetEnabled()})
 	if sess == nil {
 		sess = &domain.Session{
 			ID: domain.NewID("ses"), Title: "New session", Cwd: abs,
@@ -145,10 +148,7 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 			CreatedAt: time.Now(), UpdatedAt: time.Now(),
 		}
 	}
-	if sess.Mode == domain.ModePlan {
-		sess.Mode = domain.ModeBuild
-		sess.PlanOnly = true
-	}
+	original := *sess
 	if sess.Model == "" {
 		sess.Model = profile.Agent.Model
 	}
@@ -164,19 +164,58 @@ func New(ctx context.Context, cwd, profileName string) (*App, error) {
 		}
 	}
 	repairSession(sess)
+	// The team service loads its initial transcript from storage. Save repaired
+	// messages before creating it, while leaving empty startup drafts unsaved.
+	if original.Mode != sess.Mode || original.Model != sess.Model || original.Effort != sess.Effort ||
+		len(original.Messages) != len(sess.Messages) || len(original.ConclaveMessages) != len(sess.ConclaveMessages) {
+		if err := a.persist(ctx); err != nil {
+			st.Close()
+			return nil, err
+		}
+	}
 	a.ensureConclave()
-	_ = tr.RefreshAllDependencyBlockers(context.Background())
-	recovered, _ := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
-	if recovered > 0 {
-		bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
+	linked := tr.Binding().Status == tracker.BindingLinked
+	if linked {
+		_ = tr.RefreshAllDependencyBlockers(context.Background())
+		recovered, err := tr.RecoverInterrupted(ctx, "server restarted while the task was running")
+		if err != nil {
+			st.Close()
+			return nil, fmt.Errorf("recover interrupted tasks: %w", err)
+		}
+		if recovered > 0 {
+			bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
+		}
+		if recovered > 0 || tr.QueueRunning(ctx) {
+			_ = a.StartQueue(context.Background())
+		}
+	} else {
+		// A moved/copied workspace must not resume old queues or runs until the
+		// user explicitly confirms which local project belongs here.
+		tr.SetQueueRunning(ctx, false)
 	}
-	if recovered > 0 || tr.QueueRunning(ctx) {
-		_ = a.queue.Start(context.Background())
+	if a.concl != nil {
+		state := a.concl.Reconcile(ctx)
+		if state.Code == "restart" && linked {
+			if err := a.concl.Resume(ctx); err != nil && !errors.Is(err, domain.ErrAlreadyRunning) {
+				bus.Publish(domain.Event{Time: time.Now(), Type: "run.error", Text: "cannot resume after restart: " + err.Error()})
+			}
+		}
 	}
-	if err := st.SaveSession(ctx, sess); err != nil {
-		st.Close()
-		return nil, err
-	}
+	questionsCh, unsubQuestions := bus.Subscribe()
+	go func() {
+		defer unsubQuestions()
+		for ev := range questionsCh {
+			if ev.Type != "question.answered" && ev.Type != "question.deleted" {
+				continue
+			}
+			if a.Tracker().Binding().Status != tracker.BindingLinked {
+				continue
+			}
+			if svc := a.Conclave(); svc != nil {
+				_ = svc.Wake(context.Background())
+			}
+		}
+	}()
 	return a, nil
 }
 
@@ -201,6 +240,11 @@ func (a *App) Cwd() string                   { return a.cwd }
 func (a *App) Tracker() *tracker.Service     { return a.track }
 func (a *App) Usage() *usage.Service         { return a.usage }
 func (a *App) Questions() *questions.Service { return a.questions }
+
+// Run returns a saved Team run regardless of the currently active conversation.
+func (a *App) Run(ctx context.Context, id string) (*domain.Run, error) {
+	return a.store.LoadRun(ctx, id)
+}
 
 func (a *App) ProfileConfig() config.Profile {
 	a.mu.Lock()
@@ -261,7 +305,46 @@ func (a *App) SetProfile(name string) error {
 	if err != nil {
 		return err
 	}
-	return a.store.SaveSession(context.Background(), a.session)
+	return a.persist(context.Background())
+}
+
+func (a *App) BoardRuns(ctx context.Context) ([]store.RunSummary, error) {
+	return a.store.BoardRuns(ctx)
+}
+
+// BindProject explicitly links a moved workspace to an existing local tracker
+// project (or creates a new local project when create is true). Existing IDs
+// and task ownership are kept unchanged, and no queue is started implicitly.
+func (a *App) BindProject(ctx context.Context, projectID string, create bool) error {
+	a.mu.Lock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running()) {
+		a.mu.Unlock()
+		return fmt.Errorf("cannot change project binding while an agent, Conclave run or queue is active")
+	}
+	tr := a.track
+	a.mu.Unlock()
+	if tr == nil {
+		return fmt.Errorf("task tracker unavailable")
+	}
+	var err error
+	if create {
+		_, err = tr.CreateProject(ctx)
+	} else {
+		_, err = tr.BindProject(ctx, projectID)
+	}
+	if err != nil {
+		return err
+	}
+	_ = tr.RefreshAllDependencyBlockers(ctx)
+	recovered, err := tr.RecoverInterrupted(ctx, "project linked after workspace move")
+	if err != nil {
+		return fmt.Errorf("recover interrupted tasks: %w", err)
+	}
+	if recovered > 0 {
+		a.bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: fmt.Sprintf("recovered %d interrupted task(s)", recovered)})
+	}
+	a.bus.Publish(domain.Event{Time: time.Now(), Type: "board.changed", Text: "project data linked; review the board before starting work"})
+	return nil
 }
 
 func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
@@ -282,6 +365,10 @@ func (a *App) Sessions(ctx context.Context) ([]SessionInfo, error) {
 	return out, nil
 }
 
+func (a *App) SessionTitles(ctx context.Context) (map[string]string, error) {
+	return a.store.SessionTitles(ctx)
+}
+
 func (a *App) ActiveSessionID() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -292,36 +379,136 @@ func (a *App) ActiveSessionID() string {
 }
 
 func (a *App) OpenSession(ctx context.Context, id string) error {
+	if id == "" {
+		return fmt.Errorf("session id is required")
+	}
+	return a.OpenConversation(ctx, id, "", false)
+}
+
+// OpenConversation selects a conversation without converting its stored mode.
+// An empty ID resumes the last conversation of that type, including a draft.
+func (a *App) OpenConversation(ctx context.Context, id string, mode domain.Mode, fresh bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.openConversationLocked(ctx, id, mode, fresh)
+}
+
+func (a *App) NewTeamDraft(ctx context.Context, source string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if source == "" || source != a.session.ID || a.session.Mode != domain.ModeBuild || len(a.session.Messages) == 0 {
+		return fmt.Errorf("reopen the source chat before sending to Team")
+	}
+	if err := a.openConversationLocked(ctx, "", domain.ModeConclave, true); err != nil {
+		return err
+	}
+	a.session.SourceSessionID = source
+	return nil
+}
+
+func (a *App) openConversationLocked(ctx context.Context, id string, mode domain.Mode, fresh bool) error {
+	if mode == "" && id == "" {
+		mode = a.session.Mode
+	}
+	if mode != "" && mode != domain.ModeBuild && mode != domain.ModeConclave {
+		return fmt.Errorf("unknown conversation type %q", mode)
+	}
+	if !fresh && (id == "" || id == a.session.ID) && (mode == "" || mode == a.session.Mode) {
+		return nil
+	}
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("wait for the agent to finish or pause the team run before switching conversations")
+	}
+	if a.previous == nil {
+		a.previous = make(map[domain.Mode]*domain.Session)
+	}
+	var sess *domain.Session
+	if !fresh {
+		for typ, prev := range a.previous {
+			if (id == "" && typ == mode) || (id != "" && prev.ID == id && (mode == "" || mode == typ)) {
+				id = prev.ID
+				if len(prev.Messages)+len(prev.ConclaveMessages) == 0 {
+					sess = prev
+				}
+				break
+			}
+		}
+		if id == "" {
+			var err error
+			id, err = a.store.LatestConversationID(ctx, a.cwd, mode)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if sess == nil && id != "" {
+		var err error
+		sess, err = a.store.LoadSession(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	if sess == nil {
+		settings := a.session
+		if mode != settings.Mode {
+			settings = a.previous[mode]
+		}
+		sess = a.draftSession(settings)
+		sess.Mode = mode
+	}
+	before := len(sess.Messages) + len(sess.ConclaveMessages)
+	repairSession(sess)
+	changed := len(sess.Messages)+len(sess.ConclaveMessages) != before
+	if _, err := a.cfg.ResolveModel(sess.Model); err != nil {
+		sess.Model = a.profile.Agent.Model
+		changed = true
+	}
+	if changed && before > 0 {
+		if err := a.store.SaveSession(ctx, sess); err != nil {
+			return err
+		}
+	}
+	// A stale URL must never convert a conversation or mutate another one.
+	if mode != "" && mode != sess.Mode {
+		return fmt.Errorf("conversation not found in this section")
+	}
+	a.previous[a.session.Mode] = a.session
+	delete(a.previous, sess.Mode)
+	a.session = sess
+	a.conclKey = ""
+	a.ensureConclave()
+	return nil
+}
+
+func (a *App) RenameSession(ctx context.Context, id, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return fmt.Errorf("session title is required")
+	}
+	if chars := []rune(title); len(chars) > 120 {
+		title = string(chars[:120])
+	}
 	a.mu.Lock()
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		a.mu.Unlock()
-		return fmt.Errorf("cannot switch session while an agent or Conclave run is active")
+		return fmt.Errorf("cannot rename a session while an agent or Conclave run is active")
 	}
+	defer a.mu.Unlock()
 	if a.session != nil && a.session.ID == id {
-		a.mu.Unlock()
+		previous := a.session.Title
+		a.session.Title = title
+		// A draft is not written to the store until it has messages.
+		if err := a.persist(ctx); err != nil {
+			a.session.Title = previous
+			return err
+		}
 		return nil
 	}
-	a.mu.Unlock()
 	sess, err := a.store.LoadSession(ctx, id)
 	if err != nil {
 		return err
 	}
-	if sess.Mode == domain.ModePlan {
-		sess.Mode = domain.ModeBuild
-		sess.PlanOnly = true
-	}
-	repairSession(sess)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if _, err := a.cfg.ResolveModel(sess.Model); err != nil {
-		sess.Model = a.profile.Agent.Model
-	}
-	if a.session != nil {
-		_ = a.store.SaveSession(ctx, a.session)
-	}
-	a.session = sess
-	a.conclKey = ""
-	a.ensureConclave()
+	sess.Title = title
 	return a.store.SaveSession(ctx, sess)
 }
 
@@ -336,20 +523,23 @@ func (a *App) DeleteSession(ctx context.Context, id string) error {
 		return fmt.Errorf("cannot delete a session while an agent or Conclave run is active")
 	}
 	wasActive := a.session != nil && a.session.ID == id
+	previous := a.session
 	if err := a.store.DeleteSession(ctx, id); err != nil {
 		return err
+	}
+	for mode, prev := range a.previous {
+		if prev.ID == id {
+			delete(a.previous, mode)
+		}
 	}
 	if !wasActive {
 		return nil
 	}
-	a.session = &domain.Session{
-		ID: domain.NewID("ses"), Title: "New session", Cwd: a.cwd,
-		Mode: domain.ModeBuild, Model: a.profile.Agent.Model, Effort: a.profile.Agent.Effort,
-		CreatedAt: time.Now(), UpdatedAt: time.Now(),
-	}
+	a.session = a.draftSession(previous)
 	a.conclKey = ""
 	a.ensureConclave()
-	return a.store.SaveSession(ctx, a.session)
+	// The replacement session is a draft; keep it out of history until it has messages.
+	return a.persist(ctx)
 }
 
 func repairMessages(msgs []domain.Message) []domain.Message {
@@ -401,6 +591,9 @@ func (a *App) State() State {
 	if concl != nil && concl.Busy() {
 		busy = true
 	}
+	if concl != nil && sess.Mode == domain.ModeConclave {
+		sess.ConclaveMessages = concl.Messages()
+	}
 	model, err := cfg.ResolveModel(sess.Model)
 	info := llm.Model{}
 	limit := 0
@@ -425,8 +618,8 @@ func (a *App) ensureConclave() {
 	}
 	a.conclKey = key
 	a.concl = conclave.New(conclave.Deps{
-		Config: a.cfg, Profile: a.profile, Store: a.store, Bus: a.bus,
-		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() },
+		Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Store: a.store, Bus: a.bus,
+		SessionID: a.session.ID, Cwd: a.cwd, Client: a.clientUnlocked, MCP: a.mcpMgr, Jobs: a.jobMgr, Tasks: a.track, Usage: a.usage, Questions: a.questions, StartQueue: func(ctx context.Context) error { return a.Queue().Start(ctx) }, PauseQueue: func() { a.PauseQueue() }, QueueStatus: a.queueState, HoldDispatch: func() func() { return a.Queue().HoldDispatch() },
 	})
 }
 
@@ -446,35 +639,129 @@ func (a *App) clientUnlocked(ref string) (llm.Client, llm.Model, error) {
 		return c, info, nil
 	}
 	firstToken, idle := profile.Timeouts.Resolve()
-	c := llm.NewOpenAIWithTimeouts(m.ProviderConfig, firstToken, idle)
+	var c llm.Client
+	if strings.EqualFold(strings.TrimSpace(m.ProviderConfig.Auth), "chatgpt") {
+		c = llm.NewChatGPT(m.ProviderConfig.BaseURL, firstToken, idle)
+	} else {
+		c = llm.NewOpenAIWithTimeouts(m.ProviderConfig, firstToken, idle)
+	}
 	a.clients[m.Provider] = c
 	return c, info, nil
 }
 
 func (a *App) Send(ctx context.Context, text string) error {
-	return a.send(ctx, text, true)
+	return a.SendTo(ctx, text, "", "")
 }
 
-func (a *App) send(ctx context.Context, text string, appendUser bool) error {
+func (a *App) SendTo(ctx context.Context, text, id string, mode domain.Mode) error {
+	return a.send(ctx, text, ConversationRef{ID: id, Mode: mode}, nil)
+}
+
+// ConversationRef guards actions issued from a tab that may no longer own
+// the active conversation. An empty reference targets the current one.
+type ConversationRef struct {
+	ID             string
+	Mode           domain.Mode
+	PlanOnly       *bool
+	LastMessage    *string
+	SessionVersion string
+}
+
+func (ref ConversationRef) Check(s *domain.Session) error {
+	if (ref.ID != "" && s.ID != ref.ID) || (ref.Mode != "" && s.Mode != ref.Mode) {
+		return fmt.Errorf("active conversation changed; reopen your conversation before continuing")
+	}
+	if ref.SessionVersion != "" {
+		current := s.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		if current != ref.SessionVersion {
+			return fmt.Errorf("conversation was updated elsewhere; refresh before continuing")
+		}
+	}
+	if ref.PlanOnly != nil && s.PlanOnly != *ref.PlanOnly {
+		return fmt.Errorf("Plan/Act setting changed; check the current mode before continuing")
+	}
+	if ref.LastMessage != nil && s.Mode == domain.ModeBuild {
+		last := ""
+		if n := len(s.Messages); n != 0 {
+			last = s.Messages[n-1].ID
+		}
+		if last != *ref.LastMessage {
+			return fmt.Errorf("conversation was updated elsewhere; reload before continuing")
+		}
+	}
+	return nil
+}
+
+func (a *App) CheckConversation(ref ConversationRef) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return ref.Check(a.session)
+}
+
+func (a *App) SendFor(ctx context.Context, text string, ref ConversationRef) error {
+	return a.send(ctx, text, ref, nil)
+}
+
+func (a *App) send(ctx context.Context, text string, ref ConversationRef, retry *int) error {
 	text = strings.TrimSpace(text)
-	if appendUser && text == "" {
+	if retry == nil && text == "" {
 		return nil
 	}
 	a.mu.Lock()
+	if err := ref.Check(a.session); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	if a.busy {
 		a.mu.Unlock()
 		return fmt.Errorf("agent is busy")
 	}
 	if a.session.Mode == domain.ModeConclave {
-		a.mu.Unlock()
-		if appendUser {
-			return a.Conclave().Send(ctx, text)
+		a.ensureConclave()
+		svc := a.concl
+		if svc.Busy() {
+			a.mu.Unlock()
+			return fmt.Errorf("team is busy")
 		}
-		return fmt.Errorf("conclave history regeneration is not available without an index")
+		if retry == nil && (a.session.Title == "" || a.session.Title == "New session") {
+			a.session.Title = shortTitle(text)
+		}
+		a.busy = true
+		var draft *domain.Session
+		if len(a.session.ConclaveMessages) == 0 {
+			draft = cloneSession(a.session)
+		}
+		a.mu.Unlock()
+		var err error
+		if retry != nil {
+			err = svc.RegenerateAt(ctx, *retry)
+		} else {
+			err = svc.SendWithDraft(ctx, text, draft)
+		}
+		msgs := svc.Messages()
+		a.mu.Lock()
+		a.session.ConclaveMessages = msgs
+		a.session.UpdatedAt = time.Now()
+		a.busy = false
+		a.mu.Unlock()
+		return err
 	}
-	a.busy = true
-	sess := a.session
-	if appendUser {
+	// Regeneration is speculative. Keep the saved answer until a complete
+	// replacement is available, even if the request is cancelled midway.
+	sess := cloneSession(a.session)
+	replacing := false
+	if retry != nil {
+		keep, err := retryPrefix(sess.Messages, *retry)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		replacing = keep < len(sess.Messages)
+		sess.Messages = sess.Messages[:keep]
+	}
+	sess.Cancelled = false
+	sess.Truncated = false
+	if retry == nil {
 		sess.Messages = append(sess.Messages, domain.Message{
 			ID: domain.NewID("msg"), Role: domain.RoleUser, Content: text, CreatedAt: time.Now(),
 		})
@@ -482,21 +769,30 @@ func (a *App) send(ctx context.Context, text string, appendUser bool) error {
 			sess.Title = shortTitle(text)
 		}
 	}
-	history := append([]domain.Message(nil), sess.Messages...)
+	sess.UpdatedAt = time.Now()
+	a.busy = true
+	if !replacing {
+		a.session = cloneSession(sess)
+	}
 	mode := sess.Mode
 	planOnly := sess.PlanOnly
 	modelRef := sess.Model
 	effort := sess.Effort
+	profileName := a.profileName
+	profileVersion := config.ProfileVersion(a.profile)
+	disableContextBudget := !a.profile.Runtime.ContextBudgetEnabled()
 	a.mu.Unlock()
-	if appendUser {
-		_ = a.store.SaveSession(context.Background(), sess)
-	}
 	defer func() {
 		a.mu.Lock()
 		a.busy = false
 		a.mu.Unlock()
 	}()
 
+	if !replacing {
+		if err := a.store.SaveSession(context.Background(), sess); err != nil {
+			return fmt.Errorf("prompt not saved; fix storage and retry before leaving this chat: %w", err)
+		}
+	}
 	client, model, err := a.clientUnlocked(modelRef)
 	if err != nil {
 		return err
@@ -508,9 +804,6 @@ func (a *App) send(ctx context.Context, text string, appendUser bool) error {
 		agentMode = domain.ModePlan
 		reg = tools.ReadOnly()
 		extraPrompt = "Plan-only mode is enabled. Do not modify files or run mutating commands. Produce a concrete plan and create board tasks for follow-up work if useful."
-	} else if mode == domain.ModePlan {
-		agentMode = domain.ModePlan
-		reg = tools.ReadOnly()
 	} else {
 		reg = tools.Builtins()
 		if a.mcpMgr != nil {
@@ -525,34 +818,69 @@ func (a *App) send(ctx context.Context, text string, appendUser bool) error {
 		reg.Add(questions.AskTool{Svc: a.questions})
 	}
 	system := prompt.Build(a.cfg, a.profile, agentMode, a.cwd, extraPrompt)
-	rt := agent.New(agent.Config{
-		AgentID: "main", SessionID: sess.ID, Model: model, Client: client,
-		System: system, Effort: effort, Cwd: a.cwd, Mode: mode, Tools: reg,
-		Events:      a.bus,
-		Permissions: tools.Env{Cwd: a.cwd, Mode: mode, Permissions: a.cfg.Permissions},
-	})
-	res, err := rt.Run(ctx, history)
-	a.mu.Lock()
-	sess.Messages = append(sess.Messages, res.Messages...)
-	sess.Usage.Add(res.Usage)
-	for _, rec := range res.Records {
-		sess.Ledger.Add(rec)
-		if a.usage != nil {
-			_ = a.usage.Add(context.Background(), usage.Record{
-				SessionID: sess.ID, AgentID: rec.AgentID, Provider: rec.Provider, Model: rec.Model,
-				Source: "chat", InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
-				CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
-				Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
-			})
+	cfg := agent.Config{
+		AgentID: "main", SessionID: sess.ID, Pool: "chat", ProfileName: profileName, ProfileVersion: profileVersion,
+		Model: model, Client: client,
+		System: system, Effort: effort, Cwd: a.cwd, Mode: agentMode, Tools: reg,
+		DisableContextBudget: disableContextBudget,
+		Events:               a.bus,
+		Permissions:          tools.Env{Cwd: a.cwd, Mode: agentMode, Permissions: a.cfg.Permissions},
+	}
+	if !replacing {
+		// Commit complete tool batches, never individual deltas or half a
+		// call/result pair. A restart can then resume after completed work.
+		cfg.AfterTools = func(added []domain.Message) error {
+			checkpoint := *sess
+			checkpoint.Messages = append(slices.Clip(sess.Messages), added...)
+			checkpoint.UpdatedAt = time.Now()
+			if err := a.store.SaveSession(context.Background(), &checkpoint); err != nil {
+				return fmt.Errorf("save tool results: %w", err)
+			}
+			a.mu.Lock()
+			a.session = cloneSession(&checkpoint)
+			a.mu.Unlock()
+			return nil
 		}
 	}
+	rt := agent.New(cfg)
+	res, err := rt.Run(ctx, sess.Messages)
+	a.recordMetricSpans(res.Spans)
+	if err == nil && (len(res.Messages) == 0 || strings.TrimSpace(res.Messages[len(res.Messages)-1].Content) == "") {
+		err = fmt.Errorf("model returned an empty answer")
+	}
+	if replacing && err != nil {
+		a.mu.Lock()
+		sess = cloneSession(a.session)
+		a.mu.Unlock()
+	} else {
+		sess.Messages = append(sess.Messages, res.Messages...)
+		sess.Cancelled = errors.Is(err, context.Canceled)
+	}
+	sess.Usage.Add(res.Usage)
 	if res.LastPromptTokens > 0 {
 		sess.ContextTokens = res.LastPromptTokens
 	}
 	sess.UpdatedAt = time.Now()
-	a.mu.Unlock()
-	if appendUser {
-		_ = a.store.SaveSession(context.Background(), sess)
+	if errors.Is(err, context.Canceled) {
+		if a.questions != nil {
+			// Interactive question sets belong to this turn; a cancelled turn leaves nobody to answer them.
+			if sets, listErr := a.questions.List(context.Background(), ""); listErr == nil {
+				for _, set := range sets {
+					if set.SessionID == sess.ID && set.TaskID == "" && set.Status == "pending_answer" {
+						_ = a.questions.Delete(context.Background(), set.ID)
+					}
+				}
+			}
+		}
+	}
+	saveErr := a.saveChatResult(sess, "chat", res.Records)
+	if saveErr == nil || !replacing {
+		a.mu.Lock()
+		a.session = sess
+		a.mu.Unlock()
+	}
+	if saveErr != nil {
+		err = errors.Join(err, fmt.Errorf("save response: %w", saveErr))
 	}
 	if err != nil {
 		a.bus.Publish(domain.Event{SessionID: sess.ID, Type: "session.error", Text: err.Error(), Time: time.Now()})
@@ -561,10 +889,58 @@ func (a *App) send(ctx context.Context, text string, appendUser bool) error {
 	return nil
 }
 
-func (a *App) SetMode(mode domain.Mode) error {
-	if mode == domain.ModePlan {
-		mode = domain.ModeBuild
+// Persist the transcript, its ledger and the usage report together, even
+// when the request context was cancelled after receiving a partial answer.
+func (a *App) saveChatResult(sess *domain.Session, source string, records []domain.UsageRecord) error {
+	ctx := context.Background()
+	for _, rec := range records {
+		sess.Ledger.Add(rec)
 	}
+	if len(records) == 0 || a.usage == nil {
+		return a.store.SaveSession(ctx, sess)
+	}
+	tx, err := a.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := a.store.SaveSessionTx(ctx, tx, sess); err != nil {
+		return err
+	}
+	for _, rec := range records {
+		if err := a.usage.AddTx(ctx, tx, usage.Record{
+			RunID: rec.RunID, Pool: rec.Pool, SessionID: sess.ID, TaskID: rec.TaskID, AttemptID: rec.AttemptID, AgentID: rec.AgentID,
+			Provider: rec.Provider, Model: rec.Model, Source: source,
+			Step: rec.Step, RequestID: rec.RequestID, Effort: rec.Effort, Profile: rec.Profile, ProfileVersion: rec.ProfileVersion,
+			StartedAt: rec.StartedAt, DurationMS: rec.DurationMS, SlotWaitMS: rec.SlotWaitMS, FirstTokenMS: rec.FirstTokenMS,
+			Outcome: rec.Outcome, RetryReason: rec.RetryReason, ParentStep: rec.ParentStep, TransportRetries: rec.TransportRetries,
+			InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
+			CachedTokens: rec.CachedTokens, ReasoningTokens: rec.ReasoningTokens,
+			Requests: rec.Requests, LastContext: rec.LastContext, ContextWindow: rec.ContextWindow,
+		}); err != nil {
+			return fmt.Errorf("save usage: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (a *App) recordMetricSpans(spans []domain.MetricSpan) {
+	if a.usage == nil || len(spans) == 0 {
+		return
+	}
+	ctx := context.Background()
+	for _, sp := range spans {
+		if sp.Pool == "" {
+			sp.Pool = "chat"
+		}
+		_ = a.usage.AddSpan(ctx, sp)
+	}
+}
+
+func (a *App) SetMode(mode domain.Mode) error {
 	if mode != domain.ModeBuild && mode != domain.ModeConclave {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
@@ -573,43 +949,71 @@ func (a *App) SetMode(mode domain.Mode) error {
 	if a.busy {
 		return fmt.Errorf("cannot switch mode while the agent is running")
 	}
-	if a.concl != nil && a.concl.Running() {
-		return fmt.Errorf("cannot switch mode while a Conclave run is active")
+	if a.concl != nil && a.concl.Busy() {
+		return fmt.Errorf("cannot switch mode while a team run is active")
 	}
 	a.session.Mode = mode
-	if mode == domain.ModeBuild {
-		// plan_only remains a separate permission toggle.
-	}
 	if mode == domain.ModeConclave {
 		a.ensureConclave()
 	}
-	return a.store.SaveSession(context.Background(), a.session)
+	return a.persist(context.Background())
 }
 
 func (a *App) SetPlanOnly(v bool) error {
+	return a.SetPlanOnlyFor(v, ConversationRef{})
+}
+
+func (a *App) SetPlanOnlyFor(v bool, ref ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ref.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy {
 		return fmt.Errorf("cannot change plan mode while the agent is running")
 	}
 	if a.session.Mode == domain.ModeConclave {
-		return fmt.Errorf("Conclave master is already read-only")
+		return fmt.Errorf("the team coordinator is already read-only")
 	}
+	old := a.session.PlanOnly
 	a.session.PlanOnly = v
-	return a.store.SaveSession(context.Background(), a.session)
+	if err := a.persist(context.Background()); err != nil {
+		a.session.PlanOnly = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) SetModel(ref string) error {
+	return a.SetModelFor(ref, ConversationRef{})
+}
+
+func (a *App) SetModelFor(ref string, target ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := target.Check(a.session); err != nil {
+		return err
+	}
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("cannot change model while the agent is running")
+	}
 	if _, err := a.cfg.ResolveModel(ref); err != nil {
 		return err
 	}
+	old := a.session.Model
 	a.session.Model = ref
-	return a.store.SaveSession(context.Background(), a.session)
+	if err := a.persist(context.Background()); err != nil {
+		a.session.Model = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) SetEffort(effort string) error {
+	return a.SetEffortFor(effort, ConversationRef{})
+}
+
+func (a *App) SetEffortFor(effort string, target ConversationRef) error {
 	switch effort {
 	case "low", "medium", "high", "ultra":
 	default:
@@ -617,15 +1021,23 @@ func (a *App) SetEffort(effort string) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := target.Check(a.session); err != nil {
+		return err
+	}
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		return fmt.Errorf("cannot change effort while the agent is running")
+	}
+	old := a.session.Effort
 	a.session.Effort = effort
-	return a.store.SaveSession(context.Background(), a.session)
+	if err := a.persist(context.Background()); err != nil {
+		a.session.Effort = old
+		return err
+	}
+	return nil
 }
 
 func (a *App) Chdir(path string) error {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, strings.TrimPrefix(path, "~/"))
-	}
+	path = expandHome(path)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -646,13 +1058,24 @@ func (a *App) Chdir(path string) error {
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	busy := a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running())
+	a.mu.Unlock()
+	if busy {
+		return fmt.Errorf("cannot change workspace while an agent, Conclave run or queue is active")
+	}
 	newMCP := mcp.Connect(context.Background(), cfg.MCP)
 	newTracker, err := tracker.New(a.store.DB(), abs)
 	if err != nil {
+		newMCP.Close()
 		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.busy || (a.concl != nil && a.concl.Busy()) || (a.queue != nil && a.queue.Running()) {
+		newMCP.Close()
+		return fmt.Errorf("cannot change workspace while an agent, Conclave run or queue is active")
+	}
 	if a.mcpMgr != nil {
 		a.mcpMgr.Close()
 	}
@@ -662,7 +1085,9 @@ func (a *App) Chdir(path string) error {
 	a.profileName = profileName
 	a.profileOverride = ""
 	a.cwd = abs
+	a.previous = nil
 	a.track = newTracker
+	a.queue = nil
 	a.conclKey = ""
 	a.session.Cwd = abs
 	a.clients = map[string]llm.Client{}
@@ -670,27 +1095,85 @@ func (a *App) Chdir(path string) error {
 		a.session.Model = profile.Agent.Model
 	}
 	a.ensureConclave()
-	return a.store.SaveSession(context.Background(), a.session)
+	return a.persist(context.Background())
 }
 
 func (a *App) NewSession() error {
+	return a.newSession(false)
+}
+
+// NewConversation clears history while retaining the user's model and permissions.
+func (a *App) NewConversation() error {
+	return a.newSession(true)
+}
+
+func (a *App) newSession(keepSettings bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.busy {
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		return fmt.Errorf("cannot start a new session while the agent is running")
 	}
-	a.session = &domain.Session{
+	// Pressing "New chat" on an unsaved, empty draft keeps that same draft.
+	if keepSettings && a.session != nil && len(a.session.Messages) == 0 && len(a.session.ConclaveMessages) == 0 {
+		if _, err := a.store.LoadSession(context.Background(), a.session.ID); err != nil {
+			return nil
+		}
+	}
+	previous := a.session
+	if !keepSettings {
+		previous = nil
+	}
+	a.session = a.draftSession(previous)
+	a.conclKey = ""
+	a.ensureConclave()
+	// A new chat is a draft: it is persisted on the first message, so repeated
+	// "New chat" clicks do not create empty rows in the history.
+	return nil
+}
+
+// draftSession builds an unsaved chat, optionally retaining the user's model,
+// effort, mode and plan toggle from the conversation it replaces.
+func (a *App) draftSession(previous *domain.Session) *domain.Session {
+	sess := &domain.Session{
 		ID: domain.NewID("ses"), Title: "New session", Cwd: a.cwd,
 		Mode: domain.ModeBuild, Model: a.profile.Agent.Model, Effort: a.profile.Agent.Effort,
 		PlanOnly: false, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
-	a.conclKey = ""
-	a.ensureConclave()
-	return a.store.SaveSession(context.Background(), a.session)
+	if previous != nil {
+		sess.Mode = previous.Mode
+		sess.PlanOnly = previous.PlanOnly
+		if _, err := a.cfg.ResolveModel(previous.Model); err == nil {
+			sess.Model = previous.Model
+			sess.Effort = previous.Effort
+		}
+	}
+	return sess
+}
+
+// persist saves the active session only once it has content.
+func (a *App) persist(ctx context.Context) error {
+	if a.session == nil {
+		return nil
+	}
+	if a.concl != nil && a.conclKey == a.session.ID+"|"+a.cwd {
+		a.session.ConclaveMessages = a.concl.Messages()
+	}
+	if len(a.session.Messages) == 0 && len(a.session.ConclaveMessages) == 0 {
+		return nil
+	}
+	return a.store.SaveSession(ctx, a.session)
 }
 
 func (a *App) Revert(ctx context.Context, keep int) error {
+	return a.RevertFor(ctx, keep, ConversationRef{})
+}
+
+func (a *App) RevertFor(ctx context.Context, keep int, ref ConversationRef) error {
 	a.mu.Lock()
+	if err := ref.Check(a.session); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	if a.busy {
 		a.mu.Unlock()
 		return fmt.Errorf("cannot revert while the agent is running")
@@ -701,58 +1184,90 @@ func (a *App) Revert(ctx context.Context, keep int) error {
 		if concl == nil || concl.Busy() {
 			return fmt.Errorf("cannot revert while Conclave is running")
 		}
-		concl.Revert(keep)
-		return nil
+		return concl.Revert(keep)
 	}
 	defer a.mu.Unlock()
-	if keep < 0 {
-		keep = 0
+	if keep < 0 || keep > len(a.session.Messages) {
+		return fmt.Errorf("invalid message index")
 	}
-	if keep > len(a.session.Messages) {
-		keep = len(a.session.Messages)
+	next := *a.session
+	next.Messages = slices.Clone(next.Messages[:keep])
+	next.Cancelled = false
+	next.ContextTokens = 0
+	next.UpdatedAt = time.Now()
+	if len(next.Messages) == 0 && len(next.ConclaveMessages) == 0 {
+		// Reverting the first prompt leaves an unsaved draft again.
+		next.Title = "New session"
+		next.Truncated = false
+		next.Usage = domain.Usage{}
+		next.Ledger = domain.UsageLedger{}
+		if err := a.store.DeleteSession(ctx, next.ID); err != nil {
+			return err
+		}
+	} else {
+		next.Truncated = true
+		if err := a.store.SaveSession(ctx, &next); err != nil {
+			return err
+		}
 	}
-	a.session.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
-	a.session.UpdatedAt = time.Now()
-	a.conclKey = ""
-	a.ensureConclave()
-	return a.store.SaveSession(ctx, a.session)
+	a.session = &next
+	return nil
 }
 
 func (a *App) Fork(ctx context.Context, keep int) error {
+	return a.ForkFor(ctx, keep, ConversationRef{})
+}
+
+func (a *App) ForkFor(ctx context.Context, keep int, ref ConversationRef) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ref.Check(a.session); err != nil {
+		return err
+	}
 	if a.busy || (a.concl != nil && a.concl.Busy()) {
 		return fmt.Errorf("cannot fork while an agent is running")
 	}
-	if keep < 0 {
-		keep = 0
+	if keep <= 0 {
+		return fmt.Errorf("select a message to fork")
 	}
 	now := time.Now()
 	fork := &domain.Session{
 		ID: domain.NewID("ses"), Title: "Fork · " + a.session.Title, Cwd: a.session.Cwd,
 		Mode: a.session.Mode, Model: a.session.Model, Effort: a.session.Effort, PlanOnly: a.session.PlanOnly,
+		Truncated: true,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if a.session.Mode == domain.ModeConclave {
+		a.session.ConclaveMessages = a.concl.Messages()
 		if keep > len(a.session.ConclaveMessages) {
 			keep = len(a.session.ConclaveMessages)
 		}
 		fork.ConclaveMessages = append([]domain.Message(nil), a.session.ConclaveMessages[:keep]...)
 	} else {
 		if keep > len(a.session.Messages) {
-			keep = len(a.session.Messages)
+			return fmt.Errorf("invalid message index")
+		}
+		// If a visible answer also called tools, include their paired results.
+		for keep < len(a.session.Messages) && a.session.Messages[keep].Role == domain.RoleTool {
+			keep++
 		}
 		fork.Messages = append([]domain.Message(nil), a.session.Messages[:keep]...)
 	}
-	_ = a.store.SaveSession(ctx, a.session)
+	if err := a.store.SaveSession(ctx, fork); err != nil {
+		return err
+	}
 	a.session = fork
 	a.conclKey = ""
 	a.ensureConclave()
-	return a.store.SaveSession(ctx, fork)
+	return nil
 }
 
 func (a *App) Continue(ctx context.Context) error {
-	return a.Send(ctx, "Continue from where you left off. Do not restart or repeat completed work. Inspect current progress and proceed with the remaining work.")
+	return a.ContinueFor(ctx, ConversationRef{})
+}
+
+func (a *App) ContinueFor(ctx context.Context, ref ConversationRef) error {
+	return a.send(ctx, "Continue from where you left off. Do not restart or repeat completed work. Inspect current progress and proceed with the remaining work.", ref, nil)
 }
 
 func (a *App) Regenerate(ctx context.Context) error {
@@ -760,66 +1275,52 @@ func (a *App) Regenerate(ctx context.Context) error {
 }
 
 func (a *App) RegenerateAt(ctx context.Context, index int) error {
-	a.mu.Lock()
-	if a.busy {
-		a.mu.Unlock()
-		return fmt.Errorf("agent is busy")
-	}
-	if a.session.Mode == domain.ModeConclave {
-		a.mu.Unlock()
-		return a.Conclave().RegenerateAt(ctx, index)
-	}
-	msgs := a.session.Messages
+	return a.RegenerateFor(ctx, index, ConversationRef{})
+}
+
+func (a *App) RegenerateFor(ctx context.Context, index int, ref ConversationRef) error {
+	return a.send(ctx, "", ref, &index)
+}
+
+func retryPrefix(msgs []domain.Message, index int) (int, error) {
 	if index < 0 {
-		// Retry the current turn. If the assistant response was lost in a
-		// crash, keep the user message and run the model again from there.
-		lastUser := -1
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == domain.RoleUser {
-				lastUser = i
-				break
-			}
-		}
-		if lastUser >= 0 {
-			for i := len(msgs) - 1; i > lastUser; i-- {
-				if msgs[i].Role == domain.RoleAssistant {
-					index = i
-					break
-				}
-			}
-			if index < 0 {
-				index = len(msgs)
-			}
-		} else {
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Role == domain.RoleAssistant {
-					index = i
-					break
-				}
-			}
+		// A completed tool batch must not be executed again on retry.
+		index = len(msgs)
+		if index > 0 && msgs[index-1].Role == domain.RoleAssistant {
+			index--
 		}
 	}
-	if index > len(msgs) || (index < len(msgs) && msgs[index].Role != domain.RoleAssistant) {
-		a.mu.Unlock()
-		return fmt.Errorf("no assistant message to regenerate")
+	if index <= 0 || index > len(msgs) || (index < len(msgs) && (msgs[index].Role != domain.RoleAssistant || len(msgs[index].ToolCalls) != 0)) {
+		return 0, fmt.Errorf("no assistant message to regenerate")
 	}
-	a.session.Messages = append([]domain.Message(nil), msgs[:index]...)
-	a.session.UpdatedAt = time.Now()
-	_ = a.store.SaveSession(ctx, a.session)
-	a.mu.Unlock()
-	return a.send(ctx, "", false)
+	return index, nil
 }
 
 func (a *App) Compact(ctx context.Context) error {
+	return a.CompactFor(ctx, ConversationRef{})
+}
+
+func (a *App) CompactFor(ctx context.Context, ref ConversationRef) error {
 	a.mu.Lock()
-	if a.busy || len(a.session.Messages) < 4 {
+	if err := ref.Check(a.session); err != nil {
 		a.mu.Unlock()
-		return fmt.Errorf("not enough conversation to compact, or agent is busy")
+		return err
 	}
-	mode := a.session.Mode
+	if a.busy || (a.concl != nil && a.concl.Busy()) {
+		a.mu.Unlock()
+		return fmt.Errorf("cannot compact while the agent or Conclave run is active")
+	}
+	if a.session.Mode == domain.ModeConclave {
+		a.mu.Unlock()
+		return fmt.Errorf("Conclave history is managed by the team session")
+	}
+	if len(a.session.Messages) < 4 {
+		a.mu.Unlock()
+		return fmt.Errorf("not enough conversation to compact (need at least 4 messages)")
+	}
 	modelRef := a.session.Model
-	history := append([]domain.Message(nil), a.session.Messages...)
-	sess := a.session
+	sess := cloneSession(a.session)
+	history := sess.Messages
 	a.busy = true
 	a.mu.Unlock()
 	defer func() {
@@ -837,33 +1338,37 @@ func (a *App) Compact(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(res.Content) == "" {
+		return fmt.Errorf("empty summary; conversation left unchanged")
+	}
 	summary := domain.Message{
 		ID: domain.NewID("msg"), Role: domain.RoleAssistant, CreatedAt: time.Now(),
 		Content: "Conversation summary:\n\n" + res.Content,
 	}
-	a.mu.Lock()
 	sess.Messages = []domain.Message{summary}
+	sess.UpdatedAt = time.Now()
+	sess.Truncated, sess.Cancelled = false, false
 	sess.Usage.Add(res.Usage)
-	sess.Ledger.Add(domain.UsageRecord{
+	record := domain.UsageRecord{
 		Provider: model.Provider, Model: model.ID, AgentID: "compact",
 		InputTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
 		CachedTokens: res.Usage.CachedTokens, ReasoningTokens: res.Usage.ReasoningTokens,
 		Requests: res.Usage.Requests, LastContext: res.Usage.PromptTokens, ContextWindow: model.Context,
-	})
-	if a.usage != nil {
-		_ = a.usage.Add(context.Background(), usage.Record{
-			SessionID: sess.ID, AgentID: "compact", Provider: model.Provider, Model: model.ID, Source: "compact",
-			InputTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
-			CachedTokens: res.Usage.CachedTokens, ReasoningTokens: res.Usage.ReasoningTokens,
-			Requests: res.Usage.Requests, LastContext: res.Usage.PromptTokens, ContextWindow: model.Context,
-		})
 	}
-	sess.ContextTokens = res.Usage.PromptTokens
-	if mode == domain.ModeConclave {
-		// The Conclave master conversation is owned by its service.
+	// The meter reflects the new history size, not the size of the
+	// summarisation prompt (or the model's hidden reasoning tokens).
+	contextTokens := len([]rune(summary.Content)) / 4
+	if contextTokens < 1 {
+		contextTokens = 1
 	}
+	sess.ContextTokens = contextTokens
+	if err := a.saveChatResult(sess, "compact", []domain.UsageRecord{record}); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.session = sess
 	a.mu.Unlock()
-	return a.store.SaveSession(context.Background(), sess)
+	return nil
 }
 
 func (a *App) Queue() *board.Runner {
@@ -871,15 +1376,35 @@ func (a *App) Queue() *board.Runner {
 	defer a.mu.Unlock()
 	if a.queue == nil {
 		a.queue = board.New(board.Deps{
-			Config: a.cfg, Profile: a.profile, Tracker: a.track, Bus: a.bus,
+			Config: a.cfg, Profile: a.profile, ProfileName: a.profileName, Tracker: a.track, Bus: a.bus,
 			Cwd: a.cwd, Client: a.clientUnlocked, Usage: a.usage, Questions: a.questions, MCP: a.mcpMgr,
+			DisableContextBudget: !a.profile.Runtime.ContextBudgetEnabled(),
 		})
 	}
 	return a.queue
 }
 
 func (a *App) StartQueue(ctx context.Context) error {
-	return a.Queue().Start(ctx)
+	err := a.Queue().Start(ctx)
+	if errors.Is(err, domain.ErrAlreadyRunning) {
+		return nil
+	}
+	return err
+}
+
+func (a *App) queueState() conclave.QueueState {
+	a.mu.Lock()
+	q := a.queue
+	a.mu.Unlock()
+	if q == nil {
+		return conclave.QueueState{}
+	}
+	st := q.Status()
+	return conclave.QueueState{
+		Running: st.Running, Active: st.Active,
+		Workers: maps.Clone(st.Workers), Providers: maps.Clone(st.Providers),
+		Waiting: st.Waiting, LastError: st.LastError, Since: st.Since,
+	}
 }
 
 func (a *App) PauseQueue() {
@@ -1021,7 +1546,7 @@ func (a *App) reloadConfig() error {
 	if a.session.Mode == domain.ModeConclave {
 		a.ensureConclave()
 	}
-	return a.store.SaveSession(context.Background(), a.session)
+	return a.persist(context.Background())
 }
 
 func (a *App) Models() []string {
@@ -1050,10 +1575,18 @@ func transcript(msgs []domain.Message) string {
 	return b.String()
 }
 
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path[1:], "/"), `\`))
+	}
+	return path
+}
+
 func shortTitle(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 60 {
-		return s[:60] + "…"
+	if r := []rune(s); len(r) > 60 {
+		return string(r[:60]) + "…"
 	}
 	return s
 }
@@ -1062,8 +1595,18 @@ func cloneSession(s *domain.Session) *domain.Session {
 	if s == nil {
 		return nil
 	}
-	b, _ := json.Marshal(s)
-	var out domain.Session
-	_ = json.Unmarshal(b, &out)
+	out := *s
+	out.Messages = cloneMessages(s.Messages)
+	out.ConclaveMessages = cloneMessages(s.ConclaveMessages)
+	out.Ledger.ByModel = maps.Clone(s.Ledger.ByModel)
+	out.Ledger.ByAgent = maps.Clone(s.Ledger.ByAgent)
 	return &out
+}
+
+func cloneMessages(messages []domain.Message) []domain.Message {
+	out := slices.Clone(messages)
+	for i := range out {
+		out[i].ToolCalls = slices.Clone(out[i].ToolCalls)
+	}
+	return out
 }

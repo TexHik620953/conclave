@@ -16,7 +16,7 @@ type createTaskTool struct{ tr *tracker.Service }
 
 func (t createTaskTool) Name() string { return "create_task" }
 func (t createTaskTool) Spec() llm.Tool {
-	return llm.Tool{Name: "create_task", Description: "Create a persistent project task in Ready. Use it for follow-up work outside the current scope.",
+	return llm.Tool{Name: "create_task", Description: "Create a persistent project task in Backlog for clearly out-of-scope follow-up work. It is not part of the current Team run.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -57,7 +57,7 @@ func (t createTaskTool) Run(ctx context.Context, env tools.Env, args json.RawMes
 	}
 	task, err := t.tr.Create(ctx, tracker.CreateInput{
 		Title: in.Title, Description: in.Description, Context: in.Context,
-		Complexity: in.Complexity, Priority: in.Priority, Status: tracker.StatusReady,
+		Complexity: in.Complexity, Priority: in.Priority, Status: tracker.StatusBacklog,
 		Component: in.Component, Labels: in.Labels, Epic: in.Epic,
 		DependsOn: in.DependsOn, WriteScope: in.WriteScope, Acceptance: in.Acceptance,
 		CreatedBy: actor(env), OriginSessionID: env.SessionID, Assignee: "",
@@ -142,6 +142,15 @@ func TaskTools(tr *tracker.Service) []tools.Tool {
 	}
 }
 
+// ReadOnlyTaskTools are safe helpers for read-only research and verification
+// workers. They intentionally exclude suggest_task to keep final reports direct.
+func ReadOnlyTaskTools(tr *tracker.Service) []tools.Tool {
+	return []tools.Tool{
+		listTasksTool{tr: tr},
+		commentTaskTool{tr: tr},
+	}
+}
+
 type suggestTaskTool struct{ tr *tracker.Service }
 
 func (t suggestTaskTool) Name() string { return "suggest_task" }
@@ -202,7 +211,7 @@ func (t listWorkersTool) Spec() llm.Tool {
 func (t listWorkersTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
 	var b strings.Builder
 	for _, w := range t.profile.Workers {
-		fmt.Fprintf(&b, "%s model=%s effort=%s complexity=%v instances=%d tools=%s\n", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, strings.Join(w.Tools, ","))
+		fmt.Fprintf(&b, "%s model=%s effort=%s complexity=%v instances=%d access=%s responsibility=%q tools=%s\n", w.ID, w.Model, w.Effort, w.Complexity, w.Instances, w.Access(env.Permissions), w.Responsibility, strings.Join(w.Tools, ","))
 	}
 	if b.Len() == 0 {
 		return "no worker profiles", nil
@@ -210,59 +219,11 @@ func (t listWorkersTool) Run(ctx context.Context, env tools.Env, args json.RawMe
 	return b.String(), nil
 }
 
-type approveResultTool struct{ svc *Service }
-
-func (t approveResultTool) Name() string { return "approve_result" }
-func (t approveResultTool) Spec() llm.Tool {
-	return llm.Tool{Name: "approve_result", Description: "Approve a reviewed task result and move the task to Done.",
-		Parameters: map[string]any{"type": "object", "properties": map[string]any{
-			"task_id":  map[string]any{"type": "string", "description": "Board task ID"},
-			"feedback": map[string]any{"type": "string"},
-		}, "required": []string{"task_id"}}}
-}
-func (t approveResultTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
-	var in struct {
-		TaskID   string `json:"task_id"`
-		Feedback string `json:"feedback"`
-	}
-	if err := json.Unmarshal(args, &in); err != nil {
-		return "", err
-	}
-	if err := t.svc.approveBoardTask(ctx, in.TaskID, actor(env), in.Feedback); err != nil {
-		return "", err
-	}
-	return "Approved " + in.TaskID + ".", nil
-}
-
-type rejectResultTool struct{ svc *Service }
-
-func (t rejectResultTool) Name() string { return "reject_result" }
-func (t rejectResultTool) Spec() llm.Tool {
-	return llm.Tool{Name: "reject_result", Description: "Reject a reviewed task result, leave concrete feedback and return the task to Ready for another attempt.",
-		Parameters: map[string]any{"type": "object", "properties": map[string]any{
-			"task_id":  map[string]any{"type": "string", "description": "Board task ID"},
-			"feedback": map[string]any{"type": "string", "description": "What must be fixed in the next attempt"},
-		}, "required": []string{"task_id", "feedback"}}}
-}
-func (t rejectResultTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
-	var in struct {
-		TaskID   string `json:"task_id"`
-		Feedback string `json:"feedback"`
-	}
-	if err := json.Unmarshal(args, &in); err != nil {
-		return "", err
-	}
-	if err := t.svc.rejectBoardTask(ctx, in.TaskID, actor(env), in.Feedback); err != nil {
-		return "", err
-	}
-	return "Rejected " + in.TaskID + "; task returned to Ready.", nil
-}
-
 type reviewResultsTool struct{ svc *Service }
 
 func (t reviewResultsTool) Name() string { return "review_results" }
 func (t reviewResultsTool) Spec() llm.Tool {
-	return llm.Tool{Name: "review_results", Description: "Apply all task review decisions in one call. Use this instead of many separate approve_result/reject_result calls.",
+	return llm.Tool{Name: "review_results", Description: "Apply all task review decisions in one call.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -282,23 +243,87 @@ func (t reviewResultsTool) Spec() llm.Tool {
 			"required": []string{"decisions"},
 		}}
 }
+
+type reviewDecision struct {
+	TaskID   string `json:"task_id"`
+	Verdict  string `json:"verdict"`
+	Feedback string `json:"feedback"`
+}
+
+// normalizeReviewDecisions merges feedback-only continuation fragments and
+// repeated identical decisions, but rejects conflicting verdicts atomically.
+func normalizeReviewDecisions(decisions []reviewDecision) ([]reviewDecision, error) {
+	var out []reviewDecision
+	index := map[string]int{}
+	for _, d := range decisions {
+		d.TaskID = strings.TrimSpace(d.TaskID)
+		d.Verdict = strings.TrimSpace(d.Verdict)
+		if d.TaskID == "" && d.Verdict == "" && strings.TrimSpace(d.Feedback) != "" && len(out) > 0 {
+			last := &out[len(out)-1]
+			if strings.TrimSpace(last.Feedback) == "" {
+				last.Feedback = d.Feedback
+			} else {
+				last.Feedback += "\n" + d.Feedback
+			}
+			continue
+		}
+		if d.TaskID == "" {
+			out = append(out, d)
+			continue
+		}
+		if i, ok := index[d.TaskID]; ok {
+			if !strings.EqualFold(out[i].Verdict, d.Verdict) {
+				return nil, fmt.Errorf("conflicting verdicts for task %s: %q and %q", d.TaskID, out[i].Verdict, d.Verdict)
+			}
+			if strings.TrimSpace(d.Feedback) != "" {
+				if strings.TrimSpace(out[i].Feedback) == "" {
+					out[i].Feedback = d.Feedback
+				} else {
+					out[i].Feedback += "\n" + d.Feedback
+				}
+			}
+			continue
+		}
+		index[d.TaskID] = len(out)
+		out = append(out, d)
+	}
+	return out, nil
+}
+
 func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.RawMessage) (string, error) {
 	var in struct {
-		Decisions []struct {
-			TaskID   string `json:"task_id"`
-			Verdict  string `json:"verdict"`
-			Feedback string `json:"feedback"`
-		} `json:"decisions"`
+		Decisions []reviewDecision `json:"decisions"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", err
 	}
+	decisions, err := normalizeReviewDecisions(in.Decisions)
+	if err != nil {
+		return "", err
+	}
+	in.Decisions = decisions
 	if len(in.Decisions) == 0 {
 		return "", fmt.Errorf("decisions are empty")
 	}
+	actor := actor(env)
+	// Validate every target before applying anything so one bad item cannot
+	// leave a partially reviewed batch.
+	var invalid []string
+	for _, d := range in.Decisions {
+		verdict := strings.ToLower(strings.TrimSpace(d.Verdict))
+		if verdict != "approve" && verdict != "approved" && verdict != "reject" && verdict != "rejected" {
+			invalid = append(invalid, d.TaskID+": unknown verdict "+d.Verdict)
+			continue
+		}
+		if _, err := t.svc.reviewableBoardTask(ctx, d.TaskID); err != nil {
+			invalid = append(invalid, d.TaskID+": "+err.Error())
+		}
+	}
+	if len(invalid) > 0 {
+		return "", fmt.Errorf("no review decisions applied: %s", strings.Join(invalid, "; "))
+	}
 	var approved, rejected int
 	var failures []string
-	actor := actor(env)
 	for _, d := range in.Decisions {
 		switch strings.ToLower(strings.TrimSpace(d.Verdict)) {
 		case "approve", "approved":
@@ -313,13 +338,12 @@ func (t reviewResultsTool) Run(ctx context.Context, env tools.Env, args json.Raw
 			} else {
 				rejected++
 			}
-		default:
-			failures = append(failures, d.TaskID+": unknown verdict "+d.Verdict)
 		}
 	}
 	msg := fmt.Sprintf("Approved %d, rejected %d.", approved, rejected)
 	if len(failures) > 0 {
-		msg += " Errors: " + strings.Join(failures, "; ")
+		return "", fmt.Errorf("%s Errors: %s", msg, strings.Join(failures, "; "))
 	}
+	msg += " Next: call finish_run only if all tasks are done/approved; otherwise if pending or blocked tasks remain, end your turn without more tools; call submit_plan only for new isolated work."
 	return msg, nil
 }

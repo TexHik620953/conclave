@@ -1,10 +1,6 @@
 package tracker
 
 import (
-	"crypto/sha1"
-	"encoding/hex"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -24,45 +20,52 @@ const (
 )
 
 type Task struct {
-	ID               string     `json:"id"`
-	ProjectID        string     `json:"project_id"`
-	Number           int        `json:"number"`
-	Title            string     `json:"title"`
-	Description      string     `json:"description"`
-	Context          string     `json:"context"`
-	Requirements     []string   `json:"requirements,omitempty"`
-	Constraints      []string   `json:"constraints,omitempty"`
-	Verification     []string   `json:"verification,omitempty"`
-	OutOfScope       []string   `json:"out_of_scope,omitempty"`
-	Complexity       int        `json:"complexity"`
-	ComplexityReason string     `json:"complexity_reason,omitempty"`
-	Priority         int        `json:"priority"`
-	Status           TaskStatus `json:"status"`
-	Component        string     `json:"component,omitempty"`
-	Labels           []string   `json:"labels,omitempty"`
-	Epic             string     `json:"epic,omitempty"`
-	Kind             string     `json:"kind,omitempty"`
-	ParentID         string     `json:"parent_id,omitempty"`
-	DependsOn        []string   `json:"depends_on,omitempty"`
-	WriteScope       []string   `json:"write_scope,omitempty"`
-	Acceptance       []string   `json:"acceptance,omitempty"`
-	CreatedBy        string     `json:"created_by"`
-	OriginSessionID  string     `json:"origin_session_id,omitempty"`
-	Assignee         string     `json:"assignee,omitempty"`
-	RunID            string     `json:"run_id,omitempty"`
-	BatchID          string     `json:"batch_id,omitempty"`
-	Attempts         int        `json:"attempts"`
-	Branch           string     `json:"branch,omitempty"`
-	BaseCommit       string     `json:"base_commit,omitempty"`
-	Commit           string     `json:"commit,omitempty"`
-	ClaimOwner       string     `json:"claim_owner,omitempty"`
-	ClaimUntil       *time.Time `json:"claim_until,omitempty"`
-	FailureReason    string     `json:"failure_reason,omitempty"`
-	FailureAt        *time.Time `json:"failure_at,omitempty"`
-	Blockers         []Blocker  `json:"blockers,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	ReadyAt          *time.Time `json:"ready_at,omitempty"`
+	ID                 string       `json:"id"`
+	ProjectID          string       `json:"project_id"`
+	Number             int          `json:"number"`
+	Title              string       `json:"title"`
+	Description        string       `json:"description"`
+	Context            string       `json:"context"`
+	Requirements       []string     `json:"requirements,omitempty"`
+	Constraints        []string     `json:"constraints,omitempty"`
+	Verification       []string     `json:"verification,omitempty"`
+	OutOfScope         []string     `json:"out_of_scope,omitempty"`
+	Complexity         int          `json:"complexity"`
+	ComplexityReason   string       `json:"complexity_reason,omitempty"`
+	Priority           int          `json:"priority"`
+	Status             TaskStatus   `json:"status"`
+	Component          string       `json:"component,omitempty"`
+	Labels             []string     `json:"labels,omitempty"`
+	Epic               string       `json:"epic,omitempty"`
+	Kind               string       `json:"kind,omitempty"`
+	ParentID           string       `json:"parent_id,omitempty"`
+	DependsOn          []string     `json:"depends_on,omitempty"`
+	WriteScope         []string     `json:"write_scope,omitempty"`
+	Acceptance         []string     `json:"acceptance,omitempty"`
+	CreatedBy          string       `json:"created_by"`
+	OriginSessionID    string       `json:"origin_session_id,omitempty"`
+	Assignee           string       `json:"assignee,omitempty"`
+	RunID              string       `json:"run_id,omitempty"`
+	BatchID            string       `json:"batch_id,omitempty"`
+	WorkerID           string       `json:"worker_id,omitempty"`
+	Attempts           int          `json:"attempts"`
+	Revision           int64        `json:"revision"`
+	Branch             string       `json:"branch,omitempty"`
+	BaseCommit         string       `json:"base_commit,omitempty"`
+	Commit             string       `json:"commit,omitempty"`
+	VerifyStatus       string       `json:"verify_status,omitempty"`
+	VerifyOutput       string       `json:"verify_output,omitempty"`
+	ClaimOwner         string       `json:"claim_owner,omitempty"`
+	ClaimUntil         *time.Time   `json:"claim_until,omitempty"`
+	FailureReason      string       `json:"failure_reason,omitempty"`
+	FailureAt          *time.Time   `json:"failure_at,omitempty"`
+	Blockers           []Blocker    `json:"blockers,omitempty"`
+	CreatedAt          time.Time    `json:"created_at"`
+	UpdatedAt          time.Time    `json:"updated_at"`
+	ReadyAt            *time.Time   `json:"ready_at,omitempty"`
+	ReplacesTaskID     string       `json:"replaces_task_id,omitempty"`
+	CancelReason       string       `json:"cancel_reason,omitempty"`
+	AllowedTransitions []TaskStatus `json:"allowed_transitions,omitempty"`
 }
 
 type Result struct {
@@ -109,7 +112,30 @@ type Project struct {
 	Key       string    `json:"key"`
 	Name      string    `json:"name"`
 	Root      string    `json:"root"`
+	Remote    string    `json:"remote,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+const (
+	BindingLinked            = "linked"
+	BindingNeedsConfirmation = "needs_binding"
+)
+
+type ProjectCandidate struct {
+	Project
+	TaskCount  int       `json:"task_count"`
+	Paths      []string  `json:"paths,omitempty"`
+	Origins    []string  `json:"origins,omitempty"`
+	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+}
+
+type ProjectBinding struct {
+	Status         string             `json:"status"`
+	Path           string             `json:"path"`
+	ObservedRoot   string             `json:"observed_root,omitempty"`
+	ObservedRemote string             `json:"observed_remote,omitempty"`
+	Message        string             `json:"message,omitempty"`
+	Candidates     []ProjectCandidate `json:"candidates,omitempty"`
 }
 
 type Filter struct {
@@ -150,8 +176,17 @@ type CreateInput struct {
 	Assignee         string
 	RunID            string
 	BatchID          string
+	WorkerID         string
 	BaseCommit       string
+	ReplacesTaskID   string
 }
+
+type ClaimScope string
+
+const ProjectScope ClaimScope = "project"
+
+// RunScope restricts the queue to tasks owned by one Team run.
+func RunScope(runID string) ClaimScope { return ClaimScope("run:" + runID) }
 
 type WorkerSlot struct {
 	ID           string
@@ -159,33 +194,24 @@ type WorkerSlot struct {
 	Labels       []string
 }
 
-// DetectProject derives a stable project identity from the git remote or the
-// absolute repository path, and a Jira-like key from the directory name.
+// DetectProject observes the repository root and remote for cwd. Project IDs
+// are local and persisted on creation, never derived from the remote or path:
+// either can change when a repository is copied, moved or reconnected.
 func DetectProject(cwd string) Project {
-	root := cwd
-	if out, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output(); err == nil {
-		root = strings.TrimSpace(string(out))
-	}
-	identity := root
-	if out, err := exec.Command("git", "-C", root, "remote", "get-url", "origin").Output(); err == nil {
-		if remote := normalizeRemote(strings.TrimSpace(string(out))); remote != "" {
-			identity = remote
-		}
-	}
-	sum := sha1.Sum([]byte(identity))
-	id := "prj_" + hex.EncodeToString(sum[:8])
-	base := filepath.Base(root)
-	if base == "." || base == "/" || base == "" {
-		base = "project"
-	}
-	return Project{ID: id, Key: projectKey(base), Name: base, Root: root}
+	obs := observeProject(cwd)
+	return Project{Key: obs.key, Name: obs.name, Root: obs.root, Remote: obs.remote}
 }
 
 func normalizeRemote(s string) string {
 	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "git@") {
+		s = strings.TrimPrefix(s, "git@")
+		if i := strings.IndexByte(s, ':'); i >= 0 {
+			s = s[:i] + "/" + s[i+1:]
+		}
+	}
 	s = strings.TrimSuffix(s, ".git")
-	s = strings.ReplaceAll(s, "git@", "")
-	s = strings.ReplaceAll(s, ":", "/")
+	s = strings.TrimRight(s, "/")
 	return strings.ToLower(s)
 }
 

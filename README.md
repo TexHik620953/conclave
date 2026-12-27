@@ -1,91 +1,99 @@
 # Conclave
 
-**Conclave is a local-first, multi-agent coding assistant for real repositories.**
+**Conclave is a local-first coding assistant for Git repositories.**
 
 It combines a terminal UI, a browser UI, a persistent project board, isolated
-git worktrees and an OpenAI-compatible model gateway. Use it as a normal coding
-agent in **Build** mode, or let a read-only **Conclave master** decompose work
-and dispatch parallel workers against a board.
+Git worktrees and an OpenAI-compatible model gateway. Work with one agent in
+**Chat** or review a coordinator's plan in **Team** before starting workers.
 
 Conclave is a single Go binary with an embedded Vue web UI. All workspace state
 is stored locally under `.conclave/`.
 
-- License: [MIT](LICENSE)
-- Go: 1.26+
-- Web UI: Vue 3 + Vite
-- Storage: SQLite
-- Providers: any OpenAI-compatible API (OpenAI, OpenRouter, DeepSeek, local
+  License: [MIT](LICENSE)
+  Go: 1.26+
+  Web UI: Vue 3 + Vite
+  Storage: SQLite
+  Providers: any OpenAI compatible API (OpenAI, OpenRouter, DeepSeek, local
   gateways, etc.)
 
----
+
 
 ## Features
 
 ### Two working modes
 
-- **Build** — a regular coding agent with file, shell, git and web tools.
-- **Plan only** — a read-only toggle inside Build for inspection and planning.
-- **Conclave** — a master model plans a dependency DAG, the plan is approved by
-  you, and workers execute tasks in parallel isolated git worktrees.
+  **Chat** (internal `build`) — one coding agent with file, shell, git and web
+  tools. Use **Act** or **Plan** for normal or read only turns.
+  **Team** (internal `conclave`) — a coordinator plans a dependency DAG, you
+  approve the plan, and workers execute tasks in parallel isolated git
+  worktrees.
+
+[TUI commands, legacy names and boundaries](docs/terminology.md) explains the
+mapping between visible labels, `/mode`, `/queue`, `/apply`, `/resume` and
+Chat/Team actions.
 
 ### Persistent project board
 
-- Jira-like task board stored in SQLite.
-- Dependencies, priorities, complexity classes, write scopes and acceptance
+  Jira like task board stored in SQLite.
+  Dependencies, priorities, complexity classes, write scopes and acceptance
   criteria.
-- Tasks waiting on unfinished dependencies are **Blocked** with clickable
+  Tasks waiting on unfinished dependencies are **Blocked** with clickable
   blocker links to the blocking task or question.
-- Atomic task claims with leases and heartbeats.
-- Worker selection by complexity range and provider concurrency limits.
-- Task attempts, execution logs, comments, branches and commits.
-- Review workflow: `Backlog → Ready → In Progress → Review → Done`.
-- Result versions for review: every worker attempt records its final result.
-- The Conclave master reviews result versions and calls `approve_result` or
-  `reject_result`; humans normally only answer agent questions.
-- Failed review runs can be resumed with **Retry master review**, including
-  orphan Review tasks created by older worker versions.
-- Workers cannot create tasks. They use `suggest_task`, and the master decides
-  whether to create follow-up work.
-- Failed/paused work keeps a checkpoint and can continue from the same worktree.
-- Workers may request decomposition: child tasks inherit parent constraints,
+  Atomic task claims with leases and heartbeats.
+  Worker selection by complexity range and provider concurrency limits.
+  Task attempts, execution logs, comments, branches and commits.
+  Review workflow: `Backlog → Ready → In Progress → Review → Done`.
+  Result versions for review: every worker attempt records its final result.
+  The Team coordinator calls `review_results` for tasks in its run. Review
+  can start while independent workers continue. **Retry review** resumes
+  the current run's review. Use `conclave board adopt <run_id>` explicitly
+  to attach unowned Review tasks.
+  Workers cannot create tasks. They use `suggest_task`, and the master decides
+  whether to create follow up work.
+  Failed/paused work keeps a checkpoint and can continue from the same worktree.
+  Workers may request decomposition: child tasks inherit parent constraints,
   acceptance references and a structured handoff, and start from a parent
   snapshot when the parent already changed files.
-- Automatic worker retries (3 by default).
-- After retries are exhausted the task returns to **Backlog** with a small **FAILED** badge and preserved checkpoint.
-- Moving that task back to Ready resumes from the checkpoint.
+  Automatic worker retries (3 by default).
+  After retries are exhausted the task returns to **Backlog** with a small **FAILED** badge and preserved checkpoint.
+  Moving that task back to Ready resumes from the checkpoint.
 
 ### Workspaces and sessions
 
-- Open multiple workspaces at the same time.
-- One shared active session per workspace; switching is a workspace operation.
-- Session history survives reloads and server restarts.
-- Workspace registry with active agents, open tasks and pending questions.
-- **Forget** removes a workspace from the registry without deleting files.
+  Open multiple workspaces at the same time.
+  One shared active session per workspace; switching is a workspace operation.
+  Session history survives reloads and server restarts.
+  Workspace registry with active agents, open tasks and pending questions.
+  **Remove from list** (historically **Forget**) removes a workspace from the
+  registry without deleting its files, conversations, tasks or `.conclave/`
+  data.
 
 ### Web UI
 
-- Chat, Board, Questions, Usage, Agents and Config views.
-- Streaming responses, thinking blocks, tool cards and syntax highlighting.
-- Global notifications across workspaces.
-- Reconnect and state resynchronization after a reload.
-- Per-model/session/task token usage.
-- Runtime provider/model configuration.
-- Native web search (Tavily, Brave, SearXNG, Exa) and Markdown web fetching.
-- MCP server management and tool discovery.
+  Chat and Team conversations with separate drafts, shared history and
+  **Send to Team** for turning a message into an editable team goal.
+  Board, Questions, Usage, Agents and Settings views.
+  Streaming responses, thinking blocks, tool cards and syntax highlighting.
+  Global notifications across workspaces.
+  Reconnect and state resynchronization after a reload.
+  Per model/session/task token usage.
+  Runtime provider/model configuration.
+  Native web search (Tavily, Brave, SearXNG, Exa) and Markdown web fetching.
+  MCP server management and tool discovery.
 
 ### Questions workflow
 
-- Agents can ask single-choice, multiple-choice or custom-text questions.
-- Questions are grouped into board-like columns:
-  **Needs answer / Master review / Answered by me / Answered by AI**.
-- Answering an autonomous question unblocks the related task.
+  Agents can ask single choice, multiple choice or custom text questions.
+  Questions are grouped into board like columns:
+  **Needs your answer / Coordinator deciding / Answered by me / Answered by AI**.
+  Answering an autonomous question unblocks the related task.
 
-### Multi-repository workspaces
+### Multi repository workspaces
 
 A workspace may be:
 
-- a single git repository;
-- a group directory containing several independent git repositories.
+  a single git repository;
+  a group directory containing several independent git repositories.
 
 For group workspaces, Conclave selects the repository per task using write
 scope, component and task text. Worktrees live under
@@ -93,25 +101,26 @@ scope, component and task text. Worktrees live under
 
 ### Reliability
 
-- Provider HTTP retries for transient failures.
-- Configurable first-token and stream-idle timeouts.
-- Dangling tool calls are repaired after a crash.
-- Paused/failed tasks resume in the same worktree with their message history.
-- Conclave plan approval is persisted and restored after restart.
-- Graceful web-server shutdown on `SIGINT`/`SIGTERM`.
+  Provider HTTP retries for transient failures.
+  Configurable first token and stream idle timeouts.
+  Dangling tool calls are repaired after a crash.
+  Paused/failed tasks resume in the same worktree with their message history.
+  Conclave plan approval is persisted and restored after restart.
+  Graceful web server shutdown on `SIGINT`/`SIGTERM`.
 
----
+
 
 ## Requirements
 
-- Go **1.26+**
-- Git
-- Node.js **22+** and npm only if you build the web UI from source
+  Go **1.26+**
+  Git
+  Node.js **22+** and npm only if you build the web UI from source
 
-Supported platforms: Linux, macOS and other environments where the Go toolchain
-and Git are available. The built-in shell tooling is Unix-oriented.
+Supported platforms: Linux, macOS and Windows. Git is required. On Windows the
+shell tool uses `sh.exe` from Git for Windows, the same approach GitHub CLI uses
+for shell aliases.
 
----
+
 
 ## Quick start
 
@@ -138,25 +147,26 @@ running npm.
 ./conclave config init
 ```
 
-This seeds `.conclave/config.yaml`. On first load, provider and profile
-definitions are migrated into the global configuration:
+This creates a minimal `.conclave/config.yaml`. Providers, API keys, models
+and the default profile live in the global configuration (seeded on first
+use):
 
 ```text
-~/.config/conclave/config.yaml
+Linux/macOS: ~/.config/conclave/config.yaml
+Windows:     %AppData%\conclave\config.yaml
 ```
 
-Project-specific permissions and prompt overrides may remain in
-`.conclave/config.yaml`.
+Project specific permissions, prompt overrides and workspace profile
+overrides may be kept in `.conclave/config.yaml`.
 
 ### 3. Provide API keys
 
 ```bash
-export OPENROUTER_API_KEY=sk-or-...
-# or
-export DEEPSEEK_API_KEY=sk-...
+export OPENROUTER_API_KEY="your-key"
 ```
 
-Keys can also be entered in **Web UI → Config**.
+Keys can also be entered in **Settings → Models**. The initial profile uses
+free OpenRouter models. Local Ollama is available for explicit selection.
 
 ### 4. Run
 
@@ -176,30 +186,31 @@ The address can also be stored globally:
 
 ```yaml
 server:
-  address: 0.0.0.0:8811
+  address: 127.0.0.1:8811
 ```
 
-and configured in **Global config → Server**. CLI `--addr` overrides it.
+and configured in **Settings → Server**. CLI `--addr` overrides it.
 
 Then open <http://127.0.0.1:8787>.
 
-Headless one-shot prompt:
+Headless one shot prompt:
 
 ```bash
 ./conclave run "find and fix the failing test"
-./conclave run -p cheap "explain this repository"
+./conclave run -p default "explain this repository"
 ```
 
----
+
 
 ## Configuration
 
 Conclave merges two YAML files:
 
-1. global: `~/.config/conclave/config.yaml`
+1. global: `~/.config/conclave/config.yaml` (Windows: `%AppData%\conclave\config.yaml`)
 2. project: `<workspace>/.conclave/config.yaml`
 
-Project values override global values. API keys support environment expansion:
+Project profiles can override global profiles. Providers and keys are global.
+API keys support environment expansion:
 
 ```yaml
 providers:
@@ -208,13 +219,17 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
     max_parallel: 8
     models:
-      deepseek/deepseek-chat:
+      deepseek/deepseek-chat-v3-0324:free:
         context: 128000
         max_output: 8192
         capabilities:
           tools: true
           reasoning: false
           effort: false
+      qwen/qwen3-coder:free:
+        context: 128000
+        max_output: 8192
+        capabilities: {tools: true}
 ```
 
 Profiles define the agent, master and worker pool:
@@ -223,14 +238,14 @@ Profiles define the agent, master and worker pool:
 profiles:
   default:
     agent:
-      model: openrouter/deepseek/deepseek-chat
+      model: openrouter/deepseek/deepseek-chat-v3-0324:free
       effort: medium
     master:
-      model: openrouter/anthropic/claude-sonnet-4
+      model: openrouter/qwen/qwen3-coder:free
       effort: high
     workers:
       - id: coder
-        model: openrouter/deepseek/deepseek-chat
+        model: openrouter/deepseek/deepseek-chat-v3-0324:free
         effort: medium
         complexity: [1, 2, 3]
         instances: 4
@@ -242,9 +257,9 @@ profiles:
       idle: 180s
 ```
 
-Each workspace can select its active profile from the top bar. The choice is
+Choose the active workspace profile in **Settings → Profiles**. The choice is
 stored as `workspace_profile` in `<workspace>/.conclave/config.yaml` and is used
-by Build, Conclave and Board tasks in that workspace.
+by Chat, Team and Board tasks in that workspace.
 
 Worker concurrency is the minimum of:
 
@@ -257,7 +272,7 @@ profile.limits.max_parallel
 See [docs/configuration.md](docs/configuration.md) for the full schema,
 permissions, MCP servers, prompt overrides and timeouts.
 
----
+
 
 ## Web UI
 
@@ -271,47 +286,50 @@ Main views:
 
 | View | Purpose |
 |---|---|
-| **Chat** | Build or Conclave conversation, streaming output, tool activity |
-| **Board** | Tasks, queue, attempts, logs, comments, review/apply |
+| **Chat** | Act or Plan, streaming responses, tool activity and conversation history |
+| **Team** | Review plans, start or pause workers, preview and apply a completed run |
+| **Board** | Tasks, queue, attempts, logs, comments and result review |
 | **Questions** | Questions grouped by state and author |
-| **Usage** | Tokens by model or session |
+| **Usage** | Token shares by period, model and session; timings and retries by run, task and attempt |
 | **Agents** | Live agents, tasks, models, context and token usage |
 
-**Global config** is opened from the gear button in the top bar or from the
-workspace picker. It manages providers, models, API keys, profiles, MCP servers,
-search and timeouts independently of the active workspace.
-
-The top bar shows the workspace and the number of currently running agents.
+Open **Settings** from Workspaces for global configuration or from the sidebar
+to select a profile and edit project overrides. The sidebar also shows current
+task, agent and question counts.
 
 For frontend development:
 
 ```bash
+# Terminal 1
 ./conclave serve --addr 127.0.0.1:8787
+# Terminal 2
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
-See [docs/web-ui.md](docs/web-ui.md).
+See [Web UI](docs/web-ui.md) and the [interface audit (RU)](docs/ui-ux-audit.md).
 
----
 
-## Conclave workflow
 
-1. Switch the session to **Conclave**.
-2. Describe the goal to the master.
-3. The master inspects the repository and calls `submit_plan`.
+## Team workflow
+
+1. Open a **Team** session (TUI legacy name: Conclave).
+2. Describe the goal to the coordinator.
+3. The coordinator inspects the repository and calls `submit_plan`.
 4. Planned tasks appear in **Backlog** as a preview.
-5. Review the plan and click **Approve plan**.
+5. Review the plan and click **Approve & start** (TUI: `/approve`).
 6. Tasks move to **Ready**, workers claim them and run in isolated worktrees.
 7. Successful tasks move to **Review** with a branch and commit.
-8. The master reviews the batch and either asks for another pool or finishes.
-9. Apply/merge work only when you explicitly choose to.
+8. The coordinator reviews ready branches (including early independent
+   branches) and either asks for another pool or finishes.
+9. Apply/merge work only when you explicitly choose **Preview & apply** (TUI:
+   `/apply`).
 
 While the master is still finishing its response, approval is disabled. This
 prevents workers from starting while the planning turn is still active.
 
----
+
 
 ## Board and queue
 
@@ -326,39 +344,39 @@ backlog → ready → claimed → in_progress → review → done
                    ↘ cancelled
 ```
 
-- Only **Ready** tasks are visible to the queue.
-- The queue is off until you start it.
-- Pausing interrupts active workers and returns them to **Ready**.
-- Resuming reuses their worktree, branch and conversation checkpoint.
-- A failed task remains **Blocked** with its logs and checkpoint for retry.
-
----
+  Only **Ready** tasks are visible to the queue.
+  The queue is off until you start it.
+  Pausing interrupts active workers and returns them to **Ready**.
+  Resuming reuses their worktree, branch and conversation checkpoint.
+  Ordinary errors exhaust retries into **Backlog**. Budget, scope, provider
+  and repeated verification failures can put a task in **Blocked** sooner.
+  Check its attempt log before resuming.
 
 ## Pause, crash recovery and continuation
 
 When a worker is interrupted:
 
-- its worktree and branch are preserved;
-- the assistant/tool message history is checkpointed;
-- incomplete tool calls are repaired before continuation;
-- the next attempt resumes in the same worktree instead of starting from zero.
+  its worktree and branch are preserved;
+  the assistant/tool message history is checkpointed;
+  incomplete tool calls are repaired before continuation;
+  the next attempt resumes in the same worktree instead of starting from zero.
 
-The same fallback works for worktrees created by older versions that did not
-have checkpoint metadata.
+An existing task worktree is reattached when its checkpoint file is missing
+after an abrupt stop.
 
 Conclave run state, pending plans and messages are also restored when the web
 server restarts.
 
----
 
-## Multi-repository workspaces
+
+## Multi repository workspaces
 
 For a group workspace:
 
 ```text
-my-platform/
-  service-api/       # git repository
-  service-worker/    # git repository
+my platform/
+  service api/       # git repository
+  service worker/    # git repository
   infrastructure/    # git repository
 ```
 
@@ -370,20 +388,20 @@ repository by matching:
 3. task title
 4. task description
 
-Repository short names also work: `node-go` matches `liberator-node-go`.
+Repository short names also work: `node go` matches `liberator node go`.
 
 If no hint matches and several repositories exist, the first repository is used
 as a deterministic fallback. Prefer explicit `write_scope` or `component` values
-for multi-repository tasks.
+for multi repository tasks.
 
----
+
 
 ## CLI reference
 
 ```text
 conclave                       start the TUI
 conclave tui [-p profile]      start the TUI with a profile
-conclave serve [--addr HOST]   start the web UI
+conclave serve [--addr HOST:PORT]  start the web UI
 conclave run [-p profile] ...  run one prompt headlessly
 conclave config init           create .conclave/config.yaml
 conclave config validate       validate merged configuration
@@ -391,6 +409,11 @@ conclave config show           print a configuration summary
 conclave config path           print the project config path
 conclave models                list configured models
 conclave sessions              list recent sessions
+conclave metrics export        export anonymized local metrics offline
+conclave backup --out file     verified consistent SQLite snapshot (WAL safe)
+conclave cleanup [--apply]     list or remove merged clean Board worktrees
+conclave bench collect --db file --variant A|B  collect run observations
+conclave bench report --input file  summarize A/B observations as Markdown
 conclave version               print version
 conclave help                  show help
 ```
@@ -399,14 +422,15 @@ conclave help                  show help
 
 | Variable | Purpose |
 |---|---|
-| `DEEPSEEK_API_KEY` | API key for the default DeepSeek provider |
-| `OPENROUTER_API_KEY` | API key for the default OpenRouter provider |
+| `OPENROUTER_API_KEY` | API key for the free OpenRouter models in the seeded profile |
 | `CONCLAVE_DB` | Override the SQLite database path |
-| `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first-token timeout |
+| `CONCLAVE_LLM_FIRST_TOKEN_TIMEOUT` | Fallback first token timeout |
 | `CONCLAVE_LLM_IDLE_TIMEOUT` | Fallback stream idle timeout |
+| `CONCLAVE_QWEN_REASONING_FALLBACK` | Retry a Qwen 3.5 turn that only produced reasoning once without thinking; set `0` to disable |
 | `XDG_CONFIG_HOME` | Override the global config location |
+| `CONCLAVE_SHELL` | Override the shell used by `shell` and background jobs |
 
----
+
 
 ## Repository layout
 
@@ -419,12 +443,13 @@ internal/conclave/  master coordinator and run state
 internal/config/    YAML configuration
 internal/domain/    shared domain types
 internal/gitx/      git CLI adapter
-internal/llm/       OpenAI-compatible client and retry logic
+internal/llm/       OpenAI compatible client and retry logic
 internal/mcp/       MCP client integration
+internal/proc/      process groups, shell lookup, tree kill
 internal/prompt/    system/master/worker/reviewer prompts
 internal/questions/ agent questions and answer workflow
 internal/store/     SQLite persistence
-internal/tools/     built-in tools and permissions
+internal/tools/     built in tools and permissions
 internal/tracker/   board/task persistence
 internal/tui/       Bubble Tea UI
 internal/usage/     token usage aggregation
@@ -433,7 +458,7 @@ web/                Vue 3 frontend sources
 docs/               architecture, configuration and troubleshooting
 ```
 
----
+
 
 ## Development
 
@@ -451,36 +476,40 @@ After changing frontend sources:
 
 ```bash
 cd web
-npm run build
+npm ci
+npm test
+npm run test:browser  # builds the embedded assets and runs Chrome
 cd ..
+go test ./...
 go build -o conclave ./cmd/conclave
 ```
 
 The Vite output is written to `internal/web/dist/` and embedded into the Go
-binary.
+binary. Use `npm run build` in `web/` for the build alone. The Chrome suite
+uses isolated projects and local test providers; set `CHROME_BIN` if needed.
 
 More:
 
-- [Architecture](docs/architecture.md)
-- [Configuration](docs/configuration.md)
-- [Web UI](docs/web-ui.md)
-- [Troubleshooting](docs/troubleshooting.md)
+  [Architecture](docs/architecture.md)
+  [Configuration](docs/configuration.md)
+  [Web UI](docs/web-ui.md)
+  [Troubleshooting](docs/troubleshooting.md)
 
----
+
 
 ## Security notes
 
-- The web server binds to `127.0.0.1` by default. It has no authentication layer;
+  The web server binds to `127.0.0.1` by default. It has no authentication layer;
   do not expose it to untrusted networks without a reverse proxy and access
   controls.
-- API keys are stored in the global config or supplied through environment
-  variables. Do not commit `.conclave/` or `~/.config/conclave/config.yaml`.
-- Worker tools are sandboxed by workspace permissions, but shell access is
-  powerful by design. Review `permissions` before running untrusted prompts.
-- `.conclave/` contains the database, logs and worktrees. Back it up if the
+  API keys are stored in the global config or supplied through environment
+  variables. Do not commit `.conclave/` or the global config file.
+  Permissions control access to worker tools. Commands and project checks
+  run with your system access. Review `permissions` and only run trusted code.
+  `.conclave/` contains the database, logs and worktrees. Back it up if the
   workspace state matters.
 
----
+
 
 ## License
 

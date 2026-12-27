@@ -10,7 +10,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/texhik/conclave/internal/conclave"
 	"github.com/texhik/conclave/internal/domain"
+	"github.com/texhik/conclave/internal/tracker"
 )
 
 type argKind int
@@ -23,6 +25,7 @@ const (
 	argTheme
 	argDir
 	argQueue
+	argProject
 )
 
 type commandSpec struct {
@@ -44,6 +47,7 @@ func commandSpecs() []commandSpec {
 		{Name: "board", Description: "project task board"},
 		{Name: "newtask", Description: "create a project task", Alias: "task"},
 		{Name: "queue", Description: "start/pause board queue", Arg: argQueue, Optional: true},
+		{Name: "link", Description: "link a moved workspace to a stored project", Arg: argProject, Optional: true},
 		{Name: "usage", Description: "tokens and context by model/agent"},
 		{Name: "context", Description: "show context and token usage"},
 		{Name: "connect", Description: "how to add a provider and API key"},
@@ -85,6 +89,14 @@ func (m *Model) completionValues(c commandSpec) []string {
 		return []string{"low", "medium", "high", "ultra"}
 	case argQueue:
 		return []string{"start", "pause", "status"}
+	case argProject:
+		out := []string{"new"}
+		if m.app.Tracker() != nil {
+			for _, c := range m.app.Tracker().Binding().Candidates {
+				out = append(out, c.ID)
+			}
+		}
+		return out
 	case argTheme:
 		out := make([]string, 0, len(themes))
 		for _, t := range themes {
@@ -133,16 +145,9 @@ func (m *Model) executeCommand(name, arg string) tea.Cmd {
 		} else {
 			mode = domain.Mode(arg)
 		}
-		planAlias := strings.EqualFold(arg, "plan")
-		if planAlias {
-			mode = domain.ModeBuild
-		}
 		if err := m.app.SetMode(mode); err != nil {
 			m.toast("mode: " + err.Error())
 		} else {
-			if planAlias {
-				_ = m.app.SetPlanOnly(true)
-			}
 			m.mode = mode
 			m.tab = 0
 			m.detail = false
@@ -219,6 +224,39 @@ func (m *Model) executeCommand(name, arg string) tea.Cmd {
 			m.toast(fmt.Sprintf("queue running=%v active=%d", st.Running, st.Active))
 		}
 		m.refreshBoard()
+	case "link":
+		tr := m.app.Tracker()
+		if tr == nil {
+			m.toast("task tracker unavailable")
+			return nil
+		}
+		binding := tr.Binding()
+		if arg == "" {
+			if binding.Status == tracker.BindingLinked {
+				m.toast(fmt.Sprintf("linked project %s (%s)", tr.Project().Name, tr.Project().ID))
+				return nil
+			}
+			var body strings.Builder
+			body.WriteString(binding.Message + "\n\n")
+			for _, c := range binding.Candidates {
+				fmt.Fprintf(&body, "%s  %s  (%d tasks)\n  root: %s\n", c.ID, c.Name, c.TaskCount, c.Root)
+				for _, p := range c.Paths {
+					fmt.Fprintf(&body, "  path: %s\n", p)
+				}
+			}
+			body.WriteString("\nUse /link <project-id> to confirm, or /link new to create a project for this folder.")
+			m.modal = &modalState{kind: modalInfo, title: "Link project", body: body.String()}
+			return nil
+		}
+		create := strings.EqualFold(arg, "new")
+		if err := m.app.BindProject(context.Background(), arg, create); err != nil {
+			m.toast("link: " + err.Error())
+			return nil
+		}
+		m.refreshSession()
+		m.refreshBoard()
+		m.rebuild()
+		m.toast("project data linked; board queue is stopped")
 	case "usage", "context":
 		m.openUsageModal()
 	case "connect":
@@ -300,10 +338,63 @@ func (m *Model) executeCommand(name, arg string) tea.Cmd {
 			m.refreshConclave()
 		}
 	case "apply":
-		if err := m.app.Conclave().Apply(context.Background()); err != nil {
-			m.toast("apply: " + err.Error())
-		} else {
+		svc := m.app.Conclave()
+		switch strings.ToLower(arg) {
+		case "", "preview":
+			preview := svc.Preview(context.Background())
+			m.applyRunID, m.applyTargetSHA, m.applyIntegrationSHA = "", "", ""
+			if preview.AlreadyApplied {
+				m.toast("apply: " + preview.Reason)
+				return nil
+			}
+			if !preview.CanApply {
+				msg := preview.Code + ": " + preview.Reason
+				if len(preview.Conflicts) > 0 {
+					msg += " · conflicts: " + strings.Join(preview.Conflicts, ", ")
+				}
+				m.status = "apply blocked · " + msg
+				m.toast("apply preview: " + msg)
+				return nil
+			}
+			m.applyRunID, m.applyTargetSHA, m.applyIntegrationSHA = preview.RunID, preview.TargetSHA, preview.IntegrationSHA
+			status := preview.VerificationStatus
+			if status == "" {
+				status = "not recorded"
+			}
+			summary := fmt.Sprintf("apply preview: %d file(s) · target %s @ %s · checks %s", len(preview.Files), preview.TargetBranch, short(preview.TargetSHA, 8), status)
+			if preview.RequiresUnverifiedConfirmation {
+				summary += " · /apply confirm unverified"
+			} else {
+				summary += " · /apply confirm"
+			}
+			m.status = summary
+			m.toast(summary)
+		case "reverify":
+			if err := svc.Reverify(context.Background()); err != nil {
+				m.toast("reverify: " + err.Error())
+			} else {
+				m.applyRunID = ""
+				m.toast("verification refreshed · run /apply to preview")
+				m.refreshConclave()
+			}
+		case "confirm", "confirm unverified":
+			if m.applyRunID == "" {
+				m.toast("run /apply to preview the changes first")
+				return nil
+			}
+			err := svc.Apply(context.Background(), conclave.ApplyRequest{
+				RunID: m.applyRunID, ExpectedTargetSHA: m.applyTargetSHA, ExpectedIntegrationSHA: m.applyIntegrationSHA,
+				AcceptUnverified: arg == "confirm unverified",
+			})
+			if err != nil {
+				m.toast("apply: " + err.Error())
+				return nil
+			}
+			m.applyRunID, m.applyTargetSHA, m.applyIntegrationSHA = "", "", ""
 			m.toast("integration branch applied")
+			m.refreshConclave()
+		default:
+			m.toast("usage: /apply [confirm [unverified] | reverify]")
 		}
 	case "plan":
 		if m.mode == domain.ModeConclave {
@@ -377,6 +468,7 @@ const helpText = `Commands
   /board                       project task board
   /newtask                     create a project task
   /queue start|pause|status    board execution queue
+  /link [project-id|new]       link moved workspace to project history
   /usage                       tokens and context by model/agent
   /connect                     how to add a provider
   /board                       project task board
@@ -390,7 +482,8 @@ const helpText = `Commands
 Conclave
   /approve                     start workers
   /pause /resume /cancel       control the run
-  /apply                       merge integration branch
+  /apply [confirm]             preview, then merge the integration branch
+  /apply reverify              verify the merged result against the current base
 
 Keys
   Enter             send or execute

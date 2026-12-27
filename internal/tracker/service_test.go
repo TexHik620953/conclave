@@ -92,6 +92,125 @@ func TestClaimRespectsComplexityAndDependencies(t *testing.T) {
 	}
 }
 
+func TestUpdatePreservesAssigneeAndValidatesTransitions(t *testing.T) {
+	tr := testTracker(t)
+	ctx := context.Background()
+	if _, err := tr.Create(ctx, CreateInput{Title: "bad status", Status: TaskStatus("bogus"), Complexity: 2, CreatedBy: "user"}, "user"); err == nil {
+		t.Fatal("invalid initial status accepted")
+	}
+	task, err := tr.Create(ctx, CreateInput{Title: "fix it", Status: StatusReady, Complexity: 2, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := tr.ClaimNext(ctx, "coder", []WorkerSlot{{ID: "coder", Complexities: []int{2}}}, time.Minute)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %#v %v", claimed, err)
+	}
+	updated, err := tr.Update(ctx, task.ID, CreateInput{
+		Title: "renamed", Description: "desc", Complexity: 2, Priority: 3,
+		Status: StatusClaimed, DependsOn: []string{"", " "},
+	}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Title != "renamed" || updated.Assignee != "coder" || updated.Status != StatusClaimed {
+		t.Fatalf("updated = %#v", updated)
+	}
+	if _, err := tr.Update(ctx, task.ID, CreateInput{Status: StatusDone}, "user"); err == nil {
+		t.Fatal("invalid transition was accepted")
+	}
+	if _, err := tr.Update(ctx, task.ID, CreateInput{Title: "x", Status: StatusClaimed, DependsOn: []string{task.ID}}, "user"); err == nil {
+		t.Fatal("self dependency was accepted")
+	}
+	if _, err := tr.Update(ctx, task.ID, CreateInput{Title: "x", Status: StatusClaimed, ParentID: task.ID}, "user"); err == nil {
+		t.Fatal("self parent was accepted")
+	}
+	released, err := tr.Update(ctx, task.ID, CreateInput{
+		Title: "renamed", Description: "desc", Complexity: 2, Priority: 3, Status: StatusReady,
+	}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if released.Status != StatusReady || released.Assignee != "" {
+		t.Fatalf("released = %#v", released)
+	}
+	cleared, err := tr.Update(ctx, task.ID, CreateInput{
+		Title: "renamed", Description: "", Complexity: 2, Priority: 3, Status: StatusReady,
+	}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.Description != "" {
+		t.Fatalf("description was not cleared: %q", cleared.Description)
+	}
+}
+
+func TestNeedsPlanningCanReturnToWorkflow(t *testing.T) {
+	tr := testTracker(t)
+	ctx := context.Background()
+	task, err := tr.Create(ctx, CreateInput{Title: "split", Status: StatusReady, Complexity: 3, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetTaskStatus(ctx, task.ID, StatusNeedsPlanning, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := tr.Transition(ctx, task.ID, StatusReady, "user")
+	if err != nil || ready.Status != StatusReady {
+		t.Fatalf("ready = %#v, err = %v", ready, err)
+	}
+	if err := tr.SetTaskStatus(ctx, task.ID, StatusNeedsPlanning, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	done, err := tr.Transition(ctx, task.ID, StatusDone, "user")
+	if err != nil || done.Status != StatusDone {
+		t.Fatalf("done = %#v, err = %v", done, err)
+	}
+}
+
+func TestDeleteTaskCleansResultsAndGuardsDependents(t *testing.T) {
+	tr := testTracker(t)
+	ctx := context.Background()
+	parent, err := tr.Create(ctx, CreateInput{Title: "parent", Status: StatusReady, Complexity: 2, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := tr.Create(ctx, CreateInput{Title: "child", Status: StatusReady, Complexity: 2, DependsOn: []string{parent.ID}, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Delete(ctx, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := tr.StartAttempt(ctx, parent.ID, 1, "agent", "coder", "p/m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.SaveResult(ctx, parent.ID, attempt.ID, 1, "result"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Delete(ctx, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	var results, blockers int
+	_ = tr.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_results WHERE task_id=?`, parent.ID).Scan(&results)
+	_ = tr.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_blockers WHERE task_id=?`, parent.ID).Scan(&blockers)
+	if results != 0 || blockers != 0 {
+		t.Fatalf("orphaned task data: results=%d blockers=%d", results, blockers)
+	}
+	// Deleting a task that another task depends on must be rejected.
+	a, err := tr.Create(ctx, CreateInput{Title: "a", Status: StatusReady, Complexity: 1, CreatedBy: "user"}, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Create(ctx, CreateInput{Title: "b", Status: StatusReady, Complexity: 1, DependsOn: []string{a.ID}, CreatedBy: "user"}, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Delete(ctx, a.ID); err == nil {
+		t.Fatal("task with dependent was deleted")
+	}
+}
+
 func TestRecoverInterruptedTask(t *testing.T) {
 	tr := testTracker(t)
 	ctx := context.Background()
@@ -273,5 +392,23 @@ func TestResultVersionsAndVerdict(t *testing.T) {
 	results, _ = tr.Results(ctx, task.ID)
 	if len(results) != 2 || results[0].Verdict != "approved" || results[1].Verdict != "rejected" {
 		t.Fatalf("after approve: %#v", results)
+	}
+}
+
+func TestWorkerIDRestrictsClaim(t *testing.T) {
+	tr := testTracker(t)
+	ctx := context.Background()
+	task, err := tr.Create(ctx, CreateInput{
+		Title: "implementation", Complexity: 2, Status: StatusReady, WorkerID: "coder", CreatedBy: "master",
+	}, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := tr.ClaimNext(ctx, "researcher", []WorkerSlot{{ID: "researcher", Complexities: []int{2}}}, time.Minute); err != nil || claimed != nil {
+		t.Fatalf("wrong worker claimed task: %#v %v", claimed, err)
+	}
+	claimed, err := tr.ClaimNext(ctx, "coder", []WorkerSlot{{ID: "coder", Complexities: []int{2}}}, time.Minute)
+	if err != nil || claimed == nil || claimed.ID != task.ID || claimed.Assignee != "coder" {
+		t.Fatalf("claimed = %#v, err = %v", claimed, err)
 	}
 }

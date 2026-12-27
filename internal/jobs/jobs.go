@@ -8,12 +8,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/llm"
+	"github.com/texhik/conclave/internal/proc"
 	"github.com/texhik/conclave/internal/tools"
 )
 
@@ -81,10 +81,20 @@ func (m *Manager) Start(cwd, command string) *Job {
 		ID: domain.NewID("job"), Command: command, Cwd: cwd, Status: Running,
 		StartedAt: time.Now(), output: &ring{max: 512 * 1024}, cancel: cancel, done: make(chan struct{}),
 	}
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-lc", command)
+	cmd, err := proc.Command(ctx, cwd, command)
+	if err != nil {
+		cancel()
+		j.Status = Failed
+		j.FinishedAt = time.Now()
+		j.output.Write([]byte(err.Error()))
+		close(j.done)
+		m.mu.Lock()
+		m.jobs[j.ID] = j
+		m.order = append(m.order, j.ID)
+		m.mu.Unlock()
+		return j
+	}
 	j.cmd = cmd
-	cmd.Dir = cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = j.output
 	cmd.Stderr = j.output
 	if err := cmd.Start(); err != nil {
@@ -162,9 +172,7 @@ func (m *Manager) Cancel(id string) error {
 		return fmt.Errorf("job %s is %s", id, j.Status)
 	}
 	j.Status = Cancelled
-	if j.cmd != nil && j.cmd.Process != nil {
-		_ = syscall.Kill(-j.cmd.Process.Pid, syscall.SIGKILL)
-	}
+	_ = proc.Kill(j.cmd)
 	j.cancel()
 	j.mu.Unlock()
 	return nil
@@ -175,9 +183,7 @@ func (m *Manager) Close() {
 		j.mu.Lock()
 		if j.Status == Running {
 			j.Status = Cancelled
-			if j.cmd != nil && j.cmd.Process != nil {
-				_ = syscall.Kill(-j.cmd.Process.Pid, syscall.SIGKILL)
-			}
+			_ = proc.Kill(j.cmd)
 			j.cancel()
 		}
 		j.mu.Unlock()

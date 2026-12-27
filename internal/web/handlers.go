@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/texhik/conclave/internal/app"
+	"github.com/texhik/conclave/internal/conclave"
 	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/llm"
@@ -26,28 +28,41 @@ import (
 )
 
 type postReq struct {
-	ID        string          `json:"id"`
-	Text      string          `json:"text"`
-	Value     string          `json:"value"`
-	Mode      string          `json:"mode"`
-	Model     string          `json:"model"`
-	Effort    string          `json:"effort"`
-	TaskID    string          `json:"task_id"`
-	Status    string          `json:"status"`
-	Body      string          `json:"body"`
-	Action    string          `json:"action"`
-	Path      string          `json:"path"`
-	Create    bool            `json:"create"`
-	Provider  string          `json:"provider"`
-	Profile   string          `json:"profile"`
-	BaseURL   string          `json:"base_url"`
-	APIKey    string          `json:"api_key"`
-	Task      taskInput       `json:"task"`
-	PlanOnly  bool            `json:"plan_only"`
-	SessionID string          `json:"session_id"`
-	Index     int             `json:"index"`
-	SetID     string          `json:"set_id"`
-	Answers   json.RawMessage `json:"answers"`
+	LastMessage            *string         `json:"last_message_id"`
+	Title                  string          `json:"title"`
+	ID                     string          `json:"id"`
+	Text                   string          `json:"text"`
+	Value                  string          `json:"value"`
+	Mode                   string          `json:"mode"`
+	Model                  string          `json:"model"`
+	Effort                 string          `json:"effort"`
+	TaskID                 string          `json:"task_id"`
+	Revision               int64           `json:"revision"`
+	Status                 string          `json:"status"`
+	Reason                 string          `json:"reason"`
+	Body                   string          `json:"body"`
+	Action                 string          `json:"action"`
+	Path                   string          `json:"path"`
+	Create                 bool            `json:"create"`
+	Provider               string          `json:"provider"`
+	Profile                string          `json:"profile"`
+	BaseURL                string          `json:"base_url"`
+	APIKey                 string          `json:"api_key"`
+	Task                   taskInput       `json:"task"`
+	PlanOnly               bool            `json:"plan_only"`
+	ExpectedPlan           *bool           `json:"expected_plan"`
+	SessionID              string          `json:"session_id"`
+	SessionVersion         string          `json:"session_version"`
+	OperationID            string          `json:"operation_id"`
+	RunID                  string          `json:"run_id"`
+	ProjectID              string          `json:"project_id"`
+	NewProject             bool            `json:"new_project"`
+	ExpectedTargetSHA      string          `json:"expected_target_sha"`
+	ExpectedIntegrationSHA string          `json:"expected_integration_sha"`
+	AcceptUnverified       bool            `json:"accept_unverified"`
+	Index                  int             `json:"index"`
+	SetID                  string          `json:"set_id"`
+	Answers                json.RawMessage `json:"answers"`
 }
 
 type taskInput struct {
@@ -78,19 +93,28 @@ func (s *Server) openWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Create bool   `json:"create"`
+		Path    string `json:"path"`
+		Create  bool   `json:"create"`
+		NewOnly bool   `json:"new_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
-	path, err := filepath.Abs(strings.TrimSpace(req.Path))
+	path, err := filepath.Abs(expandHome(strings.TrimSpace(req.Path)))
 	if err != nil || strings.TrimSpace(req.Path) == "" {
 		httpError(w, fmt.Errorf("workspace path is required"), http.StatusBadRequest)
 		return
 	}
-	if req.Create {
+	if req.Create && req.NewOnly {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			if os.IsExist(err) {
+				err = fmt.Errorf("this folder already exists; choose a different name or open it instead")
+			}
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+	} else if req.Create {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
@@ -111,11 +135,18 @@ func (s *Server) openWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
+func workspaceID(path string) string {
+	sum := sha1.Sum([]byte(path))
+	return "ws_" + hex.EncodeToString(sum[:8])
+}
+
 func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 	s.mu.Lock()
 	for _, ws := range s.workspaces {
 		if ws.Path == path {
 			s.mu.Unlock()
+			p := ws.App.Tracker().Project()
+			s.registry.register(path, p.Name, p.Key)
 			return ws, nil
 		}
 	}
@@ -127,8 +158,7 @@ func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha1.Sum([]byte(path))
-	ws := &workspace{ID: "ws_" + hex.EncodeToString(sum[:8]), Path: path, App: a, agents: map[string]*AgentInfo{}}
+	ws := &workspace{ID: workspaceID(path), Path: path, App: a, agents: map[string]*AgentInfo{}}
 
 	s.mu.Lock()
 	for _, existing := range s.workspaces {
@@ -143,11 +173,14 @@ func (s *Server) open(ctx context.Context, path string) (*workspace, error) {
 
 	p := a.Tracker().Project()
 	s.registry.register(path, p.Name, p.Key)
+	s.journal.record(logEntry{Area: "Workspace", Message: "Workspace opened", Workspace: ws.ID})
 	go func() {
 		ch, unsub := a.Bus().Subscribe()
 		defer unsub()
 		for ev := range ch {
 			ev.WorkspaceID = ws.ID
+			ws.noteEvent(ev)
+			s.journal.event(ev)
 			s.trackAgent(ws, ev)
 			s.global.Publish(ev)
 		}
@@ -167,23 +200,26 @@ func (s *Server) statePayload(ws *workspace) map[string]any {
 	}
 	sort.Strings(models)
 	project := ws.App.Tracker().Project()
+	binding := ws.App.Tracker().Binding()
 	sessions, _ := ws.App.Sessions(context.Background())
 	open, _ := ws.App.Tracker().CountOpen(context.Background())
 	qcount, _ := ws.App.Questions().Count(context.Background())
-	queueStatus := ws.App.Queue().Status()
-	agents := queueStatus.Active
-	if st.Busy && agents == 0 {
-		agents = 1
-	}
+	pendingQuestion, _ := ws.App.Questions().PendingForSession(context.Background(), st.Session.ID)
+	agents := len(s.liveAgents(ws))
 	p := map[string]any{
 		"counters":  map[string]any{"board": open, "questions": qcount, "agents": agents},
-		"workspace": map[string]any{"id": ws.ID, "path": ws.Path, "project": project},
-		"state":     st, "models": models, "providers": ws.App.Providers(),
+		"workspace": map[string]any{"id": ws.ID, "slug": s.registry.slug(ws.Path), "path": ws.Path, "project": project, "project_binding": binding},
+		"state":     stateDTO(st), "models": models, "providers": ws.App.Providers(),
 		"sessions": sessions, "profile": ws.App.ProfileConfig(),
 		"profile_name": ws.App.ProfileName(), "profiles": ws.App.ProfileNames(),
+		"pending_question": pendingQuestion,
+		"server":           map[string]any{"generation": s.generation},
+		"resources":        ws.portfolio(),
 	}
 	if st.Session.Mode == domain.ModeConclave {
-		p["conclave"] = ws.App.Conclave().Snapshot()
+		svc := ws.App.Conclave()
+		p["conclave"] = snapshotDTO(svc.Snapshot())
+		p["reconcile"] = svc.Reconcile(context.Background())
 	}
 	return p
 }
@@ -195,6 +231,39 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) transcript(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	before := -1
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &before); err != nil || before < 0 {
+			httpError(w, fmt.Errorf("invalid before cursor"), http.StatusBadRequest)
+			return
+		}
+	}
+	limit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &limit); err != nil || limit < 1 {
+			httpError(w, fmt.Errorf("invalid limit"), http.StatusBadRequest)
+			return
+		}
+	}
+	page, err := ws.App.Transcript(r.URL.Query().Get("session_id"), r.URL.Query().Get("mode"), before, limit)
+	if err != nil {
+		httpError(w, err, http.StatusConflict)
+		return
+	}
+	pageDTO := map[string]any{
+		"session_id": page.SessionID, "mode": page.Mode, "messages": page.Messages,
+		"offset": page.Offset, "total": page.Total, "has_older": page.HasOlder,
+		"next_before": page.NextBefore, "last_message_id": page.LastMessageID,
+	}
+	writeJSON(w, http.StatusOK, pageDTO)
 }
 
 func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspace, postReq, bool) {
@@ -211,21 +280,45 @@ func (s *Server) postWorkspace(w http.ResponseWriter, r *http.Request) (*workspa
 	return ws, req, true
 }
 
-func (s *Server) runWorkspaceTask(ws *workspace, fn func(context.Context) error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+func (s *Server) postChat(w http.ResponseWriter, r *http.Request) (*workspace, postReq, app.ConversationRef, bool) {
+	ws, req, ok := s.postWorkspace(w, r)
+	ref := app.ConversationRef{ID: req.SessionID, Mode: domain.Mode(req.Mode), PlanOnly: req.ExpectedPlan, LastMessage: req.LastMessage, SessionVersion: req.SessionVersion}
+	if ok {
+		if err := ws.App.CheckConversation(ref); err != nil {
+			httpError(w, err, http.StatusConflict)
+			return nil, req, ref, false
+		}
+	}
+	return ws, req, ref, ok
+}
+
+func (s *Server) runWorkspaceTask(w http.ResponseWriter, ws *workspace, ref app.ConversationRef, fn func(context.Context) error) {
 	ws.mu.Lock()
 	if ws.cancel != nil {
-		ws.cancel()
+		ws.mu.Unlock()
+		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	ws.cancel = cancel
 	ws.mu.Unlock()
 	go func() {
 		started := time.Now()
-		defer func() { cancel(); ws.mu.Lock(); ws.cancel = nil; ws.mu.Unlock() }()
+		defer cancel()
+		var failure string
+		entry := logEntry{Area: "Agent", Workspace: ws.ID, Session: ref.ID, Message: "Request completed"}
 		if err := fn(ctx); err != nil {
-			s.logf("workspace task error: workspace=%s duration=%s error=%v", ws.Path, time.Since(started).Round(time.Millisecond), err)
+			failure = err.Error()
+			entry.Level, entry.Message = requestFailure(err)
 		}
+		entry.DurationMS = time.Since(started).Milliseconds()
+		s.journal.record(entry)
+		ws.mu.Lock()
+		ws.cancel = nil
+		ws.App.Bus().Publish(domain.Event{Type: "workspace.finished", SessionID: ref.ID, Text: failure, Time: time.Now()})
+		ws.mu.Unlock()
 	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
 func (s *Server) message(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +326,7 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -242,21 +335,25 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := ws.App.State()
+	if ref.Check(st.Session) != nil {
+		httpError(w, fmt.Errorf("active conversation changed; reopen your conversation before sending"), http.StatusConflict)
+		return
+	}
 	if st.Busy {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.logf("message start: workspace=%s session=%s model=%s chars=%d", ws.Path, st.Session.ID, st.Session.Model, len(req.Text))
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.Send(ctx, req.Text) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.journal.record(logEntry{Area: "Agent", Message: "Message submitted", Workspace: ws.ID, Session: st.Session.ID})
+	ref.ID, ref.Mode = st.Session.ID, st.Session.Mode
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.SendFor(ctx, req.Text, ref) })
 }
 
 func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.Revert(r.Context(), req.Index); err != nil {
+	if err := ws.App.RevertFor(r.Context(), req.Index, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -264,11 +361,11 @@ func (s *Server) revert(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fork(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.Fork(r.Context(), req.Index); err != nil {
+	if err := ws.App.ForkFor(r.Context(), req.Index, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -276,7 +373,7 @@ func (s *Server) fork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) regenerate(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -284,12 +381,11 @@ func (s *Server) regenerate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.RegenerateAt(ctx, req.Index) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.RegenerateFor(ctx, req.Index, ref) })
 }
 
 func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -297,46 +393,24 @@ func (s *Server) continueChat(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("agent is busy"), http.StatusConflict)
 		return
 	}
-	s.runWorkspaceTask(ws, func(ctx context.Context) error { return ws.App.Continue(ctx) })
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	s.runWorkspaceTask(w, ws, ref, func(ctx context.Context) error { return ws.App.ContinueFor(ctx, ref) })
 }
 
 func (s *Server) cancel(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, _, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
 	ws.mu.Lock()
 	if ws.cancel != nil {
 		ws.cancel()
-		ws.cancel = nil
 	}
 	ws.mu.Unlock()
 	if ws.App.Conclave().Running() {
 		_ = ws.App.Conclave().Pause()
-		s.logf("conclave paused by cancel: workspace=%s", ws.Path)
+		s.journal.record(logEntry{Area: "Team", Message: "Pause requested", Workspace: ws.ID})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) mode(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
-	if !ok {
-		return
-	}
-	mode := domain.Mode(req.Mode)
-	planAlias := req.Mode == "plan"
-	if planAlias {
-		mode = domain.ModeBuild
-	}
-	if err := ws.App.SetMode(mode); err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
-	}
-	if planAlias {
-		_ = ws.App.SetPlanOnly(true)
-	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
 func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
@@ -352,7 +426,7 @@ func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) model(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, target, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
@@ -364,7 +438,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 		}
 		ref = req.Provider + "/" + req.Value
 	}
-	if err := ws.App.SetModel(ref); err != nil {
+	if err := ws.App.SetModelFor(ref, target); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -372,11 +446,11 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) effort(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, target, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.SetEffort(req.Effort); err != nil {
+	if err := ws.App.SetEffortFor(req.Effort, target); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -384,11 +458,11 @@ func (s *Server) effort(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) planOnly(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
+	ws, req, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.SetPlanOnly(req.PlanOnly); err != nil {
+	if err := ws.App.SetPlanOnlyFor(req.PlanOnly, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -396,11 +470,31 @@ func (s *Server) planOnly(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) newSession(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, req, ok := s.postWorkspace(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.NewSession(); err != nil {
+	var err error
+	if req.Mode == "conclave" && req.SessionID != "" {
+		err = ws.App.NewTeamDraft(r.Context(), req.SessionID)
+	} else if req.Mode == "" {
+		err = ws.App.NewConversation()
+	} else {
+		err = ws.App.OpenConversation(r.Context(), "", domain.Mode(req.Mode), true)
+	}
+	if err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
+	ws, req, ok := s.postWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if err := ws.App.RenameSession(r.Context(), req.SessionID, req.Title); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -412,7 +506,12 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := ws.App.OpenSession(r.Context(), req.SessionID); err != nil {
+	if err := ws.App.OpenConversation(r.Context(), req.SessionID, domain.Mode(req.Mode), false); err != nil {
+		// A stale bookmark is a normal client state, not a console-level error.
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			writeJSON(w, http.StatusOK, map[string]any{"missing": true})
+			return
+		}
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -432,13 +531,13 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) compact(w http.ResponseWriter, r *http.Request) {
-	ws, _, ok := s.postWorkspace(w, r)
+	ws, _, ref, ok := s.postChat(w, r)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	if err := ws.App.Compact(ctx); err != nil {
+	if err := ws.App.CompactFor(ctx, ref); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -451,17 +550,24 @@ func (s *Server) conclaveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
+	svc := ws.App.Conclave()
+	if req.RunID != "" && svc.Snapshot().Run.ID != req.RunID {
+		httpError(w, fmt.Errorf("team run changed; reopen the correct team session"), http.StatusConflict)
+		return
+	}
 	switch req.Action {
 	case "approve":
-		err = ws.App.Conclave().Approve(context.Background())
+		err = svc.Approve(context.Background())
 	case "pause":
-		err = ws.App.Conclave().Pause()
+		err = svc.Pause()
 	case "resume":
-		err = ws.App.Conclave().Resume(context.Background())
+		err = svc.Resume(context.Background())
 	case "cancel":
-		err = ws.App.Conclave().Cancel()
+		err = svc.Cancel()
 	case "retry_review":
-		err = ws.App.Conclave().RetryReview(context.Background())
+		err = svc.RetryReview(context.Background())
+	case "reverify":
+		err = svc.Reverify(context.Background())
 	default:
 		err = fmt.Errorf("unknown action %q", req.Action)
 	}
@@ -472,33 +578,42 @@ func (s *Server) conclaveAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statePayload(ws))
 }
 
-func (s *Server) providers(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		ws := s.get(r.URL.Query().Get("id"))
-		if ws == nil {
-			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
-			return
-		}
-		type info struct {
-			Name   string   `json:"name"`
-			Models []string `json:"models"`
-		}
-		var out []info
-		for _, p := range ws.App.Providers() {
-			out = append(out, info{Name: p, Models: ws.App.ProviderModels(p)})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"providers": out})
+func (s *Server) conclavePreview(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
+	svc := ws.App.Conclave()
+	preview := svc.Preview(r.Context())
+	if runID := strings.TrimSpace(r.URL.Query().Get("run_id")); runID != "" && preview.RunID != runID {
+		httpError(w, fmt.Errorf("team run changed; refresh the correct team session"), http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace_id": ws.ID, "preview": preview})
+}
+
+func (s *Server) conclaveApply(w http.ResponseWriter, r *http.Request) {
 	ws, req, ok := s.postWorkspace(w, r)
 	if !ok {
 		return
 	}
-	if err := ws.App.AddProvider(req.Provider, req.BaseURL, req.APIKey); err != nil {
-		httpError(w, err, http.StatusBadRequest)
+	svc := ws.App.Conclave()
+	err := svc.Apply(r.Context(), conclave.ApplyRequest{
+		RunID: req.RunID, ExpectedTargetSHA: req.ExpectedTargetSHA, ExpectedIntegrationSHA: req.ExpectedIntegrationSHA,
+		AcceptUnverified: req.AcceptUnverified,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "changed since") || strings.Contains(err.Error(), "Team run changed") {
+			status = http.StatusConflict
+		}
+		httpError(w, err, status)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
+	payload := s.statePayload(ws)
+	payload["preview"] = svc.Preview(r.Context())
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
@@ -516,20 +631,8 @@ func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
-func (s *Server) providerModel(w http.ResponseWriter, r *http.Request) {
-	ws, req, ok := s.postWorkspace(w, r)
-	if !ok {
-		return
-	}
-	if err := ws.App.EnsureModel(req.Provider, req.Value, 128000, 8192); err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, http.StatusOK, s.statePayload(ws))
-}
-
 func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
-	cfg, err := config.LoadGlobalOnly()
+	cfg, err := config.LoadGlobalRaw()
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -538,9 +641,22 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 	for name, p := range cfg.Providers {
 		models := map[string]any{}
 		for id, m := range p.Models {
-			models[id] = map[string]any{"context": m.Context, "max_output": m.MaxOutput, "tools": m.Capabilities.Tools, "reasoning": m.Capabilities.Reasoning, "effort": m.Capabilities.Effort}
+			model := map[string]any{"context": m.Context, "max_output": m.MaxOutput, "tools": m.Capabilities.Tools, "reasoning": m.Capabilities.Reasoning, "effort": m.Capabilities.Effort}
+			if m.Capabilities.Effort {
+				levels := map[string]string{}
+				for _, level := range []string{"low", "medium", "high", "ultra"} {
+					levels[level] = llm.ProviderEffort(level, m.EffortMap)
+				}
+				model["effort_levels"] = levels
+			}
+			models[id] = model
 		}
-		providers[name] = map[string]any{"name": name, "base_url": p.BaseURL, "max_parallel": p.MaxParallel, "has_key": p.APIKey != "", "masked_key": config.MaskKey(p.APIKey), "models": models}
+		expandedKey := os.ExpandEnv(p.APIKey)
+		providers[name] = map[string]any{
+			"name": name, "base_url": p.BaseURL, "auth": p.Auth, "max_parallel": p.MaxParallel,
+			"has_key": expandedKey != "", "masked_key": config.MaskKey(expandedKey),
+			"key_configured": p.APIKey != "", "has_headers": len(p.Headers) > 0, "models": models,
+		}
 	}
 	profiles := map[string]config.Profile{}
 	for name := range cfg.Profiles {
@@ -548,26 +664,82 @@ func (s *Server) configGet(w http.ResponseWriter, r *http.Request) {
 			profiles[name] = p
 		}
 	}
+	globalProfiles := make([]string, 0, len(profiles))
+	for name := range profiles {
+		globalProfiles = append(globalProfiles, name)
+	}
+	sort.Strings(globalProfiles)
+	var workspaceOverrides []string
+	originals := map[string]config.Profile{}
+	permissions := cfg.PermissionSettings()
+	if id := r.URL.Query().Get("id"); id != "" {
+		ws := s.get(id)
+		if ws == nil {
+			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+			return
+		}
+		effective, err := config.Load(ws.Path)
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		permissions = effective.PermissionSettings()
+		workspaceOverrides = config.WorkspaceProfileOverrides(ws.Path)
+		for _, name := range workspaceOverrides {
+			if original, ok := profiles[name]; ok {
+				originals[name] = original
+			}
+		}
+		profiles = map[string]config.Profile{}
+		for name := range effective.Profiles {
+			if p, err := effective.Profile(name); err == nil {
+				profiles[name] = p
+			}
+		}
+	}
+	if workspaceOverrides == nil {
+		workspaceOverrides = []string{}
+	}
+	chatgpt := llm.CurrentChatGPTStatus()
+	s.openaiMu.Lock()
+	openaiPending := s.pending
+	openaiErr := s.openaiErr
+	s.openaiMu.Unlock()
 	mcpServers := map[string]any{}
 	for name, srv := range cfg.MCP {
 		enabled := true
 		if srv.Enabled != nil {
 			enabled = *srv.Enabled
 		}
+		typ := strings.ToLower(strings.TrimSpace(srv.Type))
+		switch typ {
+		case "http", "remote", "sse":
+			typ = "http"
+		default:
+			typ = "stdio"
+		}
 		mcpServers[name] = map[string]any{
-			"name": name, "type": srv.Type, "url": srv.URL, "command": srv.Command,
+			"name": name, "type": typ, "url": srv.URL, "command": srv.Command,
 			"headers": srv.Headers, "environment": srv.Env, "enabled": enabled,
 		}
 	}
+	searchKey := os.ExpandEnv(cfg.Search.APIKey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers, "default_profile": cfg.DefaultProfile, "profiles": profiles,
-		"mcp": mcpServers,
+		"global_profiles": globalProfiles, "workspace_overrides": workspaceOverrides, "profile_originals": originals,
+		"permissions": permissions,
+		"mcp":         mcpServers,
 		"search": map[string]any{
 			"provider": cfg.Search.Provider, "base_url": cfg.Search.BaseURL,
-			"max_results": cfg.Search.MaxResults, "has_key": cfg.Search.APIKey != "",
-			"masked_key": config.MaskKey(cfg.Search.APIKey),
+			"max_results": cfg.Search.MaxResults, "has_key": searchKey != "",
+			"masked_key": config.MaskKey(searchKey), "key_configured": cfg.Search.APIKey != "",
 		},
 		"server": map[string]any{"address": cfg.Server.Address},
+		"chatgpt": map[string]any{
+			"authenticated": chatgpt.Authenticated, "email": chatgpt.Email,
+			"subject": chatgpt.Subject, "plan_usage": chatgpt.PlanUsage,
+			"expires_at": chatgpt.ExpiresAt, "pending": openaiPending, "error": openaiErr,
+		},
 	})
 }
 
@@ -598,7 +770,7 @@ func (s *Server) configServer(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": []string{"listen address changes require restarting conclave serve"}})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) configMCP(w http.ResponseWriter, r *http.Request) {
@@ -633,6 +805,14 @@ func (s *Server) configMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) configSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		if err := config.ClearGlobalSearchKey(); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.reloadResult())
+		return
+	}
 	var req struct {
 		Provider   string `json:"provider"`
 		APIKey     string `json:"api_key"`
@@ -652,9 +832,34 @@ func (s *Server) configSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.reloadResult())
 }
 
+// A workspace override may be the only reference to a global model.
+func (s *Server) checkOpenProfiles(provider, model string) error {
+	s.mu.Lock()
+	paths := make([]string, 0, len(s.workspaces))
+	for _, ws := range s.workspaces {
+		paths = append(paths, ws.Path)
+	}
+	s.mu.Unlock()
+	for _, path := range paths {
+		cfg, err := config.Load(path)
+		if err != nil {
+			return err
+		}
+		if err := cfg.CheckModelRemoval(provider, model); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(path), err)
+		}
+	}
+	return nil
+}
+
 func (s *Server) configProvider(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		if err := config.DeleteGlobalProvider(r.URL.Query().Get("name")); err != nil {
+		name := r.URL.Query().Get("name")
+		if err := s.checkOpenProfiles(name, ""); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		if err := config.DeleteGlobalProvider(name); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
 		}
@@ -665,16 +870,18 @@ func (s *Server) configProvider(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		BaseURL     string `json:"base_url"`
 		APIKey      string `json:"api_key"`
+		Auth        string `json:"auth"`
 		MaxParallel int    `json:"max_parallel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
-	if req.MaxParallel <= 0 {
-		req.MaxParallel = 8
+	if req.MaxParallel < 0 {
+		httpError(w, fmt.Errorf("concurrent requests cannot be negative"), http.StatusBadRequest)
+		return
 	}
-	if err := config.UpsertGlobalProvider(req.Name, config.Provider{BaseURL: req.BaseURL, APIKey: req.APIKey, MaxParallel: req.MaxParallel}); err != nil {
+	if err := config.UpsertGlobalProvider(req.Name, config.Provider{BaseURL: req.BaseURL, APIKey: req.APIKey, Auth: req.Auth, MaxParallel: req.MaxParallel}); err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
 	}
@@ -699,7 +906,12 @@ func (s *Server) configKey(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) configModel(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		if err := config.DeleteGlobalModel(r.URL.Query().Get("provider"), r.URL.Query().Get("model")); err != nil {
+		provider, model := r.URL.Query().Get("provider"), r.URL.Query().Get("model")
+		if err := s.checkOpenProfiles(provider, model); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		if err := config.DeleteGlobalModel(provider, model); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
 		}
@@ -734,7 +946,18 @@ func (s *Server) configModel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
-		if err := config.DeleteGlobalProfile(r.URL.Query().Get("name")); err != nil {
+		name := r.URL.Query().Get("name")
+		if wsID := r.URL.Query().Get("id"); wsID != "" {
+			ws := s.get(wsID)
+			if ws == nil {
+				httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+				return
+			}
+			if err := config.DeleteWorkspaceProfile(ws.Path, name); err != nil {
+				httpError(w, err, http.StatusBadRequest)
+				return
+			}
+		} else if err := config.DeleteGlobalProfile(name); err != nil {
 			httpError(w, err, http.StatusBadRequest)
 			return
 		}
@@ -742,11 +965,34 @@ func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name    string         `json:"name"`
-		Profile config.Profile `json:"profile"`
+		Name        string         `json:"name"`
+		Profile     config.Profile `json:"profile"`
+		WorkspaceID string         `json:"workspace_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	if req.WorkspaceID != "" {
+		ws := s.get(req.WorkspaceID)
+		if ws == nil {
+			httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+			return
+		}
+		cfg, err := config.Load(ws.Path)
+		if err != nil {
+			httpError(w, err, http.StatusInternalServerError)
+			return
+		}
+		if err := cfg.ValidateProfile(req.Name, req.Profile); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		if err := config.UpsertWorkspaceProfile(ws.Path, req.Name, req.Profile); err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.reloadResult())
 		return
 	}
 	cfg, err := config.LoadGlobalOnly()
@@ -754,17 +1000,9 @@ func (s *Server) configProfile(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	refs := []string{req.Profile.Agent.Model, req.Profile.Master.Model}
-	for _, w := range req.Profile.Workers {
-		refs = append(refs, w.Model)
-	}
-	for _, ref := range refs {
-		if ref != "" {
-			if _, err := cfg.ResolveModel(ref); err != nil {
-				httpError(w, fmt.Errorf("unknown model %q in profile", ref), http.StatusBadRequest)
-				return
-			}
-		}
+	if err := cfg.ValidateProfile(req.Name, req.Profile); err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
 	}
 	if err := config.UpsertGlobalProfile(req.Name, req.Profile); err != nil {
 		httpError(w, err, http.StatusBadRequest)
@@ -813,9 +1051,9 @@ func (s *Server) reloadAll() []string {
 		if err := ws.App.ReloadConfig(); err != nil {
 			msg := fmt.Sprintf("%s: %v", ws.Path, err)
 			warnings = append(warnings, msg)
-			s.logf("config reload failed: workspace=%s error=%v", ws.Path, err)
+			s.journal.record(logEntry{Level: "warning", Area: "Settings", Message: "Saved settings could not be applied", Workspace: ws.ID})
 		} else {
-			s.logf("config reloaded: workspace=%s", ws.Path)
+			s.journal.record(logEntry{Area: "Settings", Message: "Configuration reloaded", Workspace: ws.ID})
 		}
 	}
 	return warnings
@@ -844,7 +1082,7 @@ func (s *Server) questionsList(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
-	sets, err := ws.App.Questions().List(r.Context(), r.URL.Query().Get("status"))
+	sets, err := ws.App.Questions().ListAutonomous(r.Context(), r.URL.Query().Get("status"))
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -852,7 +1090,7 @@ func (s *Server) questionsList(w http.ResponseWriter, r *http.Request) {
 	if sets == nil {
 		sets = []questions.Set{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"questions": sets})
+	writeJSON(w, http.StatusOK, map[string]any{"questions": sets, "revision": ws.portfolio()["questions"]})
 }
 
 func (s *Server) questionsAnswer(w http.ResponseWriter, r *http.Request) {
@@ -869,6 +1107,9 @@ func (s *Server) questionsAnswer(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
+	}
+	if svc := ws.App.Conclave(); svc != nil {
+		_ = svc.Wake(r.Context())
 	}
 	writeJSON(w, http.StatusOK, set)
 }
@@ -888,21 +1129,49 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"models": models})
 		return
 	}
-	if r.URL.Query().Get("group") == "sessions" {
-		sessions, err := ws.App.Usage().BySession(r.Context())
+	var since time.Time
+	switch r.URL.Query().Get("days") {
+	case "":
+	case "1", "7", "30":
+		days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+		since = time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	default:
+		httpError(w, fmt.Errorf("unsupported usage period"), http.StatusBadRequest)
+		return
+	}
+	if r.URL.Query().Get("group") == "runs" {
+		runs, err := ws.App.Usage().ByRun(r.Context())
 		if err != nil {
 			httpError(w, err, http.StatusInternalServerError)
 			return
 		}
-		list, _ := ws.App.Sessions(r.Context())
-		titles := map[string]string{}
-		for _, item := range list {
-			titles[item.ID] = item.Title
+		selected := make([]usage.RunAgg, 0, len(runs))
+		for _, run := range runs {
+			if !run.StartedAt.Before(since) {
+				selected = append(selected, run)
+			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles})
+		titles, _ := ws.App.SessionTitles(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"runs": selected, "titles": titles, "revision": ws.portfolio()["usage"]})
 		return
 	}
-	models, err := ws.App.Usage().ByModel(r.Context())
+	if r.URL.Query().Get("group") == "sessions" {
+		sessions, err := ws.App.Usage().BySessionSince(r.Context(), since)
+		if err != nil {
+			httpError(w, err, http.StatusInternalServerError)
+			return
+		}
+		if sessions == nil {
+			sessions = []usage.SessionAgg{}
+		}
+		titles, _ := ws.App.SessionTitles(r.Context())
+		if titles == nil {
+			titles = map[string]string{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "titles": titles, "revision": ws.portfolio()["usage"]})
+		return
+	}
+	models, err := ws.App.Usage().ByModelSince(r.Context(), since)
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -910,7 +1179,24 @@ func (s *Server) usageView(w http.ResponseWriter, r *http.Request) {
 	if models == nil {
 		models = []usage.ModelAgg{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	writeJSON(w, http.StatusOK, map[string]any{"models": models, "revision": ws.portfolio()["usage"]})
+}
+
+func (s *Server) usageExport(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	data, err := ws.App.Usage().ExportJSON(r.Context())
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="conclave-metrics.json"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) board(w http.ResponseWriter, r *http.Request) {
@@ -927,7 +1213,50 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project": ws.App.Tracker().Project(), "tasks": tasks, "queue": ws.App.Queue().Status()})
+	runs, err := ws.App.BoardRuns(r.Context())
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project": ws.App.Tracker().Project(), "project_binding": ws.App.Tracker().Binding(),
+		"tasks": summarizeBoardTasks(tasks), "queue": ws.App.Queue().Status(), "team_runs": runs,
+		"revision": ws.portfolio()["board"],
+	})
+}
+
+func (s *Server) bindProject(w http.ResponseWriter, r *http.Request) {
+	ws, req, ok := s.postWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if err := ws.App.BindProject(r.Context(), req.ProjectID, req.NewProject); err != nil {
+		httpError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.statePayload(ws))
+}
+
+func (s *Server) boardRun(w http.ResponseWriter, r *http.Request) {
+	ws := s.get(r.URL.Query().Get("id"))
+	if ws == nil {
+		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
+		return
+	}
+	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if runID == "" {
+		httpError(w, fmt.Errorf("run_id is required"), http.StatusBadRequest)
+		return
+	}
+	run, err := ws.App.Run(r.Context(), runID)
+	if err != nil {
+		httpError(w, fmt.Errorf("run %s not found", runID), http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws.ID,
+		"run":          domain.SummarizeRun(run),
+	})
 }
 
 func (s *Server) boardTask(w http.ResponseWriter, r *http.Request) {
@@ -953,12 +1282,29 @@ func (s *Server) boardTask(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if req.TaskID == "" {
 		task, err = ws.App.Tracker().Create(r.Context(), in, "user")
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
 	} else {
+		if req.Revision == 0 {
+			httpError(w, fmt.Errorf("revision is required to update a task"), http.StatusBadRequest)
+			return
+		}
+		current, getErr := ws.App.Tracker().Get(r.Context(), req.TaskID)
+		if getErr != nil {
+			httpError(w, getErr, http.StatusNotFound)
+			return
+		}
+		if current.Revision != req.Revision {
+			httpError(w, tracker.ErrConflict, http.StatusConflict)
+			return
+		}
 		task, err = ws.App.Tracker().Update(r.Context(), req.TaskID, in, "user")
-	}
-	if err != nil {
-		httpError(w, err, http.StatusBadRequest)
-		return
+		if err != nil {
+			httpError(w, err, http.StatusBadRequest)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, task)
 }
@@ -968,7 +1314,11 @@ func (s *Server) boardTransition(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	task, err := ws.App.Tracker().Transition(r.Context(), req.TaskID, tracker.TaskStatus(req.Status), "user")
+	task, err := ws.App.Tracker().TransitionAt(r.Context(), req.TaskID, req.Revision, tracker.TaskStatus(req.Status), "user", req.Reason)
+	if err == tracker.ErrConflict {
+		httpError(w, err, http.StatusConflict)
+		return
+	}
 	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
 		return
@@ -1000,17 +1350,51 @@ func (s *Server) boardTaskDetail(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err, http.StatusNotFound)
 		return
 	}
-	comments, _ := ws.App.Tracker().Comments(r.Context(), task.ID)
-	events, _ := ws.App.Tracker().Events(r.Context(), task.ID)
-	attempts, _ := ws.App.Tracker().Attempts(r.Context(), task.ID)
-	results, _ := ws.App.Tracker().Results(r.Context(), task.ID)
+	comments, err := ws.App.Tracker().Comments(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	events, err := ws.App.Tracker().Events(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	attempts, err := ws.App.Tracker().Attempts(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	results, err := ws.App.Tracker().Results(r.Context(), task.ID)
+	if err != nil {
+		httpError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if comments == nil {
+		comments = []tracker.Comment{}
+	}
+	if events == nil {
+		events = []tracker.Event{}
+	}
 	if attempts == nil {
 		attempts = []tracker.Attempt{}
 	}
 	if results == nil {
 		results = []tracker.Result{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"task": task, "comments": comments, "events": events, "attempts": attempts, "results": results})
+	activeBlockers := []tracker.Blocker{}
+	blockerHistory := []tracker.Blocker{}
+	for _, blocker := range task.Blockers {
+		if blocker.ResolvedAt == nil {
+			activeBlockers = append(activeBlockers, blocker)
+		} else {
+			blockerHistory = append(blockerHistory, blocker)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"task": task, "active_blockers": activeBlockers, "blocker_history": blockerHistory,
+		"comments": comments, "events": events, "attempts": attempts, "results": results,
+	})
 }
 
 func (s *Server) boardTaskLogs(w http.ResponseWriter, r *http.Request) {
@@ -1019,7 +1403,12 @@ func (s *Server) boardTaskLogs(w http.ResponseWriter, r *http.Request) {
 		httpError(w, fmt.Errorf("workspace not found"), http.StatusNotFound)
 		return
 	}
-	logs, err := ws.App.Tracker().Logs(r.Context(), r.URL.Query().Get("task"), r.URL.Query().Get("attempt"))
+	taskID := strings.TrimSpace(r.URL.Query().Get("task"))
+	if taskID == "" {
+		httpError(w, fmt.Errorf("task is required"), http.StatusBadRequest)
+		return
+	}
+	logs, err := ws.App.Tracker().Logs(r.Context(), taskID, r.URL.Query().Get("attempt"))
 	if err != nil {
 		httpError(w, err, http.StatusInternalServerError)
 		return
@@ -1049,6 +1438,9 @@ func (s *Server) boardQueue(w http.ResponseWriter, r *http.Request) {
 		}
 	case "pause":
 		ws.App.PauseQueue()
+	default:
+		httpError(w, fmt.Errorf("unknown queue action %q", req.Action), http.StatusBadRequest)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"queue": ws.App.Queue().Status()})
 }
@@ -1114,10 +1506,7 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path, _ = os.UserHomeDir()
 	}
-	if strings.HasPrefix(path, "~/") {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, strings.TrimPrefix(path, "~/"))
-	}
+	path = expandHome(path)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		httpError(w, err, http.StatusBadRequest)
@@ -1156,12 +1545,18 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 	if ws == nil {
+		for _, rec := range s.registry.list() {
+			if workspaceID(rec.Path) == ident {
+				ident = rec.Path
+				break
+			}
+		}
 		s.registry.remove(ident)
-		s.logf("workspace forgotten: %s", ident)
+		s.journal.record(logEntry{Area: "Workspace", Message: "Workspace removed from recent projects", Workspace: workspaceID(ident)})
 		writeJSON(w, http.StatusOK, map[string]any{"forgotten": true})
 		return
 	}
-	if ws.App.State().Busy || ws.App.Queue().Running() || ws.App.Conclave().Running() {
+	if s.workspaceActive(ws) {
 		httpError(w, fmt.Errorf("workspace is active; stop agents and queue before forgetting it"), http.StatusConflict)
 		return
 	}
@@ -1170,7 +1565,7 @@ func (s *Server) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	_ = ws.App.Close()
 	s.registry.remove(ws.Path)
-	s.logf("workspace forgotten: %s", ws.Path)
+	s.journal.record(logEntry{Area: "Workspace", Message: "Workspace removed from recent projects", Workspace: ws.ID})
 	writeJSON(w, http.StatusOK, map[string]any{"forgotten": true})
 }
 
@@ -1185,6 +1580,10 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(records))
 	for _, rec := range records {
 		item := map[string]any{"path": rec.Path, "name": rec.Name, "key": rec.Key, "last_opened": rec.LastOpened, "exists": rec.Exists, "active": false, "state": "idle", "running_agents": 0, "open_tasks": 0, "pending_questions": 0}
+		item["id"] = workspaceID(rec.Path)
+		item["slug"] = rec.Slug
+		item["can_trash"] = s.trash != nil
+		item["folder_protection"] = folderProtection(rec.Path)
 		if ws := byPath[rec.Path]; ws != nil {
 			st := ws.App.State()
 			open, _ := ws.App.Tracker().CountOpen(context.Background())
@@ -1197,11 +1596,7 @@ func (s *Server) workspacesList(w http.ResponseWriter, r *http.Request) {
 			} else if q > 0 {
 				state = "waiting"
 			}
-			agents := queue.Active
-			if st.Busy && agents == 0 {
-				agents = 1
-			}
-			item["id"] = ws.ID
+			agents := len(s.liveAgents(ws))
 			item["active"], item["state"], item["running_agents"], item["open_tasks"], item["pending_questions"] = active, state, agents, open, q
 		}
 		out = append(out, item)
@@ -1230,13 +1625,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) logsHandler(w http.ResponseWriter, r *http.Request) {
-	s.logMu.Lock()
-	out := append([]string(nil), s.logs...)
-	s.logMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"logs": out})
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -1246,6 +1634,14 @@ func httpError(w http.ResponseWriter, err error, status int) {
 	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 func execCommand(name string, args ...string) error { return exec.Command(name, args...).Run() }
+
+func expandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path[1:], "/"), `\`))
+	}
+	return path
+}
 
 func spaHandler() http.Handler {
 	sub, err := fs.Sub(embedded, "dist")

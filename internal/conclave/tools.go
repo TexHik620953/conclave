@@ -32,18 +32,20 @@ func (t submitPlanTool) Spec() llm.Tool {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"id":          map[string]any{"type": "string"},
-							"title":       map[string]any{"type": "string"},
-							"spec":        map[string]any{"type": "string"},
-							"complexity":  map[string]any{"type": "integer", "minimum": 1, "maximum": 5},
-							"priority":    map[string]any{"type": "integer", "minimum": 1, "maximum": 5},
-							"acceptance":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"depends_on":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"write_scope": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"worker":      map[string]any{"type": "string", "description": "Worker profile ID"},
-							"kind":        map[string]any{"type": "string", "enum": []string{"work", "research", "epic"}},
+							"id":               map[string]any{"type": "string", "description": "Unique task ID within this plan"},
+							"title":            map[string]any{"type": "string"},
+							"spec":             map[string]any{"type": "string", "description": "Self-contained task spec with exact files, APIs and existing types to reuse"},
+							"complexity":       map[string]any{"type": "integer", "minimum": 1, "maximum": 5},
+							"priority":         map[string]any{"type": "integer", "minimum": 1, "maximum": 5},
+							"acceptance":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"depends_on":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"write_scope":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Files/directories this task may modify; use [] for read-only tasks"},
+							"worker":           map[string]any{"type": "string", "description": "Worker profile ID"},
+							"kind":             map[string]any{"type": "string", "enum": []string{"work", "research", "epic"}},
+							"replaces_task_id": map[string]any{"type": "string", "description": "Failed task in this run that this task replaces; required to cancel a failed requirement"},
+							"verification":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Trusted check references: check:<index> or an exact configured verification command. Other notes are manual evidence only."},
 						},
-						"required": []string{"id", "title", "spec", "worker"},
+						"required": []string{"id", "title", "spec", "worker", "write_scope"},
 					},
 				},
 			},
@@ -59,7 +61,7 @@ func (t submitPlanTool) Run(ctx context.Context, env tools.Env, args json.RawMes
 	if err := t.svc.submitPlan(ctx, plan); err != nil {
 		return "", err
 	}
-	return "Plan accepted and waiting for user approval.", nil
+	return "Plan accepted and waiting for user approval. STOP now: do not call any more tools and do not submit another plan. Reply with a short summary for the user.", nil
 }
 
 type finishRunTool struct {
@@ -88,10 +90,10 @@ func (t finishRunTool) Run(ctx context.Context, env tools.Env, args json.RawMess
 		return "", err
 	}
 	if err := t.svc.canFinish(); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w. Do not call finish_run again now: end your turn and wait for pending or blocked tasks to finish", err)
 	}
 	t.svc.finish(in.Summary)
-	return "Run marked complete.", nil
+	return "Run marked complete. STOP now: do not call any more tools.", nil
 }
 
 func sanitize(s string) string {

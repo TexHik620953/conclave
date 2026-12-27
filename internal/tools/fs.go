@@ -3,6 +3,8 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +34,7 @@ type readFile struct{}
 
 func (readFile) Name() string { return "read_file" }
 func (readFile) Spec() llm.Tool {
-	return llm.Tool{Name: "read_file", Description: "Read a text file. Prefer reading targeted ranges for large files.",
+	return llm.Tool{Name: "read_file", Description: "Read a text file. Each line starts with a line number and tab that are not part of the file. Prefer targeted ranges for large files.",
 		Parameters: schema(map[string]any{
 			"path":   prop("string", "File path, relative to the workspace"),
 			"offset": prop("integer", "1-based line to start from"),
@@ -60,17 +62,18 @@ func (readFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	if !utf8ish(text) {
 		return "", fmt.Errorf("file %s looks binary", in.Path)
 	}
+	version := fileVersion(text)
 	lines := strings.Split(text, "\n")
 	start := in.Offset
 	if start < 1 {
 		start = 1
 	}
 	if start > len(lines) {
-		return "", nil
+		return fmt.Sprintf("version: %s\n", version), nil
 	}
 	limit := in.Limit
 	if limit <= 0 || limit > 400 {
-		limit = 400
+		limit = 300
 	}
 	end := start - 1 + limit
 	if end > len(lines) {
@@ -80,7 +83,10 @@ func (readFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	for i := start - 1; i < end; i++ {
 		fmt.Fprintf(&bld, "%6d\t%s\n", i+1, lines[i])
 	}
-	return clip(bld.String(), 80_000), nil
+	if end < len(lines) {
+		fmt.Fprintf(&bld, "\n...[lines %d-%d of %d; use offset=%d to continue]", start, end, len(lines), end+1)
+	}
+	return fmt.Sprintf("version: %s\n%s", version, clip(bld.String(), 48_000)), nil
 }
 
 func utf8ish(s string) bool {
@@ -112,6 +118,9 @@ func (writeFile) Run(ctx context.Context, env Env, args json.RawMessage) (string
 	if err != nil {
 		return "", err
 	}
+	if err := checkWriteScope(env, p); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
@@ -123,14 +132,80 @@ func (writeFile) Run(ctx context.Context, env Env, args json.RawMessage) (string
 
 type editFile struct{}
 
+// EditMismatchError reports an exact-edit failure with the current file
+// version and a small, safe diagnostic hint. It never fuzzy-writes the file.
+type EditMismatchError struct {
+	Path    string
+	Version string
+	Line    int
+	Message string
+}
+
+func (e *EditMismatchError) Error() string { return e.Message }
+
+func fileVersion(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+func editMismatchError(path, content, old, prefix string) *EditMismatchError {
+	version := fileVersion(content)
+	lines := strings.Split(content, "\n")
+	hintLine := 0
+	for _, raw := range strings.Split(old, "\n") {
+		needle := strings.TrimSpace(raw)
+		if len(needle) < 3 {
+			continue
+		}
+		if len(needle) > 80 {
+			needle = needle[:80]
+		}
+		if idx := strings.Index(content, needle); idx >= 0 {
+			hintLine = strings.Count(content[:idx], "\n") + 1
+			break
+		}
+		if idx := strings.Index(strings.ToLower(content), strings.ToLower(needle)); idx >= 0 {
+			hintLine = strings.Count(content[:idx], "\n") + 1
+			break
+		}
+	}
+	hint := "no similar text found; call read_file to inspect the current file content"
+	if hintLine > 0 {
+		start := hintLine - 3
+		if start < 1 {
+			start = 1
+		}
+		end := hintLine + 3
+		if end > len(lines) {
+			end = len(lines)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "near line %d (read_file offset=%d):", hintLine, start)
+		for i := start - 1; i < end; i++ {
+			line := lines[i]
+			if len(line) > 120 {
+				line = line[:120] + "..."
+			}
+			fmt.Fprintf(&b, "\n%5d\t%s", i+1, line)
+		}
+		hint = b.String()
+	}
+	if prefix == "" {
+		prefix = "old_string not found"
+	}
+	msg := fmt.Sprintf("%s in %s (version %s). %s. Exact editing only: do not guess or fuzzy-write; use read_file for the hinted range or write_file to replace the whole file.", prefix, path, version, hint)
+	return &EditMismatchError{Path: path, Version: version, Line: hintLine, Message: msg}
+}
+
 func (editFile) Name() string { return "edit_file" }
 func (editFile) Spec() llm.Tool {
-	return llm.Tool{Name: "edit_file", Description: "Replace an exact text block in a file. old_string must occur exactly once unless replace_all is true.",
+	return llm.Tool{Name: "edit_file", Description: "Replace an exact text block in a file. old_string must occur exactly once unless replace_all is true. Optional version must match the current file version.",
 		Parameters: schema(map[string]any{
 			"path":        prop("string", "File path, relative to the workspace"),
 			"old_string":  prop("string", "Exact text to replace"),
 			"new_string":  prop("string", "Replacement text"),
 			"replace_all": prop("boolean", "Replace every occurrence"),
+			"version":     prop("string", "Optional version returned by read_file or edit_file"),
 		}, "path", "old_string", "new_string")}
 }
 func (editFile) Run(ctx context.Context, env Env, args json.RawMessage) (string, error) {
@@ -142,6 +217,7 @@ func (editFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 		Old        string `json:"old_string"`
 		New        string `json:"new_string"`
 		ReplaceAll bool   `json:"replace_all"`
+		Version    string `json:"version"`
 	}
 	if err := input(args, &in); err != nil {
 		return "", err
@@ -153,23 +229,30 @@ func (editFile) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	if err != nil {
 		return "", err
 	}
+	if err := checkWriteScope(env, p); err != nil {
+		return "", err
+	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		return "", err
 	}
 	s := string(b)
+	version := fileVersion(s)
+	if strings.TrimSpace(in.Version) != "" && strings.TrimSpace(in.Version) != version {
+		return "", editMismatchError(in.Path, s, in.Old, fmt.Sprintf("file version mismatch: expected %s, current", strings.TrimSpace(in.Version)))
+	}
 	count := strings.Count(s, in.Old)
 	if count == 0 {
-		return "", errors.New("old_string not found")
+		return "", editMismatchError(in.Path, s, in.Old, "")
 	}
 	if count > 1 && !in.ReplaceAll {
-		return "", fmt.Errorf("old_string occurs %d times; provide more context or set replace_all", count)
+		return "", editMismatchError(in.Path, s, in.Old, fmt.Sprintf("old_string occurs %d times; provide more context or set replace_all", count))
 	}
 	next := strings.ReplaceAll(s, in.Old, in.New)
 	if err := os.WriteFile(p, []byte(next), 0o644); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("edited %s (%d replacement(s))", in.Path, count), nil
+	return fmt.Sprintf("edited %s (%d replacement(s), version %s)", in.Path, count, fileVersion(next)), nil
 }
 
 type listDir struct{}
@@ -343,7 +426,7 @@ func (grepTool) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 			if re.MatchString(line) {
 				fmt.Fprintf(&b, "%s:%d:%s\n", filepath.ToSlash(rel), i+1, clip(line, 300))
 				matches++
-				if matches >= 400 {
+				if matches >= 200 {
 					return filepath.SkipAll
 				}
 			}
@@ -356,7 +439,7 @@ func (grepTool) Run(ctx context.Context, env Env, args json.RawMessage) (string,
 	if b.Len() == 0 {
 		return "no matches", nil
 	}
-	return clip(b.String(), 60_000), nil
+	return clip(b.String(), 32_000), nil
 }
 
 var _ = bytes.MinRead

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/texhik/conclave/internal/domain"
@@ -18,6 +19,8 @@ type Store struct {
 	db     *sql.DB
 	dbPath string
 }
+
+var ErrSessionNotFound = errors.New("session not found")
 
 type SessionSummary struct {
 	ID        string
@@ -33,6 +36,11 @@ func DefaultPath() string {
 	}
 	if x := os.Getenv("XDG_DATA_HOME"); x != "" {
 		return filepath.Join(x, "conclave", "conclave.db")
+	}
+	if runtime.GOOS == "windows" {
+		if dir, err := os.UserCacheDir(); err == nil {
+			return filepath.Join(dir, "conclave", "conclave.db")
+		}
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "share", "conclave", "conclave.db")
@@ -76,6 +84,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+-- Keep the history query covered: refreshing a workspace should not read
+-- and parse the full transcript of each of the most recent 100 sessions.
+CREATE INDEX IF NOT EXISTS sessions_history ON sessions(
+  updated_at DESC,id,title,mode,model,
+  coalesce(json_array_length(CAST(data AS TEXT),'$.messages'),0),
+  coalesce(json_array_length(CAST(data AS TEXT),'$.conclave_messages'),0)
+);
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -98,12 +113,24 @@ CREATE TABLE IF NOT EXISTS events (
 }
 
 func (s *Store) SaveSession(ctx context.Context, sess *domain.Session) error {
-	sess.UpdatedAt = time.Now()
+	return saveSession(ctx, s.db, sess)
+}
+
+func (s *Store) SaveSessionTx(ctx context.Context, tx *sql.Tx, sess *domain.Session) error {
+	return saveSession(ctx, tx, sess)
+}
+
+func saveSession(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sess *domain.Session) error {
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = time.Now()
+	}
 	data, err := json.Marshal(sess)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 INSERT INTO sessions(id,title,cwd,mode,model,effort,data,created_at,updated_at)
 VALUES(?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET title=excluded.title,cwd=excluded.cwd,mode=excluded.mode,
@@ -117,7 +144,7 @@ func (s *Store) LoadSession(ctx context.Context, id string) (*domain.Session, er
 	var data []byte
 	err := s.db.QueryRowContext(ctx, `SELECT data FROM sessions WHERE id=?`, id).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("session %s not found", id)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 	if err != nil {
 		return nil, err
@@ -165,11 +192,26 @@ func (s *Store) LatestSession(ctx context.Context, cwd string) (*domain.Session,
 	return &sess, nil
 }
 
+func (s *Store) LatestConversationID(ctx context.Context, cwd string, mode domain.Mode) (string, error) {
+	field := "$.messages"
+	if mode == domain.ModeConclave {
+		field = "$.conclave_messages"
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM sessions WHERE cwd=? AND
+		json_array_length(CAST(data AS TEXT),?)>0 ORDER BY updated_at DESC LIMIT 1`, cwd, field).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title,mode,model,updated_at
+		FROM sessions INDEXED BY sessions_history ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +228,55 @@ func (s *Store) ListSessions(ctx context.Context, limit int) ([]SessionSummary, 
 		out = append(out, x)
 	}
 	return out, rows.Err()
+}
+
+// SessionTitles returns every stored session title, including old sessions
+// outside the recent history window.
+func (s *Store) SessionTitles(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title FROM sessions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return nil, err
+		}
+		out[id] = title
+	}
+	return out, rows.Err()
+}
+
+type RunSummary struct {
+	ID        string          `json:"id"`
+	SessionID string          `json:"session_id"`
+	Phase     domain.RunPhase `json:"phase"`
+	Title     string          `json:"title"`
+}
+
+// BoardRuns lists the current actionable run for each saved conversation.
+func (s *Store) BoardRuns(ctx context.Context) ([]RunSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.session_id,r.phase,s.title
+		FROM runs r JOIN sessions s ON s.id=r.session_id
+		WHERE r.phase IN (?,?,?,?,?) AND r.id=(SELECT id FROM runs
+		WHERE session_id=r.session_id ORDER BY updated_at DESC, rowid DESC LIMIT 1)
+		ORDER BY r.updated_at DESC, r.rowid DESC`,
+		domain.RunApproval, domain.RunPaused, domain.RunFailed, domain.RunRunning, domain.RunReviewing)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []RunSummary
+	for rows.Next() {
+		var run RunSummary
+		if err := rows.Scan(&run.ID, &run.SessionID, &run.Phase, &run.Title); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
 }
 
 func (s *Store) SaveRun(ctx context.Context, run *domain.Run) error {
@@ -219,7 +310,7 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string, limit int) ([]*d
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT ?`, sessionID, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC, rowid DESC LIMIT ?`, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +332,7 @@ func (s *Store) ListRuns(ctx context.Context, sessionID string, limit int) ([]*d
 
 func (s *Store) LatestRun(ctx context.Context, sessionID string) (*domain.Run, error) {
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC LIMIT 1`, sessionID).Scan(&data)
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM runs WHERE session_id=? ORDER BY updated_at DESC, rowid DESC LIMIT 1`, sessionID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -263,44 +354,6 @@ func (s *Store) AppendEvent(ctx context.Context, ev domain.Event) error {
 	_, err = s.db.ExecContext(ctx, `INSERT INTO events(session_id,run_id,type,data,created_at) VALUES(?,?,?,?,?)`,
 		ev.SessionID, ev.RunID, ev.Type, data, ev.Time.Format(time.RFC3339Nano))
 	return err
-}
-
-// ImportLegacy copies sessions for cwd from the old global database into this
-// workspace database. It is a no-op when there is no legacy database.
-func (s *Store) ImportLegacy(ctx context.Context, cwd string) (int, error) {
-	legacyPath := DefaultPath()
-	if filepath.Clean(legacyPath) == filepath.Clean(s.path()) {
-		return 0, nil
-	}
-	if _, err := os.Stat(legacyPath); err != nil {
-		return 0, nil
-	}
-	db, err := sql.Open("sqlite", legacyPath+"?_pragma=busy_timeout(2000)")
-	if err != nil {
-		return 0, err
-	}
-	defer db.Close()
-	rows, err := db.QueryContext(ctx, `SELECT data FROM sessions WHERE cwd=? ORDER BY updated_at`, cwd)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	n := 0
-	for rows.Next() {
-		var data []byte
-		if err := rows.Scan(&data); err != nil {
-			return n, err
-		}
-		var sess domain.Session
-		if err := json.Unmarshal(data, &sess); err != nil {
-			continue
-		}
-		if err := s.SaveSession(ctx, &sess); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, rows.Err()
 }
 
 func (s *Store) path() string { return s.dbPath }

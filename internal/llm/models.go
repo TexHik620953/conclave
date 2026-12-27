@@ -28,8 +28,16 @@ func ListModels(ctx context.Context, p config.Provider) ([]RemoteModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	token := p.APIKey
+	authMode := strings.EqualFold(strings.TrimSpace(p.Auth), "chatgpt")
+	if authMode {
+		token, err = ChatGPTAccessToken(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	for k, v := range p.Headers {
 		req.Header.Set(k, v)
@@ -51,6 +59,15 @@ func ListModels(ctx context.Context, p config.Provider) ([]RemoteModel, error) {
 				MaxCompletionTokens int `json:"max_completion_tokens"`
 			} `json:"top_provider"`
 		} `json:"data"`
+		Models []struct {
+			ID              string `json:"id"`
+			Slug            string `json:"slug"`
+			DisplayName     string `json:"display_name"`
+			ContextLength   int    `json:"context_length"`
+			ContextWindow   int    `json:"context_window"`
+			MaxOutput       int    `json:"max_output"`
+			MaxOutputTokens int    `json:"max_output_tokens"`
+		} `json:"models"`
 	}
 	b, err := io.ReadAll(io.LimitReader(sink.Body, 8*1024*1024))
 	if err != nil {
@@ -78,20 +95,41 @@ func ListModels(ctx context.Context, p config.Provider) ([]RemoteModel, error) {
 	}
 	var out []RemoteModel
 	seen := map[string]bool{}
-	for _, m := range payload.Data {
-		if m.ID == "" || seen[m.ID] {
-			continue
+	defaultCtx, defaultOut := 128000, 8192
+	if authMode {
+		defaultCtx, defaultOut = 1050000, 131072
+	}
+	add := func(id string, ctxLen, maxOut int) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
 		}
-		seen[m.ID] = true
-		ctxLen := m.ContextLength
+		seen[id] = true
 		if ctxLen <= 0 {
-			ctxLen = 128000
+			ctxLen = defaultCtx
 		}
-		maxOut := m.TopProvider.MaxCompletionTokens
 		if maxOut <= 0 {
-			maxOut = 8192
+			maxOut = defaultOut
 		}
-		out = append(out, RemoteModel{ID: m.ID, Context: ctxLen, MaxOutput: maxOut})
+		out = append(out, RemoteModel{ID: id, Context: ctxLen, MaxOutput: maxOut})
+	}
+	for _, m := range payload.Data {
+		add(m.ID, m.ContextLength, m.TopProvider.MaxCompletionTokens)
+	}
+	for _, m := range payload.Models {
+		id := m.Slug
+		if id == "" {
+			id = m.ID
+		}
+		ctxLen := m.ContextWindow
+		if ctxLen <= 0 {
+			ctxLen = m.ContextLength
+		}
+		maxOut := m.MaxOutputTokens
+		if maxOut <= 0 {
+			maxOut = m.MaxOutput
+		}
+		add(id, ctxLen, maxOut)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("provider returned no models")

@@ -31,6 +31,7 @@ the same application layer.
 | `internal/jobs` | Background shell jobs |
 | `internal/llm` | OpenAI-compatible streaming transport and retries |
 | `internal/mcp` | MCP server connections and tool adaptation |
+| `internal/proc` | Shell lookup, process groups and tree kill |
 | `internal/prompt` | System, master, worker and reviewer prompts |
 | `internal/questions` | Question sets, answers, task blockers |
 | `internal/store` | SQLite schema, sessions, runs, cleanup |
@@ -68,6 +69,12 @@ A workspace is a directory registered in the global workspace registry.
   board/            isolated worker worktrees and checkpoints
 ```
 
+`conclave.db` also stores `usage_records` (per-request provider/model/effort,
+step, request, timings, tokens and outcome) and `metric_spans` (tool,
+checkpoint, attempt and phase/queue intervals). Spans never contain prompts,
+tool arguments, API keys or file contents. Run reports merge these with run/task
+rows to show calendar time, worker sum, active union and unclassified time.
+
 One workspace has:
 
 - one board;
@@ -80,8 +87,15 @@ The active session can be changed only while no build/Conclave agent is running.
 Multiple browser tabs share the same server-side workspace state.
 
 The global registry lives under the user config/data directory and is separate
-from the workspace files. **Forget** removes a registry entry; it never deletes
-`.conclave/`.
+from the workspace files. **Remove from list** (legacy name **Forget**) removes a
+registry entry; it never deletes the project files or `.conclave/`.
+
+The tracker stores a stable local project ID plus histories of workspace paths
+and normalized Git origins. A known path or origin links automatically; an
+unmatched workspace opens a pending binding with candidates and requires an
+explicit confirmation before tasks or queues can be used. Persisted checkpoint,
+commit-intent and run/worktree paths are scoped to the current workspace before
+resume or recovery.
 
 ## Sessions
 
@@ -155,19 +169,21 @@ Workers cannot create tasks directly. They can call `suggest_task`, which record
 a structured suggestion on the current task. The master sees those suggestions
 during review and decides whether to create follow-up tasks.
 
-Master review calls:
+Coordinator review calls:
 
-- `approve_result` for accepted work;
-- `reject_result` with feedback to return a task to Ready;
-- `create_task` only when the master decides follow-up work is needed;
-- `finish_run` only after all review tasks are decided.
+- `review_results` once with approve/reject decisions for every Review task
+  (rejections return the task to Ready with feedback);
+- `submit_plan` only when the coordinator decides a follow-up pool is needed;
+- `finish_run` only after all review tasks are decided and acceptance criteria
+  are met.
 
-When a new task pool is submitted, previous Review tasks are approved and moved
-to Done before only the new pending tasks are dispatched. This prevents completed
-tasks from being reopened in the next iteration.
+A new task pool does not implicitly approve previously unreviewed tasks; every
+version still needs an explicit decision. Completed independent branches can be
+reviewed early while unrelated workers continue, then merged sequentially with
+dependent task bases refreshed. `create_task` is only for out-of-scope backlog
+ideas, not for fixing current run tasks.
 
-Legacy decomposition implementation remains in the codebase for reference, but
-it is not registered as a worker tool. Child tasks:
+Child tasks:
 
 - inherit parent component, labels, epic, requirements, constraints,
   verification and out-of-scope fields;

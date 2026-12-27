@@ -1,101 +1,229 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ChevronLeft, ChevronRight, FileCheck, Info, Kanban, List, Pause, Play, Plus, Search, SearchX, SquareTerminal, TriangleAlert, UserRound, Users, X } from '@lucide/vue'
 import { api } from '../api'
-import hljs from 'highlight.js'
-import DOMPurify from 'dompurify'
-import { store, toast, refreshBoard, refreshState, conclaveAction } from '../store'
+import { store, toast, refreshBoard, refreshState, conclaveAction, openSession, readSignal } from '../store'
+import { useTaskLogs } from '../useTaskLogs'
+import { useBoardDrag } from '../composables/useBoardDrag'
+import { attemptLabel, canDrop, statusLabel } from '../boardFormat'
+import BoardTaskMenu from './BoardTaskMenu.vue'
+import AppSelect from './AppSelect.vue'
+import AppDialog from './AppDialog.vue'
+import BoardTaskFormDialog from './BoardTaskFormDialog.vue'
+import BoardDeleteTaskDialog from './BoardDeleteTaskDialog.vue'
+import BoardTaskDetailDialog from './BoardTaskDetailDialog.vue'
 
 const columns = [
-  ['backlog', 'Backlog'],
-  ['ready', 'Ready'],
-  ['in_progress', 'In Progress'],
-  ['needs_planning', 'Needs Planning'],
-  ['review', 'Review'],
-  ['blocked', 'Blocked'],
-  ['done', 'Done'],
+  ['backlog', 'Backlog', 'Manually created work; the AI queue does not claim it.'],
+  ['ready', 'Ready', 'Available for the AI queue.'],
+  ['in_progress', 'In Progress', 'Claimed by a worker or running in a git worktree.'],
+  ['needs_planning', 'Needs Planning', 'Split into child tasks or waiting for planning.'],
+  ['review', 'Review', 'Finished by a worker and waiting for review.'],
+  ['blocked', 'Blocked', 'Waiting for a dependency, question or decision.'],
+  ['done', 'Done', 'Accepted work.'],
 ]
+const cancelledColumn = ['cancelled', 'Cancelled', 'Cancelled or superseded work, kept for history.']
+const filterColumns = {
+  active: columns.filter(([key]) => key !== 'done'),
+  attention: columns.filter(([key]) => ['backlog', 'needs_planning', 'review', 'blocked'].includes(key)),
+  done: columns.filter(([key]) => key === 'done'),
+  cancelled: [cancelledColumn],
+}
 const search = ref('')
-const infoHover = ref(false)
+const searchQuery = computed(() => search.value.trim())
+const searchActive = computed(() => !!searchQuery.value)
+function clearSearch() { search.value = '' }
+const lanes = ref(null)
+const canScrollLeft = ref(false)
+const canScrollRight = ref(false)
+function measureLanes() {
+  const el = lanes.value
+  if (!el) return
+  canScrollLeft.value = el.scrollLeft > 1
+  canScrollRight.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+}
+const laneObserver = new ResizeObserver(measureLanes)
+watch(lanes, (el, previous) => {
+  if (previous) laneObserver.unobserve(previous)
+  if (el) { laneObserver.observe(el); measureLanes() }
+})
+function onDocumentPointerDown(event) {
+  if (detailMoreOpen.value && !event.target.closest?.('.task-more')) detailMoreOpen.value = false
+  if (!infoPinned.value) return
+  if (event.target.closest?.('.status-help') || event.target.closest?.('.info-btn')) return
+  infoPinned.value = false
+}
+onMounted(() => {
+  window.addEventListener('resize', measureLanes)
+  document.addEventListener('keydown', onEscape)
+  document.addEventListener('pointerdown', onDocumentPointerDown)
+  document.addEventListener('visibilitychange', onLogVisibility)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', measureLanes)
+  document.removeEventListener('keydown', onEscape)
+  document.removeEventListener('pointerdown', onDocumentPointerDown)
+  document.removeEventListener('visibilitychange', onLogVisibility)
+  laneObserver.disconnect()
+})
+function shiftLanes(direction) {
+  const el = lanes.value
+  if (!el || el.children.length < 2) return
+  const starts = Array.from(el.children, lane => lane.offsetLeft - el.children[0].offsetLeft)
+  const left = direction > 0
+    ? starts.find(x => x > el.scrollLeft + 1) ?? el.scrollWidth
+    : starts.reverse().find(x => x < el.scrollLeft - 1) ?? 0
+  el.scrollTo({ left })
+}
 const infoPinned = ref(false)
-const showInfo = computed(() => infoHover.value || infoPinned.value)
-const formOpen = ref(false)
-const editing = ref(null)
 const detail = ref(null)
 const detailTab = ref('overview')
-const logs = ref([])
 const selectedAttempt = ref('')
-const deleteTaskArmed = ref(false)
-const draggedTask = ref(null)
-const dragOverStatus = ref('')
-let suppressClick = false
-let logTimer = null
-const comment = ref('')
-const form = reactive({ title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status: 'backlog', requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
-
-const filteredTasks = computed(() => {
-  const tasks = store.board.tasks || []
-  const q = search.value.toLowerCase().trim()
-  if (!q) return tasks
-  return tasks.filter(t => (t.title + ' ' + t.description + ' ' + t.context + ' ' + (t.labels || []).join(' ')).toLowerCase().includes(q))
+const liveLogs = computed(() => {
+  const attempt = detail.value?.attempts?.find(item => item.id === selectedAttempt.value)
+  return attempt?.status === 'running' && ['claimed', 'in_progress'].includes(detail.value?.task?.status)
 })
+const taskLogs = useTaskLogs({
+  task: () => detail.value?.task,
+  attempt: () => selectedAttempt.value,
+  active: () => detailTab.value === 'logs' && liveLogs.value,
+})
+const logs = taskLogs.logs
+// Keep the selected attempt across background board updates. Fetch one
+// final snapshot when an active attempt ends, then stop polling.
+watch([() => detailTab.value === 'logs' ? selectedAttempt.value : '', liveLogs], ([id, live], [previous]) => {
+  if (id !== previous) taskLogs.reset()
+  if (!id) return
+  if (live) taskLogs.start()
+  else {
+    taskLogs.stop()
+    taskLogs.load()
+  }
+})
+const layout = ref(window.matchMedia('(max-width: 740px)').matches ? 'list' : 'kanban')
+const detailMoreOpen = ref(false)
+const deleteConfirmOpen = ref(false)
+const queueBusy = ref(false)
+const commentBusy = ref(false)
+let detailRefreshTimer = null
+
+const comment = ref('')
+const allTasks = computed(() => store.board.tasks || [])
+const scopedTasks = computed(() => {
+  const run = store.boardRun
+  if (!run) return allTasks.value
+  return allTasks.value.filter(task => {
+    const id = task.run_id || task.batch_id
+    return run === 'manual' ? !id : id === run
+  })
+})
+const bindingPending = computed(() => store.board.project_binding?.status === 'needs_binding')
+function isAttention(task) {
+  if (task.status === 'blocked') {
+    const blockers = cardBlockers(task)
+    return !!(task.failure_reason || task.failure_at) || !blockers.length || blockers.some(b => b.kind !== 'dependency')
+  }
+  return ['review', 'needs_planning'].includes(task.status) || (task.status === 'backlog' && !!(task.failure_reason || task.failure_at))
+}
+const filterCounts = computed(() => {
+  const tasks = scopedTasks.value
+  return {
+    active: tasks.filter(t => !['done', 'cancelled'].includes(t.status)).length,
+    attention: tasks.filter(isAttention).length,
+    done: tasks.filter(t => t.status === 'done').length,
+    cancelled: tasks.filter(t => t.status === 'cancelled').length,
+  }
+})
+const effectiveFilter = computed(() => {
+  if (['active', 'attention', 'done', 'cancelled'].includes(store.boardFilter)) return store.boardFilter
+  if (filterCounts.value.active > 0) return 'active'
+  if (filterCounts.value.done > 0) return 'done'
+  if (filterCounts.value.cancelled > 0) return 'cancelled'
+  return 'active'
+})
+const filterChips = computed(() => [
+  { key: 'active', label: 'Open', count: filterCounts.value.active },
+  { key: 'attention', label: 'Needs attention', count: filterCounts.value.attention },
+  { key: 'done', label: 'Done', count: filterCounts.value.done },
+  { key: 'cancelled', label: 'Cancelled', count: filterCounts.value.cancelled },
+].filter(item => item.count || item.key === 'active' || item.key === effectiveFilter.value))
+function setFilter(key) {
+  store.boardFilter = key
+}
+const runFilter = computed({
+  get: () => store.boardRun || '',
+  set: value => { store.boardRun = value; store.boardFilter = '' },
+})
+const runOptions = computed(() => {
+  const options = new Map([['', 'All runs'], ['manual', 'Manual tasks']])
+  for (const run of store.board.team_runs || []) {
+    if (run.id) options.set(run.id, run.title || run.id)
+  }
+  if (store.conclave?.run?.id) {
+    const id = store.conclave.run.id
+    if (!options.has(id)) options.set(id, store.state?.session?.title || id)
+  }
+  for (const task of allTasks.value) {
+    const id = task.run_id || task.batch_id
+    if (id && !options.has(id)) options.set(id, `Run ${id}`)
+  }
+  return [...options].map(([value, label]) => ({ value, label }))
+})
+const filteredTasks = computed(() => {
+  const filter = effectiveFilter.value
+  const q = searchQuery.value.toLowerCase()
+  return scopedTasks.value.filter(t => {
+    if (filter === 'active' && ['done', 'cancelled'].includes(t.status)) return false
+    if (filter === 'attention' && !isAttention(t)) return false
+    if (filter === 'done' && t.status !== 'done') return false
+    if (filter === 'cancelled' && t.status !== 'cancelled') return false
+    if (q && ![t.id, t.title, t.description, t.component, t.assignee, t.worker_id, t.created_by, t.replaced_by_task_id, t.replaces_task_id, ...(t.labels || [])].join(' ').toLowerCase().includes(q)) return false
+    return true
+  })
+})
+// Keep the main queue stages stable for drag and drop. Exceptional states
+// only need a lane when there is work in them.
+const visibleColumns = computed(() => filterColumns[effectiveFilter.value].filter(([key]) =>
+  tasksFor(key).length || (effectiveFilter.value === 'active' && !searchActive.value && ['backlog','ready','in_progress'].includes(key))))
+const laneWidths = computed(() => visibleColumns.value.map(([key]) =>
+  tasksFor(key).length ? 'minmax(248px, 1fr)' : `minmax(${key === 'in_progress' ? 148 : 140}px, 0.6fr)`
+).join(' '))
+const listTasks = computed(() => [...filteredTasks.value].sort((a, b) => Number(isAttention(b)) - Number(isAttention(a)) ||
+  Number(b.status === 'ready') - Number(a.status === 'ready') || b.priority - a.priority || (b.updated_at || '').localeCompare(a.updated_at || '')))
+watch([filteredTasks, () => store.board.tasks, visibleColumns, layout], () => nextTick(measureLanes))
 function tasksFor(status) {
   if (status === 'in_progress') {
     return filteredTasks.value.filter(t => t.status === 'in_progress' || t.status === 'claimed')
   }
   return filteredTasks.value.filter(t => t.status === status)
 }
-onMounted(focusRequestedTask)
-watch(() => store.openTaskId, focusRequestedTask)
-async function focusRequestedTask() {
-  const id = store.openTaskId
-  if (!id) return
-  await refreshBoard()
-  const task = (store.board.tasks || []).find(t => t.id === id)
-  store.openTaskId = ''
-  if (task) await openDetail(task)
+let detailVersion = 0
+let initialTab = 'overview'
+watch(() => store.openTaskId, id => {
+  detail.value = null
+  detailTab.value = initialTab
+  initialTab = 'overview'
+  selectedAttempt.value = ''
+  comment.value = ''
+  detailMoreOpen.value = false
+  deleteConfirmOpen.value = false
+  if (id) loadDetail(id)
+}, { immediate: true })
+watch(() => store.board, () => {
+  if (!store.openTaskId || !detail.value) return
+  clearTimeout(detailRefreshTimer)
+  detailRefreshTimer = setTimeout(() => { if (store.openTaskId) loadDetail(store.openTaskId, true) }, 120)
+})
+const formRef = ref(null)
+function openNew() { formRef.value?.openNew() }
+function showCreatedTask() {
+  clearSearch()
+  store.boardRun = ''
+  setFilter('active')
 }
-function openNew(status = 'backlog') {
-  editing.value = null
-  Object.assign(form, { title: '', description: '', context: '', complexity: 3, priority: 3, component: '', labels: '', epic: '', acceptance: '', depends_on: '', write_scope: '', status, requirements: '', constraints: '', verification: '', out_of_scope: '', complexity_reason: '', kind: 'work', parent_id: '' })
-  formOpen.value = true
-}
-function openEdit(task) {
-  editing.value = task
-  Object.assign(form, {
-    title: task.title, description: task.description, context: task.context,
-    complexity: task.complexity, priority: task.priority,
-    component: task.component || '', labels: (task.labels || []).join(', '), epic: task.epic || '',
-    acceptance: (task.acceptance || []).join('\n'), depends_on: (task.depends_on || []).join(', '),
-    write_scope: (task.write_scope || []).join(', '), status: task.status,
-    requirements: (task.requirements || []).join('\n'), constraints: (task.constraints || []).join('\n'),
-    verification: (task.verification || []).join('\n'), out_of_scope: (task.out_of_scope || []).join('\n'),
-    complexity_reason: task.complexity_reason || '', kind: task.kind || 'work', parent_id: task.parent_id || '',
-  })
-  formOpen.value = true
-}
-async function save() {
-  if (!form.title.trim()) { toast('title is required', 'error'); return }
-  const payload = {
-    title: form.title, description: form.description, context: form.context,
-    complexity: Number(form.complexity), priority: Number(form.priority),
-    component: form.component, epic: form.epic, status: form.status,
-    labels: form.labels.split(',').map(x => x.trim()).filter(Boolean),
-    depends_on: form.depends_on.split(',').map(x => x.trim()).filter(Boolean),
-    write_scope: form.write_scope.split(',').map(x => x.trim()).filter(Boolean),
-    acceptance: form.acceptance.split('\n').map(x => x.trim()).filter(Boolean),
-    requirements: form.requirements.split('\n').map(x => x.trim()).filter(Boolean),
-    constraints: form.constraints.split('\n').map(x => x.trim()).filter(Boolean),
-    verification: form.verification.split('\n').map(x => x.trim()).filter(Boolean),
-    out_of_scope: form.out_of_scope.split('\n').map(x => x.trim()).filter(Boolean),
-    complexity_reason: form.complexity_reason, kind: form.kind, parent_id: form.parent_id,
-  }
-  try {
-    if (editing.value) await api.updateTask(store.workspace.id, editing.value.id, payload)
-    else await api.createTask(store.workspace.id, payload)
-    formOpen.value = false
-    await refreshBoard()
-    toast(editing.value ? 'task updated' : 'task created')
-  } catch (e) { toast(e.message, 'error') }
+function openEdit(task) { formRef.value?.openEdit(task) }
+function refreshOpenDetail() {
+  if (store.openTaskId && detail.value?.task?.id === store.openTaskId) loadDetail(store.openTaskId, true)
 }
 async function move(task, status) {
   if (!task || task.status === status) return
@@ -104,52 +232,48 @@ async function move(task, status) {
     return
   }
   try {
-    await api.transition(store.workspace.id, task.id, status)
+    await api.transition(store.workspace.id, task.id, status, task.revision)
     await refreshBoard()
-    if (detail.value?.task.id === task.id) await openDetail(task)
-    toast(`${task.id} → ${status.replace('_', ' ')}`)
-  } catch (e) { toast(e.message, 'error') }
-}
-function dragStart(task, e) {
-  draggedTask.value = task
-  suppressClick = true
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move'
-    e.dataTransfer.setData('text/plain', task.id)
+    if (store.openTaskId === task.id) await loadDetail(task.id, true)
+    toast(`${task.id} → ${statusLabel(status)}`, 'success')
+  } catch (e) {
+    if (e.status === 409) {
+      await refreshBoard().catch(() => {})
+      if (store.openTaskId === task.id) await loadDetail(task.id, true)
+      toast('Task changed on the server. The board was refreshed; review it and try again.', 'error')
+    } else {
+      toast(e.message, 'error')
+    }
   }
 }
-function dragEnd() {
-  draggedTask.value = null
-  dragOverStatus.value = ''
-  setTimeout(() => { suppressClick = false }, 180)
-}
-function dragOver(status, e) {
-  e.preventDefault()
-  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
-  dragOverStatus.value = status
-}
-function drop(status, e) {
-  e.preventDefault()
-  const task = draggedTask.value
-  dragOverStatus.value = ''
-  draggedTask.value = null
-  if (task) move(task, status)
-  setTimeout(() => { suppressClick = false }, 180)
+const drag = useBoardDrag({ move })
+const { draggedTask, dragOverStatus, suppressClick, dragStart, dragEnd, dragOver, drop } = drag
+// Offer hidden destinations over the filters so the lanes stay put during drag.
+const extraTargets = computed(() => draggedTask.value ? filterColumns.active.filter(([key]) =>
+  canDrop(draggedTask.value, key) && !visibleColumns.value.some(([lane]) => lane === key)) : [])
+const otherRuns = computed(() => (store.board.team_runs || []).filter(r =>
+  r.id !== store.conclave?.run?.id && (!store.boardRun || store.boardRun === r.id)))
+async function openTeam(id) {
+  if (await openSession(id, 'conclave')) store.view = 'chat'
 }
 async function approvePlan() {
-  await conclaveAction('approve')
-  await refreshBoard()
+  if (await conclaveAction('approve')) await refreshBoard()
 }
-async function removeTask(task) {
-  if (!deleteTaskArmed.value) {
-    deleteTaskArmed.value = true
-    setTimeout(() => { deleteTaskArmed.value = false }, 4000)
+function askDelete() {
+  if (isActiveStatus.value) {
+    toast('Pause or stop running work before deleting this task', 'error')
     return
   }
-  deleteTaskArmed.value = false
+  detailMoreOpen.value = false
+  deleteConfirmOpen.value = true
+}
+async function confirmDelete() {
+  const task = detailTask.value
+  if (!task) return
+  deleteConfirmOpen.value = false
   try {
     await api.deleteTask(store.workspace.id, task.id)
-    toast(`${task.id} deleted`)
+    toast(`${task.id} deleted`, 'success')
     closeDetail()
     await refreshBoard()
   } catch (e) { toast(e.message, 'error') }
@@ -161,531 +285,344 @@ function openBlocker(blocker) {
     store.view = 'questions'
     return
   }
-  store.openTaskId = blocker.ref_id
+  openRelatedTask(blocker.ref_id)
+}
+function openRelatedTask(taskId) {
+  if (!taskId) return
   store.view = 'board'
+  if (store.openTaskId === taskId) {
+    loadDetail(taskId, true)
+    return
+  }
+  store.openTaskId = taskId
 }
-async function openDetail(task) {
-  if (suppressClick) return
+function openDetail(task, tab = 'overview') {
+  if (suppressClick.value) return
+  if (store.openTaskId === task.id) return loadDetail(task.id, true)
+  initialTab = tab
+  store.openTaskId = task.id
+}
+async function loadDetail(id, keepTab = false) {
+  const version = ++detailVersion
   try {
-    detail.value = await api.taskDetail(store.workspace.id, task.id)
-    detailTab.value = 'overview'
-    logs.value = []
-    selectedAttempt.value = detail.value.attempts?.at(-1)?.id || ''
-    stopLogPolling()
-  } catch (e) { toast(e.message, 'error') }
+    const data = await api.taskDetail(store.workspace.id, id, { signal: readSignal() })
+    if (version !== detailVersion || store.openTaskId !== id) return
+    detail.value = data
+    const attempts = data.attempts || []
+    if (!keepTab || !attempts.some(a => a.id === selectedAttempt.value)) {
+      selectedAttempt.value = attempts.at(-1)?.id || ''
+    }
+  } catch (e) {
+    if (version !== detailVersion || store.openTaskId !== id) return
+    toast(e.message, 'error')
+    closeDetail()
+  }
 }
-async function loadLogs() {
-  if (!detail.value?.task?.id || !selectedAttempt.value) { logs.value = []; return }
-  try { logs.value = (await api.taskLogs(store.workspace.id, detail.value.task.id, selectedAttempt.value)).logs || [] }
-  catch (e) { toast(e.message, 'error') }
+function onLogVisibility() {
+  if (!liveLogs.value || detailTab.value !== 'logs') return
+  if (document.hidden) { taskLogs.stop(); return }
+  taskLogs.start()
 }
-function setDetailTab(tab) {
-  detailTab.value = tab
-  if (tab === 'logs') { loadLogs(); startLogPolling() } else stopLogPolling()
+function closeDetail() {
+  detailMoreOpen.value = false
+  deleteConfirmOpen.value = false
+  store.openTaskId = ''
 }
-function startLogPolling() {
-  stopLogPolling()
-  logTimer = setInterval(loadLogs, 2000)
+function onEscape(event) {
+  if (event.key !== 'Escape') return
+  if (infoPinned.value) { infoPinned.value = false; event.stopPropagation() }
 }
-function stopLogPolling() { if (logTimer) { clearInterval(logTimer); logTimer = null } }
-function closeDetail() { stopLogPolling(); detail.value = null }
-onBeforeUnmount(stopLogPolling)
+onBeforeUnmount(() => {
+  detailVersion++
+  taskLogs.stop()
+  clearTimeout(detailRefreshTimer)
+  drag.dispose()
+})
 async function sendComment() {
-  if (!comment.value.trim()) return
+  const taskId = detail.value?.task?.id
+  if (!taskId || !comment.value.trim() || commentBusy.value) return
+  commentBusy.value = true
   try {
-    await api.comment(store.workspace.id, detail.value.task.id, comment.value)
+    await api.comment(store.workspace.id, taskId, comment.value)
     comment.value = ''
-    await openDetail(detail.value.task)
+    if (store.openTaskId === taskId) await loadDetail(taskId, true)
   } catch (e) { toast(e.message, 'error') }
+  finally { commentBusy.value = false }
 }
-async function queue(action) {
+const queueConfirm = ref(false)
+const queueState = computed(() => store.board.queue || {})
+const pausedRun = computed(() => !queueState.value.running && store.conclave?.run?.phase === 'paused')
+const hiddenReady = computed(() => stats.value.ready - tasksFor('ready').length)
+const queueAction = computed(() => queueState.value.running ? 'pause' : pausedRun.value ? 'resume' : 'start')
+watch([queueAction, () => store.conclave?.run?.id], () => { queueConfirm.value = false })
+async function queue(confirmed = false) {
+  if (queueBusy.value || store.pendingTeamAction) return
+  const action = queueAction.value
+  const needsConfirmation = action === 'pause' ? queueState.value.active :
+    action === 'resume' || hiddenReady.value || store.boardRun || !stats.value.ready
+  if (!confirmed && needsConfirmation) {
+    queueConfirm.value = true
+    return
+  }
+  queueConfirm.value = false
+  if (action === 'resume') {
+    if (await conclaveAction('resume')) await refreshBoard()
+    return
+  }
+  queueBusy.value = true
   try {
     await api.queue(store.workspace.id, action)
     await refreshBoard()
     await refreshState(false)
-    toast(action === 'start' ? 'queue started' : 'queue paused')
+    toast(action === 'start' ? 'Queue started' : 'Queue paused', 'success')
   } catch (e) { toast(e.message, 'error') }
+  finally { queueBusy.value = false }
 }
 const detailTask = computed(() => detail.value?.task)
-const results = computed(() => detail.value?.results || [])
-const pendingResult = computed(() => results.value.find(r => r.verdict === 'pending') || null)
-
-function splitTool(content) {
-  const text = content || ''
-  const idx = text.indexOf(' ')
-  if (idx < 0) return { name: text || 'tool', args: '' }
-  return { name: text.slice(0, idx), args: text.slice(idx + 1) }
+const isActiveStatus = computed(() => ['claimed', 'in_progress'].includes(detailTask.value?.status))
+function cardBlockers(task) {
+  return (task?.blockers || []).filter(b => !b.resolved_at)
 }
-function detectLanguage(name, args, content) {
-  if (name === 'shell') return 'bash'
-  if ((content || '').includes('diff --git') || (content || '').trimStart().startsWith('@@')) return 'diff'
-  const m = (args || '').match(/"path"\s*:\s*"([^"]+)"/)
-  if (m) {
-    const ext = m[1].split('.').pop().toLowerCase()
-    const map = { go: 'go', ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', rs: 'rust', py: 'python', json: 'json', md: 'markdown', yaml: 'yaml', yml: 'yaml', sh: 'bash', sql: 'sql', css: 'css', html: 'xml' }
-    if (map[ext]) return map[ext]
-  }
-  const t = (content || '').trimStart()
-  if (t.startsWith('{') || t.startsWith('[')) return 'json'
-  return ''
+function replacedByFor(task) {
+  if (!task?.id) return []
+  return allTasks.value.filter(t => t.replaces_task_id === task.id)
 }
-function highlight(content, lang) {
-  const code = content || ''
-  try {
-    const out = lang && hljs.getLanguage(lang)
-      ? hljs.highlight(code, { language: lang }).value
-      : hljs.highlightAuto(code).value
-    return DOMPurify.sanitize(out)
-  } catch { return DOMPurify.sanitize(code) }
-}
-const groupedLogs = computed(() => {
-  const out = []
-  for (let i = 0; i < logs.value.length; i++) {
-    const l = logs.value[i]
-    if (l.kind === 'tool_call') {
-      const t = splitTool(l.content)
-      const next = logs.value[i + 1]
-      let result = null
-      if (next && (next.kind === 'tool_result' || next.level === 'error')) {
-        result = next
-        i++
-      }
-      out.push({ type: 'tool', call: l, name: t.name, args: t.args, result, lang: detectLanguage(t.name, t.args, result?.content) })
-    } else {
-      out.push({ type: 'single', log: l })
-    }
-  }
-  return out
+const stats = computed(() => ({
+  total: scopedTasks.value.length,
+  ready: allTasks.value.filter(t => t.status === 'ready').length,
+  searchMatches: filteredTasks.value.length,
+}))
+const queueLabel = computed(() => ({ pause: 'Pause queue', resume: 'Resume run', start: 'Start queue' })[queueAction.value])
+const queueTitle = computed(() => queueState.value.running ? 'Queue running' : pausedRun.value ? 'Team run paused' : 'Queue stopped')
+const queueHint = computed(() => {
+  if (pausedRun.value) return 'Resume the current Team plan'
+  if (queueState.value.running && queueState.value.active) return `${queueState.value.active} working · ${stats.value.ready} ready in project`
+  if (stats.value.ready) return `${stats.value.ready} ready in project${hiddenReady.value ? ` · ${hiddenReady.value} hidden` : ''}`
+  return queueState.value.running ? 'Waiting for Ready tasks' : 'No Ready tasks'
 })
-const stats = computed(() => {
-  const tasks = store.board.tasks || []
-  const out = { total: tasks.length, ready: 0, active: 0, planning: 0, review: 0, blocked: 0, done: 0 }
-  for (const t of tasks) {
-    if (t.status === 'ready') out.ready++
-    else if (t.status === 'claimed' || t.status === 'in_progress') out.active++
-    else if (t.status === 'needs_planning') out.planning++
-    else if (t.status === 'review') out.review++
-    else if (t.status === 'blocked') out.blocked++
-    else if (t.status === 'done') out.done++
-  }
-  return out
+const queueExplanation = computed(() => {
+  if (queueState.value.running) return 'Pausing stops the queue across this project and can interrupt work in progress.'
+  if (pausedRun.value) return 'This resumes the paused Team run for the current conversation, regardless of board filters.'
+  if (!stats.value.ready) return 'No tasks are ready. The queue will automatically claim eligible tasks when they move to Ready.'
+  return `The queue can claim Ready tasks across this project. ${hiddenReady.value} of ${stats.value.ready} are hidden by your current filters.`
 })
+const blockersFor = task => cardBlockers(task).filter(b => b.kind === 'dependency')
+const questionsFor = task => cardBlockers(task).filter(b => b.kind === 'question')
+const attentionReason = task => cardBlockers(task).find(b => !['question','dependency'].includes(b.kind))?.reason ||
+  (task.status === 'blocked' && !cardBlockers(task).length && !task.failure_reason ? 'Open task to review the block' : '')
+const emptyStage = { backlog: 'Tasks saved for later', ready: 'Move a task here to queue it', in_progress: 'No tasks in progress here' }
 </script>
 
 <template>
   <section class="board-shell">
-    <header class="board-head">
+    <header v-if="!bindingPending && store.board.project" class="board-head">
       <div class="board-title-block">
-        <div>
-          <h2>Project board</h2>
-          <p>{{ store.board.project?.key }} · {{ store.board.project?.name }}</p>
+        <div class="board-title-row">
+          <h2 id="board-title" tabindex="-1" :class="{ running: queueState.running }">{{ queueTitle }}</h2>
+          <div class="info-anchor">
+            <button class="info-btn" :class="{ active: infoPinned }" title="How statuses work" aria-label="How statuses work" :aria-expanded="infoPinned" @click="infoPinned = !infoPinned"><Info/></button>
+            <aside v-if="infoPinned" class="status-help" role="dialog" aria-label="How task statuses work">
+              <header>
+                <b>How task statuses work</b>
+                <button aria-label="Close status help" @click="infoPinned = false">×</button>
+              </header>
+              <div class="status-help-list">
+                <div><span class="status-dot backlog"></span><b>Backlog</b><p>An idea or manually created task. The AI queue does not see or claim it.</p></div>
+                <div><span class="status-dot ready"></span><b>Ready</b><p>The task is allowed to run. The queue can claim it when complexity, labels and a worker slot match.</p></div>
+                <div><span class="status-dot active"></span><b>In Progress</b><p>A worker claimed the task or is working in its own git worktree. Branch and commit appear here.</p></div>
+                <div><span class="status-dot planning"></span><b>Needs Planning</b><p>The task was split into child tasks. Review the children, then requeue, close or park the parent.</p></div>
+                <div><span class="status-dot review"></span><b>Review</b><p>The worker finished and left a commit and report. Inspect the diff and tests, then approve or return to Ready.</p></div>
+                <div><span class="status-dot blocked"></span><b>Blocked</b><p>The task waits for a person or an external decision: question, dependency or conflict. The queue ignores it.</p></div>
+                <div><span class="status-dot done"></span><b>Done</b><p>The result is accepted. The task branch can be merged into the working tree.</p></div>
+                <div><span class="status-dot cancelled"></span><b>Cancelled</b><p>The task was cancelled or replaced. Its history stays available.</p></div>
+              </div>
+              <footer>
+                <span><b>Complexity</b> selects the worker tier.</span>
+                <span><b>Priority</b> controls queue order.</span>
+                <span>The queue claims only <b>Ready</b> tasks.</span>
+              </footer>
+            </aside>
+          </div>
         </div>
-        <div class="board-stats">
-          <span><b>{{ stats.total }}</b> total</span>
-          <span class="ready"><b>{{ stats.ready }}</b> ready</span>
-          <span class="active"><b>{{ stats.active }}</b> active</span>
-          <span class="review"><b>{{ stats.review }}</b> review</span>
-          <span class="planning"><b>{{ stats.planning }}</b> planning</span>
-          <span class="blocked"><b>{{ stats.blocked }}</b> blocked</span>
-          <span class="done"><b>{{ stats.done }}</b> done</span>
+        <div class="board-stats" role="status">
+          {{ queueHint }}
         </div>
       </div>
       <div class="board-actions">
-        <button class="info-btn" title="How statuses work" aria-label="How statuses work" @mouseenter="infoHover = true" @mouseleave="infoHover = false" @click="infoPinned = !infoPinned">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"></circle>
-            <path d="M12 11v5"></path>
-            <path d="M12 7.8h.01"></path>
-          </svg>
+        <button class="btn ghost queue-btn" :class="{ running: queueState.running }" :disabled="queueBusy || !!store.pendingTeamAction" :title="queueExplanation" :aria-label="queueLabel" @click="queue()">
+          <component :is="queueState.running ? Pause : Play"/>
+          <span class="queue-label">{{ queueLabel }}</span><span class="queue-compact">{{ queueLabel.split(' ')[0] }}</span>
         </button>
-        <input v-model="search" class="search" placeholder="Search tasks…" />
-        <button class="btn ghost" @click="queue(store.board.queue?.running ? 'pause' : 'start')">
-          {{ store.board.queue?.running ? '⏸ Pause queue' : (store.conclave?.run?.phase === 'paused' ? '▶ Resume run' : '▶ Start queue') }}
-        </button>
-        <button class="btn ghost" @click="openNew('backlog')">+ Backlog</button>
-        <button class="btn primary" @click="openNew('ready')">+ Ready for AI</button>
+        <button class="btn primary" @click="openNew"><Plus/>New task</button>
+      </div>
+      <div v-if="queueState.running && (queueState.last_error || queueState.waiting)" class="queue-reason" role="status">
+        <TriangleAlert/>{{ queueState.last_error || queueState.waiting }}
+      </div>
+      <div v-if="allTasks.length" class="board-filters">
+        <div class="filter-group" role="group" aria-label="Task status">
+          <button v-for="chip in filterChips" :key="chip.key" type="button" :class="['filter-chip', chip.key, { selected: effectiveFilter === chip.key }]" :aria-pressed="effectiveFilter === chip.key" @click="setFilter(chip.key)">
+            {{ chip.label }} <b>{{ chip.key === effectiveFilter && searchActive ? `${stats.searchMatches}/${chip.count}` : chip.count }}</b>
+          </button>
+        </div>
+        <div class="board-search">
+          <Search/>
+          <input v-model="search" class="search" aria-label="Search tasks" placeholder="Search" @keydown.esc.stop="clearSearch" />
+          <button v-if="search" class="search-clear" aria-label="Clear search" @click="clearSearch"><X/></button>
+        </div>
+        <AppSelect v-if="runOptions.length > 2 || runFilter" v-model="runFilter" :options="runOptions" aria-label="Filter by run" />
+        <div class="view-toggle" role="group" aria-label="Board layout">
+          <button type="button" :class="{ active: layout === 'kanban' }" :aria-pressed="layout === 'kanban'" aria-label="Kanban view" title="Kanban" @click="layout = 'kanban'"><Kanban/></button>
+          <button type="button" :class="{ active: layout === 'list' }" :aria-pressed="layout === 'list'" aria-label="List view" title="List · needs attention first" @click="layout = 'list'"><List/></button>
+        </div>
+        <div class="lane-controls" v-if="layout === 'kanban' && (canScrollLeft || canScrollRight)">
+          <button class="icon-btn" aria-label="Previous column" :disabled="!canScrollLeft" @click="shiftLanes(-1)"><ChevronLeft/></button>
+          <button class="icon-btn" aria-label="Next column" :disabled="!canScrollRight" @click="shiftLanes(1)"><ChevronRight/></button>
+        </div>
+        <div v-if="extraTargets.length" class="extra-targets">
+          <span v-for="[key, label] in extraTargets" :key="key" :class="{ over: dragOverStatus === key }"
+            @dragover="dragOver(key, $event)" @dragleave="dragOverStatus = ''" @drop="drop(key, $event)">{{ label }}</span>
+        </div>
       </div>
     </header>
 
-    <aside v-if="showInfo" class="status-help" @mouseenter="infoHover = true" @mouseleave="infoHover = false">
-      <header>
-        <b>How task statuses work</b>
-        <button @click="infoPinned = false; infoHover = false">×</button>
-      </header>
-      <div class="status-help-list">
-        <div><span class="status-dot backlog"></span><b>Backlog</b><p>Идея или задача, созданная вручную. Нейросеть её не видит и не берёт в работу.</p></div>
-        <div><span class="status-dot ready"></span><b>Ready</b><p>Задача разрешена к исполнению. Очередь может забрать её, если совпадают complexity, labels и есть свободный worker slot.</p></div>
-        <div><span class="status-dot active"></span><b>In Progress</b><p>Воркер уже забрал задачу (claimed) или работает над ней в отдельном git worktree. Здесь видны branch и commit.</p></div>
-        <div><span class="status-dot review"></span><b>Review</b><p>Воркер закончил, сделал commit и оставил отчёт. Нужно проверить diff и тесты: принять в Done или вернуть в Ready.</p></div>
-        <div><span class="status-dot blocked"></span><b>Blocked</b><p>Задача ждёт человека или внешнего решения: вопрос, зависимость, конфликт. Очередь её не трогает.</p></div>
-        <div><span class="status-dot done"></span><b>Done</b><p>Результат принят. Ветку задачи можно применить/смержить в рабочее дерево.</p></div>
-      </div>
-      <footer>
-        <span><b>Complexity</b> выбирает класс модели.</span>
-        <span><b>Priority</b> задаёт порядок в очереди.</span>
-        <span>Очередь забирает только <b>Ready</b>.</span>
-      </footer>
-    </aside>
-
+    <button v-for="run in otherRuns" :key="run.id" class="board-team-link" :disabled="store.busy" :title="run.title" @click="openTeam(run.session_id)">
+      <Users/><span class="board-team-title">{{ run.title || run.id }}</span>
+      <span class="board-team-phase">{{ run.phase.replaceAll('_', ' ') }}</span>
+      <span class="board-team-action">Open team session</span><ChevronRight/>
+    </button>
     <div v-if="store.conclave?.pending_plan && store.conclave?.run?.phase === 'awaiting_approval'" class="plan-approval-banner">
       <div>
-        <b>Conclave plan awaiting approval</b>
+        <b>Team plan awaiting approval · {{ store.conclave.pending_plan.goal }}</b>
         <p>{{ store.conclave.pending_plan.tasks?.length || 0 }} tasks are in Backlog as a draft. Approve the plan to move them to Ready and start workers.</p>
       </div>
-      <button class="btn primary" :disabled="store.busy || store.conclave?.busy" @click="approvePlan">{{ (store.busy || store.conclave?.busy) ? 'Master is finishing…' : 'Approve & start' }}</button>
+      <button class="btn primary" :disabled="!!store.pendingTeamAction || store.busy || store.conclave?.busy" @click="approvePlan">{{ store.pendingTeamAction?.action === 'approve' ? 'Approving…' : (store.busy || store.conclave?.busy) ? 'Coordinator is finishing…' : 'Approve & start' }}</button>
     </div>
 
-    <div class="board-columns">
-      <div v-for="[key, label] in columns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key }]" @dragover="dragOver(key, $event)" @dragleave="dragOverStatus = ''" @drop="drop(key, $event)">
-        <div class="column-head">
-          <span>{{ label }}</span><span class="count">{{ tasksFor(key).length }}</span>
-        </div>
-        <div class="column-body">
-          <article v-for="task in tasksFor(key)" :key="task.id" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
-            <div class="task-top">
-              <span class="task-id">{{ task.id }}</span>
-              <span class="chip p">P{{ task.priority }}</span>
-              <span class="chip c">C{{ task.complexity }}</span>
-              <span v-if="task.kind === 'research'" class="chip research">research</span>
-              <span v-if="task.failure_at || task.failure_reason" class="task-failed-badge">FAILED</span>
-            </div>
-            <h3>{{ task.title }}</h3>
-            <div v-if="task.blockers?.length" class="task-blockers">
-              <button v-for="b in task.blockers" :key="b.kind + b.ref_id" :title="b.reason" @click.stop="openBlocker(b)">
-                Blocked by {{ b.kind === 'question' ? 'question' : b.ref_id }}
+    <div v-if="bindingPending" class="board-empty">
+      <div class="empty-mark"><TriangleAlert/></div>
+      <h3>Project history needs confirmation</h3>
+      <p>{{ store.board.project_binding.message }}</p>
+      <div class="board-empty-actions">
+        <button class="btn primary" @click="store.projectBindingOpen = true">Review projects</button>
+      </div>
+    </div>
+
+    <div v-else-if="!store.board.project" class="board-empty board-loading" role="status">
+      <span class="spinner"></span>
+      <p>Loading board…</p>
+    </div>
+
+    <div v-else-if="!allTasks.length" class="board-empty">
+      <div class="empty-mark"><Kanban/></div>
+      <h3>No tasks yet</h3>
+      <p>Choose New task to save work in Backlog or make it Ready for the queue. You can also plan a batch of tasks in Team.</p>
+    </div>
+
+    <div v-else-if="!stats.total" class="board-empty">
+      <h3>No tasks in this run filter</h3>
+      <button class="btn" @click="runFilter = ''">Show all runs</button>
+    </div>
+
+    <div v-else-if="searchActive && !stats.searchMatches" class="board-empty">
+      <div class="empty-mark"><SearchX/></div>
+      <h3>No tasks match “{{ searchQuery }}”</h3>
+      <p>Try another title, ID, component, worker or label.</p>
+      <button class="btn" @click="clearSearch"><X/> Clear search</button>
+    </div>
+
+    <div v-else-if="!filteredTasks.length" class="board-empty">
+      <h3>{{ effectiveFilter === 'attention' ? 'Nothing needs your attention' : 'No tasks in this view' }}</h3>
+      <button class="btn" @click="setFilter('')">Show available tasks</button>
+    </div>
+    <template v-else>
+      <div v-if="layout === 'kanban'" ref="lanes" class="board-columns" :style="{ '--column-count': visibleColumns.length, '--lanes': laneWidths }" :class="{ dragging: !!draggedTask }" @scroll="measureLanes" @pointerdown="suppressClick = false">
+        <div v-for="[key, label, hint] in visibleColumns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key, 'drop-target': draggedTask && canDrop(draggedTask, key), 'drop-blocked': draggedTask && !canDrop(draggedTask, key) }]" @dragover="dragOver(key, $event)" @dragleave.self="dragOverStatus = ''" @drop="drop(key, $event)">
+          <div class="column-head" :title="hint">
+            <span>{{ label }}</span>
+            <span v-if="draggedTask && canDrop(draggedTask, key)" class="drop-hint">Drop</span>
+            <span class="count">{{ tasksFor(key).length }}</span>
+          </div>
+          <div class="column-body">
+            <article v-for="task in tasksFor(key)" :key="task.id" :data-task-id="task.id" class="task-card" :class="{ dragging: draggedTask?.id === task.id }" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
+              <div class="task-top">
+                <span class="task-id">{{ task.id }}</span>
+                <span v-if="task.kind === 'research'" class="chip research">Research</span>
+                <BoardTaskMenu :task="task" @move="move"/>
+              </div>
+              <h3><button :aria-label="task.id + ': ' + task.title" class="task-open">{{ task.title }}</button></h3>
+              <p v-if="task.failure_at || task.failure_reason" class="card-failure">{{ task.failure_reason || 'Last attempt failed' }}</p>
+              <p v-if="attentionReason(task)" class="card-summary">{{ attentionReason(task) }}</p>
+              <div v-if="task.cancel_reason || task.replaces_task_id || replacedByFor(task).length" class="task-links-note">
+                <span v-if="task.replaces_task_id">Replaces <button class="link-btn" @click.stop="openRelatedTask(task.replaces_task_id)">{{ task.replaces_task_id }}</button></span>
+                <span v-for="next in replacedByFor(task)" :key="next.id">Replaced by <button class="link-btn" @click.stop="openRelatedTask(next.id)">{{ next.id }}</button></span>
+                <span v-if="task.status === 'cancelled' && task.cancel_reason" class="cancel-note">Cancelled: {{ task.cancel_reason }}</span>
+              </div>
+              <div v-if="blockersFor(task).length" class="dependencies">
+                Waiting for
+                <button v-for="b in blockersFor(task)" :key="b.ref_id" :title="b.reason" @click.stop="openBlocker(b)">{{ b.ref_id }}</button>
+              </div>
+              <button v-for="b in questionsFor(task)" :key="b.ref_id" class="task-question" :title="b.reason" @click.stop="openBlocker(b)">Open question</button>
+              <div class="task-bottom">
+                <span class="task-owner" :title="task.assignee || task.worker_id || 'Unassigned'"><UserRound/><span>{{ task.assignee || task.worker_id || 'Unassigned' }}</span></span>
+                <button v-if="task.attempts" class="attempt-chip" :aria-label="`Execution logs for ${task.id}`" @click.stop="openDetail(task, 'logs')"><SquareTerminal/>{{ attemptLabel(task.attempts) }}</button>
+              </div>
+              <button v-if="['review', 'done'].includes(task.status) && (task.commit || task.attempts)" class="card-result" @click.stop="openDetail(task, 'result')">
+                <FileCheck/>{{ task.status === 'review' ? 'Review result' : 'View result' }}
+                <span v-if="['passed', 'failed'].includes(task.verify_status)" :class="['verify-state', task.verify_status]">Checks {{ task.verify_status }}</span>
               </button>
-            </div>
-            <div class="task-meta">
-              <span v-if="task.component" class="tag">{{ task.component }}</span>
-              <span v-for="l in task.labels" :key="l" class="tag">{{ l }}</span>
-            </div>
-            <div class="task-bottom">
-              <span>{{ task.assignee || task.created_by }}</span>
-              <span v-if="task.branch" class="branch">branch</span>
-            </div>
-          </article>
-          <button v-if="!tasksFor(key).length && key !== 'blocked' && key !== 'done'" class="column-empty" @click="openNew(key === 'ready' ? 'ready' : 'backlog')">
-            <span>＋</span><span>Create {{ label.toLowerCase() }} task</span>
-          </button>
-          <div v-else-if="!tasksFor(key).length" class="column-empty">No tasks</div>
+            </article>
+            <div v-if="!tasksFor(key).length" class="column-placeholder">{{ emptyStage[key] }}</div>
+          </div>
         </div>
       </div>
-    </div>
-
-    <button class="task-fab" title="Create a new task" @click="openNew('backlog')">＋</button>
-
-    <div v-if="formOpen" class="modal-backdrop" @click.self="formOpen = false">
-      <div class="modal wide task-modal">
-        <header class="modal-head">
-          <div>
-            <span class="modal-eyebrow">Board task</span>
-            <h3>{{ editing ? 'Edit ' + editing.id : 'New task' }}</h3>
-            <p>{{ editing ? 'Update task details and scope.' : 'Create a work item for the board or the AI queue.' }}</p>
-          </div>
-          <button class="modal-close" @click="formOpen = false">×</button>
-        </header>
-
-        <div class="task-form">
-          <section class="form-section">
-            <h4>Basics</h4>
-            <label class="field full">
-              <span>Title <em>*</em></span>
-              <input v-model="form.title" autofocus placeholder="Short, actionable task title" />
-            </label>
-            <label class="field full">
-              <span>Description</span>
-              <textarea v-model="form.description" rows="3" placeholder="What needs to be done?"></textarea>
-            </label>
-            <label class="field full">
-              <span>Background / context</span>
-              <textarea v-model="form.context" rows="3" placeholder="Why this task exists, links, relevant files and decisions…"></textarea>
-            </label>
-            <label class="field full">
-              <span>Requirements</span>
-              <textarea v-model="form.requirements" rows="3" placeholder="One requirement per line"></textarea>
-            </label>
-            <label class="field full">
-              <span>Constraints</span>
-              <textarea v-model="form.constraints" rows="2" placeholder="One constraint per line"></textarea>
-            </label>
-            <label class="field full">
-              <span>Verification</span>
-              <textarea v-model="form.verification" rows="2" placeholder="Commands or checks, one per line"></textarea>
-            </label>
-          </section>
-
-          <section class="form-section">
-            <h4>Execution</h4>
-            <div class="form-row">
-              <div class="field">
-                <span>Complexity <em>*</em></span>
-                <div class="choice-row">
-                  <button v-for="n in 5" :key="n" type="button" :class="{ active: form.complexity === n }" @click="form.complexity = n">{{ n }}</button>
-                </div>
-                <small>1 — trivial · 5 — expert. Determines which worker tier can take it.</small>
-              </div>
-              <div class="field">
-                <span>Priority <em>*</em></span>
-                <div class="choice-row priority-row">
-                  <button v-for="n in 5" :key="n" type="button" :class="{ active: form.priority === n }" @click="form.priority = n">{{ n }}</button>
-                </div>
-                <small>5 runs first. Lower priority tasks age in the queue.</small>
-              </div>
-            </div>
-            <div class="form-row">
-              <label class="field">
-                <span>Component</span>
-                <input v-model="form.component" placeholder="backend, frontend, infra…" />
-              </label>
-              <label class="field">
-                <span>Epic</span>
-                <input v-model="form.epic" placeholder="Parent epic or initiative" />
-              </label>
-            </div>
-            <div class="form-row">
-              <label class="field">
-                <span>Status</span>
-                <select v-model="form.status">
-                  <option value="backlog">Backlog — triage later</option>
-                  <option value="ready">Ready — available to AI queue</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Kind</span>
-                <select v-model="form.kind">
-                  <option value="work">Work — implementation</option>
-                  <option value="research">Research — read-only analysis</option>
-                  <option value="epic">Epic — container</option>
-                </select>
-              </label>
-            </div>
-            <div class="form-row">
-              <label class="field">
-                <span>Depends on</span>
-                <input v-model="form.depends_on" placeholder="CNC-1, CNC-2" />
-              </label>
-              <label class="field">
-                <span>Parent task</span>
-                <input v-model="form.parent_id" placeholder="CNC-1" />
-              </label>
-            </div>
-          </section>
-
-          <section class="form-section">
-            <h4>Scope & acceptance</h4>
-            <label class="field full">
-              <span>Labels</span>
-              <input v-model="form.labels" placeholder="go, backend, websocket" />
-            </label>
-            <label class="field full">
-              <span>Write scope</span>
-              <input v-model="form.write_scope" placeholder="internal/api, web/src, docs" />
-              <small>Directories or files the worker is expected to change.</small>
-            </label>
-            <label class="field full">
-              <span>Acceptance criteria</span>
-              <textarea v-model="form.acceptance" rows="3" placeholder="One criterion per line&#10;e.g. go test ./... passes&#10;e.g. reconnect works after sleep"></textarea>
-            </label>
-            <label class="field full">
-              <span>Out of scope</span>
-              <textarea v-model="form.out_of_scope" rows="2" placeholder="What this task must not touch"></textarea>
-            </label>
-            <label v-if="form.complexity >= 4" class="field full">
-              <span>Complexity reason</span>
-              <textarea v-model="form.complexity_reason" rows="2" placeholder="Why is this C4/C5? What makes it risky or cross-cutting?"></textarea>
-            </label>
-          </section>
-        </div>
-
-        <footer class="modal-footer">
-          <span class="form-tip">
-            {{ form.status === 'ready' ? 'Task will be available to the AI queue immediately.' : 'Task will wait in Backlog until moved to Ready.' }}
-          </span>
-          <div>
-            <button class="btn ghost" @click="formOpen = false">Cancel</button>
-            <button class="btn primary" @click="save">{{ editing ? 'Save changes' : 'Create task' }}</button>
-          </div>
-        </footer>
+      <div v-else class="board-list" role="group" aria-label="Tasks as list">
+        <button v-for="task in listTasks" :key="task.id" type="button" class="board-list-row" :data-task-id="task.id" @click="openDetail(task)">
+          <span class="task-id">{{ task.id }}</span>
+          <span class="list-title">{{ task.title }}</span>
+          <span :class="['status-pill', task.status]">{{ statusLabel(task.status) }}</span>
+          <span class="list-meta">{{ task.assignee || task.worker_id || 'Unassigned' }}<template v-if="task.attempts"> · {{ attemptLabel(task.attempts) }}</template><template v-if="task.verify_status"> · {{ statusLabel(task.verify_status) }}</template></span>
+          <span v-if="task.failure_reason" class="list-blockers card-failure">{{ task.failure_reason }}</span>
+          <span v-if="questionsFor(task).length" class="list-blockers task-question">Answer pending question</span>
+          <span v-else-if="attentionReason(task)" class="list-blockers">{{ attentionReason(task) }}</span>
+          <span v-if="blockersFor(task).length" class="list-blockers">Waiting for {{ blockersFor(task).map(b => b.ref_id).join(', ') }}</span>
+        </button>
       </div>
-    </div>
+    </template>
 
-    <div v-if="detailTask" class="modal-backdrop task-detail-backdrop" @click.self="closeDetail">
-      <div class="modal task-detail-modal">
-        <header class="task-detail-head">
-          <div class="task-title-wrap">
-            <div class="task-title-top"><span class="task-id">{{ detailTask.id }}</span><span class="chip p">P{{ detailTask.priority }}</span><span class="chip c">C{{ detailTask.complexity }}</span><span class="status-pill">{{ detailTask.status.replace('_',' ') }}</span></div>
-            <h2>{{ detailTask.title }}</h2>
-            <p v-if="detailTask.component || detailTask.epic">{{ detailTask.component }}<span v-if="detailTask.epic"> · {{ detailTask.epic }}</span></p>
-          </div>
-          <button class="modal-close" @click="closeDetail">×</button>
-        </header>
 
-        <div class="task-detail-tabs">
-          <button :class="{ active: detailTab === 'overview' }" @click="setDetailTab('overview')">Overview</button>
-          <button :class="{ active: detailTab === 'result' }" @click="setDetailTab('result')">Result <span v-if="results.length">{{ results.length }}</span></button>
-          <button :class="{ active: detailTab === 'logs' }" @click="setDetailTab('logs')">Execution logs <span v-if="detail.attempts?.length">{{ detail.attempts.length }}</span></button>
-          <button :class="{ active: detailTab === 'comments' }" @click="setDetailTab('comments')">Comments & activity <span v-if="detail.comments?.length">{{ detail.comments.length }}</span></button>
-        </div>
+    <AppDialog :open="queueConfirm" panel-class="confirm-dialog" title-id="queue-confirm-title" fallback-focus="#board-title" @close="queueConfirm = false">
+      <header class="modal-head"><div>
+        <h3 id="queue-confirm-title">{{ queueLabel }}?</h3>
+        <p>{{ queueExplanation }}</p>
+      </div></header>
+      <footer class="modal-footer"><div>
+        <button class="btn ghost" @click="queueConfirm = false">Cancel</button>
+        <button class="btn primary" @click="queue(true)">{{ queueLabel }}</button>
+      </div></footer>
+    </AppDialog>
+    <BoardTaskFormDialog ref="formRef" @created="showCreatedTask" @refresh-detail="refreshOpenDetail"/>
 
-        <div class="task-detail-body">
-          <aside class="task-side">
-            <div class="side-block">
-              <span class="side-label">Status</span>
-              <b class="status-value">{{ detailTask.status.replace('_',' ') }}</b>
-            </div>
-            <div class="side-block">
-              <span class="side-label">Priority / Complexity</span>
-              <div class="side-chips"><span class="chip p">P{{ detailTask.priority }}</span><span class="chip c">C{{ detailTask.complexity }}</span></div>
-            </div>
-            <div class="side-block">
-              <span class="side-label">Worker</span>
-              <b>{{ detailTask.assignee || detailTask.created_by }}</b>
-              <small>{{ detailTask.attempts }} attempt(s)</small>
-            </div>
-            <div v-if="detailTask.blockers?.length" class="side-block">
-              <span class="side-label">Blocked by</span>
-              <div class="blocker-list">
-                <button v-for="b in detailTask.blockers" :key="b.kind + b.ref_id" :title="b.reason" @click="openBlocker(b)">
-                  {{ b.kind === 'question' ? 'Question: ' + b.ref_id : b.ref_id }}
-                </button>
-              </div>
-            </div>
-            <div v-if="detailTask.branch || detailTask.commit" class="side-block">
-              <span class="side-label">Execution</span>
-              <code v-if="detailTask.branch">{{ detailTask.branch }}</code>
-              <code v-if="detailTask.commit">{{ detailTask.commit.slice(0,12) }}</code>
-            </div>
-            <div class="side-block" v-if="detailTask.labels?.length">
-              <span class="side-label">Labels</span>
-              <div class="task-meta"><span v-for="l in detailTask.labels" :key="l" class="tag">{{ l }}</span></div>
-            </div>
-            <div class="side-actions">
-              <button class="btn ghost" @click="openEdit(detailTask)">Edit task</button>
-              <button v-if="detailTask.status === 'backlog'" class="btn" @click="move(detailTask, 'ready')">Move to Ready</button>
-              <button v-if="detailTask.status === 'review'" class="btn" @click="move(detailTask, 'done')">Approve result</button>
-              <button v-if="detailTask.status === 'review'" class="btn ghost" @click="move(detailTask, 'ready')">Reject result</button>
-              <button v-if="detailTask.status === 'blocked' || detailTask.failure_at" class="btn ghost" @click="move(detailTask, 'ready')">Retry</button>
-              <button class="btn ghost danger delete-task-btn" :disabled="detailTask.status === 'in_progress' || detailTask.status === 'claimed'" @click="removeTask(detailTask)">
-                {{ deleteTaskArmed ? 'Confirm delete' : 'Delete task' }}
-              </button>
-            </div>
-          </aside>
-
-          <main class="task-main">
-            <div v-if="detailTab === 'overview'" class="overview-pane">
-              <section>
-                <h4>Description</h4>
-                <p class="task-description">{{ detailTask.description || 'No description.' }}</p>
-              </section>
-              <section v-if="detailTask.context">
-                <h4>Background / context</h4>
-                <p class="pre">{{ detailTask.context }}</p>
-              </section>
-              <section v-if="detailTask.requirements?.length">
-                <h4>Requirements</h4><ul class="acceptance-list"><li v-for="a in detailTask.requirements" :key="a">{{ a }}</li></ul>
-              </section>
-              <section v-if="detailTask.constraints?.length">
-                <h4>Constraints</h4><ul class="acceptance-list"><li v-for="a in detailTask.constraints" :key="a">{{ a }}</li></ul>
-              </section>
-              <section v-if="detailTask.acceptance?.length">
-                <h4>Acceptance criteria</h4>
-                <ul class="acceptance-list"><li v-for="a in detailTask.acceptance" :key="a">{{ a }}</li></ul>
-              </section>
-              <section v-if="detailTask.verification?.length">
-                <h4>Verification</h4><ul class="acceptance-list"><li v-for="a in detailTask.verification" :key="a"><code>{{ a }}</code></li></ul>
-              </section>
-              <section v-if="detailTask.out_of_scope?.length">
-                <h4>Out of scope</h4><ul class="acceptance-list"><li v-for="a in detailTask.out_of_scope" :key="a">{{ a }}</li></ul>
-              </section>
-              <section v-if="detailTask.complexity_reason">
-                <h4>Complexity reason · C{{ detailTask.complexity }}</h4><p class="pre">{{ detailTask.complexity_reason }}</p>
-              </section>
-              <section v-if="detailTask.depends_on?.length || detailTask.write_scope?.length">
-                <h4>Scope & dependencies</h4>
-                <div v-if="detailTask.depends_on?.length" class="kv"><span>Depends on</span><b>{{ detailTask.depends_on.join(', ') }}</b></div>
-                <div v-if="detailTask.write_scope?.length" class="kv"><span>Write scope</span><b>{{ detailTask.write_scope.join(', ') }}</b></div>
-              </section>
-            </div>
-
-            <div v-else-if="detailTab === 'result'" class="result-pane">
-              <div v-if="pendingResult && detailTask.status === 'review'" class="result-actions">
-                <div><b>Review result</b><p>Approve the latest result or reject it and return the task to Ready.</p></div>
-                <div><button class="btn primary" @click="move(detailTask, 'done')">Approve</button><button class="btn ghost danger" @click="move(detailTask, 'ready')">Reject</button></div>
-              </div>
-              <div v-if="!results.length" class="empty-log">No result recorded yet.</div>
-              <div v-else class="result-list">
-                <article v-for="(r, idx) in results" :key="r.id" class="result-version">
-                  <header>
-                    <b>Result v{{ results.length - idx }}</b>
-                    <span>Attempt #{{ r.attempt_no }}</span>
-                    <span :class="['result-verdict', r.verdict]">{{ r.verdict }}</span>
-                    <time>{{ new Date(r.created_at).toLocaleString() }}</time>
-                  </header>
-                  <pre>{{ r.content }}</pre>
-                  <div v-if="r.feedback" :class="['result-feedback', r.verdict]">
-                    <b>Review feedback</b>
-                    <p>{{ r.feedback }}</p>
-                  </div>
-                  <small v-if="r.decided_at">Decided {{ new Date(r.decided_at).toLocaleString() }}<template v-if="r.decided_by"> by {{ r.decided_by }}</template></small>
-                </article>
-              </div>
-            </div>
-
-            <div v-else-if="detailTab === 'logs'" class="logs-pane">
-              <div class="log-toolbar">
-                <select v-model="selectedAttempt" @change="loadLogs">
-                  <option v-for="a in detail.attempts" :key="a.id" :value="a.id">Attempt #{{ a.attempt_no }} · {{ a.worker }} · {{ a.status }}</option>
-                </select>
-                <span class="log-count">{{ logs.length }} entries</span>
-                <button class="btn small ghost" @click="loadLogs">Refresh</button>
-              </div>
-              <div v-if="!detail.attempts?.length" class="empty-log">No attempts yet. Start the queue to see execution logs.</div>
-              <div v-else-if="!logs.length" class="empty-log">No log entries yet.</div>
-              <div v-else class="log-list">
-                <template v-for="(g, gi) in groupedLogs" :key="gi">
-                  <div v-if="g.type === 'tool'" :class="['log-tool-group', { failed: g.result?.level === 'error' }]">
-                    <div class="log-tool-head">
-                      <span class="log-dot"></span>
-                      <b>{{ g.name }}</b>
-                      <code v-if="g.args" :title="g.args">{{ g.args }}</code>
-                      <span class="log-tool-status">{{ g.result ? (g.result.level === 'error' ? 'failed' : 'done') : 'running' }}</span>
-                      <span class="log-tool-time">{{ new Date(g.call.created_at).toLocaleTimeString() }}</span>
-                    </div>
-                    <div v-if="g.result" class="log-tool-result">
-                      <pre><code class="hljs" v-html="highlight(g.result.content, g.lang)"></code></pre>
-                    </div>
-                  </div>
-                  <div v-else :class="['log-entry', g.log.level, g.log.kind]">
-                    <div class="log-head"><span>{{ new Date(g.log.created_at).toLocaleTimeString() }}</span><b>{{ g.log.kind.replace('_',' ') }}</b></div>
-                    <pre><code class="hljs" v-html="highlight(g.log.content, detectLanguage('', '', g.log.content))"></code></pre>
-                  </div>
-                </template>
-              </div>
-            </div>
-
-            <div v-else class="comments-pane">
-              <section>
-                <h4>Comments</h4>
-                <div class="comments">
-                  <div v-for="c in detail.comments" :key="c.id" class="comment"><b>{{ c.author }}</b><p>{{ c.body }}</p></div>
-                  <div v-if="!detail.comments?.length" class="muted">No comments yet.</div>
-                </div>
-                <div class="comment-box">
-                  <textarea v-model="comment" rows="2" placeholder="Write a comment…"></textarea>
-                  <button class="btn" @click="sendComment">Comment</button>
-                </div>
-              </section>
-              <section>
-                <h4>Activity</h4>
-                <div class="activity">
-                  <div v-for="e in detail.events" :key="e.id"><span>{{ e.actor }}</span> {{ e.type }} <em>{{ e.data }}</em></div>
-                  <div v-if="!detail.events?.length" class="muted">No activity yet.</div>
-                </div>
-              </section>
-            </div>
-          </main>
-        </div>
-      </div>
-    </div>
+    <BoardTaskDetailDialog
+      :detail="detail"
+      :detail-tab="detailTab"
+      :selected-attempt="selectedAttempt"
+      :logs="logs"
+      :live-logs="liveLogs"
+      :comment="comment"
+      :comment-busy="commentBusy"
+      :detail-more-open="detailMoreOpen"
+      @update:selected-attempt="selectedAttempt = $event"
+      @update:comment="comment = $event"
+      @update:detail-more-open="detailMoreOpen = $event"
+      @close="closeDetail"
+      @tab="detailTab = $event"
+      @comment="sendComment"
+      @move="move"
+      @edit="openEdit"
+      @blocker="openBlocker"
+      @related="openRelatedTask"
+      @delete="askDelete"
+    />
+    <BoardDeleteTaskDialog :open="deleteConfirmOpen" :task="detailTask" @close="deleteConfirmOpen = false" @confirm="confirmDelete"/>
   </section>
 </template>
