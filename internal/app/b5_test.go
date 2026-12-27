@@ -1,12 +1,10 @@
 package app
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
@@ -14,40 +12,9 @@ import (
 
 func TestTeamRestartResumesOnceWithoutPost(t *testing.T) {
 	ctx := t.Context()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	global := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(global), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	const yaml = `version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true, reasoning: false, effort: false}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-    workers:
-      - id: coder
-        model: fake/model
-        complexity: [1]
-        instances: 1
-    limits: {max_parallel: 1, max_iterations: 3}
-`
-	if err := os.WriteFile(global, []byte(yaml), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTeamConfig(t, 1)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, ".conclave", "conclave.db")
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)

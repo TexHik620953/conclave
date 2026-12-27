@@ -6,61 +6,40 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
-	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
 )
 
 func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
-	project := filepath.Join(root, "Summary Project")
-	if _, err := config.EnsureSeed(project); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr, err := tracker.New(st.DB(), project)
-	if err != nil {
-		t.Fatal(err)
-	}
+	project := filepath.Join(testHome(t), "Summary Project")
+	st, tr := testBoard(t, project)
 	ctx := t.Context()
 	now := time.Now()
 	long := strings.Repeat("context-block ", 600)
-	dep, err := tr.Create(ctx, tracker.CreateInput{
-		Title: "Dependency", Description: long, Context: long, Complexity: 2, Priority: 3,
-		Status: tracker.StatusReady, CreatedBy: "user", WriteScope: []string{"dep/file.go"},
-		Acceptance: []string{long},
-	}, "user")
-	if err != nil {
-		t.Fatal(err)
-	}
-	trackerTasks := []tracker.Task{*dep}
-	for i := 2; i <= 8; i++ {
+	runTasks := make([]domain.Task, 0, 8)
+	for i := 1; i <= 8; i++ {
 		in := tracker.CreateInput{
 			Title: fmt.Sprintf("Task %d", i), Description: long, Context: long, Complexity: 2, Priority: 3,
 			Status: tracker.StatusReady, CreatedBy: "user", WriteScope: []string{fmt.Sprintf("pkg%d/file.go", i)},
 			Acceptance: []string{long},
 		}
 		if i == 8 {
-			in.DependsOn = []string{dep.ID}
+			in.DependsOn = []string{runTasks[0].ID}
 		}
 		task, err := tr.Create(ctx, in, "user")
 		if err != nil {
 			t.Fatal(err)
 		}
-		trackerTasks = append(trackerTasks, *task)
+		runTasks = append(runTasks, domain.Task{
+			ID: task.ID, BoardID: task.ID, Title: task.Title, Spec: long, Acceptance: []string{long},
+			Complexity: 2, Priority: 3, WorkerID: "coder", Kind: "work", Status: domain.TaskPending,
+			VerifyOutput: long, Diff: long, Summary: long, Attempts: i,
+		})
 	}
 	transcript := make([]domain.Message, 0, 40)
 	for i := 0; i < 40; i++ {
@@ -80,14 +59,6 @@ func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
 	if err := st.SaveSession(ctx, sess); err != nil {
 		t.Fatal(err)
 	}
-	runTasks := make([]domain.Task, 0, len(trackerTasks))
-	for i, task := range trackerTasks {
-		runTasks = append(runTasks, domain.Task{
-			ID: task.ID, BoardID: task.ID, Title: task.Title, Spec: long, Acceptance: []string{long},
-			Complexity: 2, Priority: 3, WorkerID: "coder", Kind: "work", Status: domain.TaskPending,
-			VerifyOutput: long, Diff: long, Summary: long, Attempts: i + 1,
-		})
-	}
 	run := &domain.Run{
 		ID: "run_long", SessionID: sess.ID, Phase: domain.RunPaused, Goal: "Summary fixture",
 		OriginalGoal: "Summary fixture", Error: "fixture paused", MaxIterations: 4,
@@ -102,30 +73,11 @@ func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
 	}
 
 	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	}()
+	defer closeTestServer(s)
 	handler := s.Handler()
-	openBody, _ := json.Marshal(map[string]any{"path": project})
+	ws, _ := openTestProject(t, s, project)
+	wsID := ws.ID
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("open workspace: %d %s", w.Code, w.Body)
-	}
-	var opened struct {
-		Workspace struct {
-			ID string `json:"id"`
-		} `json:"workspace"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
-		t.Fatal(err)
-	}
-	wsID := opened.Workspace.ID
-
-	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/state?id="+wsID, nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("state: %d %s", w.Code, w.Body)
@@ -146,7 +98,7 @@ func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
 	if session == nil || session["messages"] != nil || session["conclave_messages"] != nil {
 		t.Fatalf("state session still carries transcript: %+v", session)
 	}
-	if int(session["message_count"].(float64)) != 40 || session["last_message_id"] != "m39" {
+	if session["message_count"] != float64(40) || session["last_message_id"] != "m39" {
 		t.Fatalf("session transcript metadata = %+v", session)
 	}
 	conclaveDTO, _ := statePayload["conclave"].(map[string]any)
@@ -161,7 +113,8 @@ func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
 	if first, _ := runTaskDTO[0].(map[string]any); first["spec"] != nil || first["diff"] != nil || first["verify_output"] != nil {
 		t.Fatalf("run summary still carries heavy task fields: %+v", first)
 	}
-	if server, _ := statePayload["server"].(map[string]any); server["generation"] == "" {
+	server, _ := statePayload["server"].(map[string]any)
+	if generation, _ := server["generation"].(string); generation == "" {
 		t.Fatalf("missing server generation: %+v", statePayload["server"])
 	}
 	if resources, _ := statePayload["resources"].(map[string]any); resources["board"] == nil || resources["transcript"] == nil {
@@ -204,51 +157,36 @@ func TestWorkspaceSummaryBoardAndTranscriptBudgets(t *testing.T) {
 		t.Fatalf("active blockers = %+v", blocked["blockers"])
 	}
 
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/transcript?id="+wsID+"&session_id=ses_long&mode=conclave&limit=10", nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("transcript: %d %s", w.Code, w.Body)
-	}
-	var page struct {
-		Messages   []domain.Message `json:"messages"`
-		Offset     int              `json:"offset"`
-		Total      int              `json:"total"`
-		HasOlder   bool             `json:"has_older"`
-		NextBefore *int             `json:"next_before"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Messages) != 10 || page.Offset != 30 || page.Total != 40 || !page.HasOlder || page.NextBefore == nil || *page.NextBefore != 30 {
-		t.Fatalf("latest page = offset %d total %d older %v next %v messages %d", page.Offset, page.Total, page.HasOlder, page.NextBefore, len(page.Messages))
-	}
-	if !strings.HasPrefix(page.Messages[0].Content, "TRANSCRIPT-SENTINEL-30") || !strings.HasPrefix(page.Messages[9].Content, "TRANSCRIPT-SENTINEL-39") {
-		t.Fatalf("latest page messages = %q .. %q", page.Messages[0].Content[:30], page.Messages[9].Content[:30])
-	}
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/transcript?id=%s&session_id=ses_long&mode=conclave&before=%d&limit=10", wsID, *page.NextBefore), nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("older transcript: %d %s", w.Code, w.Body)
-	}
-	page = struct {
-		Messages   []domain.Message `json:"messages"`
-		Offset     int              `json:"offset"`
-		Total      int              `json:"total"`
-		HasOlder   bool             `json:"has_older"`
-		NextBefore *int             `json:"next_before"`
-	}{}
-	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Messages) != 10 || page.Offset != 20 || page.NextBefore == nil || *page.NextBefore != 20 || !strings.HasPrefix(page.Messages[0].Content, "TRANSCRIPT-SENTINEL-20") {
-		t.Fatalf("older page = offset %d next %v first %q", page.Offset, page.NextBefore, page.Messages[0].Content[:30])
+	url := "/api/transcript?id=" + wsID + "&session_id=ses_long&mode=conclave&limit=10"
+	for _, offset := range []int{30, 20} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("transcript: %d %s", w.Code, w.Body)
+		}
+		var page struct {
+			Messages   []domain.Message `json:"messages"`
+			Offset     int              `json:"offset"`
+			Total      int              `json:"total"`
+			HasOlder   bool             `json:"has_older"`
+			NextBefore *int             `json:"next_before"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Messages) != 10 || page.Offset != offset || page.Total != 40 || !page.HasOlder || page.NextBefore == nil || *page.NextBefore != offset {
+			t.Fatalf("page %d: offset %d total %d older %v next %v messages %d", offset, page.Offset, page.Total, page.HasOlder, page.NextBefore, len(page.Messages))
+		}
+		for i, msg := range page.Messages {
+			if msg.Content != transcript[offset+i].Content {
+				t.Fatalf("unexpected transcript message at %d: %.30q", offset+i, msg.Content)
+			}
+		}
+		url += fmt.Sprintf("&before=%d", *page.NextBefore)
 	}
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/transcript?id="+wsID+"&session_id=stale&limit=10", nil))
 	if w.Code != http.StatusConflict {
 		t.Fatalf("stale session transcript = %d %s", w.Code, w.Body)
-	}
-	if _, err := os.Stat(project); err != nil {
-		t.Fatal(err)
 	}
 }

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,101 +8,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
 )
 
-func b7Git(t *testing.T, dir string, args ...string) string {
+func teamGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
-	return strings.TrimSpace(string(out))
-}
-
-func b7CopyTree(t *testing.T, src, dst string) {
-	t.Helper()
-	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, info.Mode().Perm())
-		}
-		in, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
-			return err
-		}
-		return out.Close()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestMovedWorkspaceNeedsConfirmationBeforeResumingOldPaths(t *testing.T) {
 	ctx := t.Context()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	global := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(global), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(global, []byte(`version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-    workers:
-      - id: coder
-        model: fake/model
-        complexity: [1]
-        instances: 1
-    limits: {max_parallel: 1, max_iterations: 3}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	oldDir := t.TempDir()
-	b7Git(t, oldDir, "init", "-q")
-	b7Git(t, oldDir, "config", "user.email", "b7@example.com")
-	b7Git(t, oldDir, "config", "user.name", "b7")
-	b7Git(t, oldDir, "config", "core.autocrlf", "false")
-	if err := os.WriteFile(filepath.Join(oldDir, "README.md"), []byte("base\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b7Git(t, oldDir, "add", ".")
-	b7Git(t, oldDir, "commit", "-qm", "init")
-	b7Git(t, oldDir, "remote", "add", "origin", "https://example.com/team/moved.git")
-	if err := os.MkdirAll(filepath.Join(oldDir, ".conclave"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeTeamConfig(t, 1)
+	oldDir := teamRepo(t)
+	teamGit(t, oldDir, "remote", "add", "origin", "https://example.com/team/moved.git")
 	st, err := store.Open(filepath.Join(oldDir, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -138,8 +61,10 @@ profiles:
 	}
 
 	movedDir := filepath.Join(t.TempDir(), "Moved Project")
-	b7CopyTree(t, oldDir, movedDir)
-	b7Git(t, movedDir, "remote", "remove", "origin")
+	if err := os.CopyFS(movedDir, os.DirFS(oldDir)); err != nil {
+		t.Fatal(err)
+	}
+	teamGit(t, movedDir, "remote", "remove", "origin")
 
 	a, err := New(ctx, movedDir, "")
 	if err != nil {

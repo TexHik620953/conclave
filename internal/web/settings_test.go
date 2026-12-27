@@ -95,10 +95,7 @@ server:
 }
 
 func TestConfigWorkspaceProfileOverride(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
+	root := testHome(t)
 	global := config.GlobalPath()
 	if err := os.MkdirAll(filepath.Dir(global), 0o700); err != nil {
 		t.Fatal(err)
@@ -142,30 +139,11 @@ profiles:
 	if err := os.WriteFile(filepath.Join(project, ".conclave", "config.yaml"), []byte(projectRaw), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	openBody, _ := json.Marshal(map[string]any{"path": project})
 	s := NewServer()
-	closeServer := func(server *Server) {
-		for _, ws := range server.workspaces {
-			_ = ws.App.Close()
-		}
-		server.global.Close()
-	}
-	defer func() { closeServer(s) }()
+	defer func() { closeTestServer(s) }()
+	ws, _ := openTestProject(t, s, project)
 	w := httptest.NewRecorder()
-	s.openWorkspace(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("open: %d %s", w.Code, w.Body)
-	}
-	var opened struct {
-		Workspace struct {
-			ID string `json:"id"`
-		} `json:"workspace"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
-		t.Fatal(err)
-	}
-	w = httptest.NewRecorder()
-	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+opened.Workspace.ID, nil))
+	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+ws.ID, nil))
 	var cfgResp struct {
 		Profiles    map[string]config.Profile  `json:"profiles"`
 		Overrides   []string                   `json:"workspace_overrides"`
@@ -182,7 +160,7 @@ profiles:
 	}
 	updated := cfgResp.Profiles["default"]
 	updated.Agent.Effort = "high"
-	body, _ := json.Marshal(map[string]any{"name": "default", "profile": updated, "workspace_id": opened.Workspace.ID})
+	body, _ := json.Marshal(map[string]any{"name": "default", "profile": updated, "workspace_id": ws.ID})
 	w = httptest.NewRecorder()
 	s.configProfile(w, httptest.NewRequest(http.MethodPost, "/api/config/profile", bytes.NewReader(body)))
 	if w.Code != http.StatusOK {
@@ -206,15 +184,14 @@ profiles:
 	if glob.Profiles["default"].Agent.Effort != "medium" {
 		t.Fatalf("global profile was modified: %#v", glob.Profiles["default"])
 	}
-	closeServer(s)
+	closeTestServer(s)
 	s = NewServer()
-	w = httptest.NewRecorder()
-	s.openWorkspace(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("reopen: %d %s", w.Code, w.Body)
+	reopened, _ := openTestProject(t, s, project)
+	if reopened.ID != ws.ID {
+		t.Fatalf("workspace ID after restart = %s, want %s", reopened.ID, ws.ID)
 	}
 	w = httptest.NewRecorder()
-	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+opened.Workspace.ID, nil))
+	s.configGet(w, httptest.NewRequest(http.MethodGet, "/api/config?id="+ws.ID, nil))
 	cfgResp.Permissions = nil
 	if err := json.Unmarshal(w.Body.Bytes(), &cfgResp); err != nil {
 		t.Fatal(err)

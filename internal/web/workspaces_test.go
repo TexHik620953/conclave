@@ -11,17 +11,9 @@ import (
 )
 
 func TestWorkspaceCreateAndReopen(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
+	root := testHome(t)
 	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	}()
+	defer closeTestServer(s)
 	open := func(path string, create bool, status int) {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{"path": path, "create": create, "new_only": true})

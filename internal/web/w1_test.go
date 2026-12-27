@@ -5,51 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/tracker"
 )
-
-func openTestWorkspace(t *testing.T) (*Server, *workspace) {
-	t.Helper()
-	root := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
-	project := filepath.Join(root, "W1 Project")
-	if _, err := config.EnsureSeed(project); err != nil {
-		t.Fatal(err)
-	}
-	s := NewServer()
-	t.Cleanup(func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	})
-	body, _ := json.Marshal(map[string]any{"path": project})
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(body)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("open workspace: %d %s", w.Code, w.Body)
-	}
-	var opened struct {
-		Workspace struct {
-			ID string `json:"id"`
-		} `json:"workspace"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
-		t.Fatal(err)
-	}
-	ws := s.get(opened.Workspace.ID)
-	if ws == nil {
-		t.Fatal("workspace missing")
-	}
-	return s, ws
-}
 
 func TestIdempotentCommandReplaysAndRejectsReuse(t *testing.T) {
 	s, ws := openTestWorkspace(t)

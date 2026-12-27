@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,49 +18,98 @@ import (
 	"github.com/texhik/conclave/internal/tracker"
 )
 
-// TestSyntheticFixtureCoversDeliveryScenarios builds the P0 synthetic fixture
-// from the delivery plan in a temporary directory only: temporary Git, SQLite,
-// stub model config, 7 done tasks and 1 cancelled, resolved blockers, a rejected
-// attempt with a retry, a long message, a finish_run tool result and an old
-// checkpoint. It contains no user data or secrets.
-func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
+func testHome(t *testing.T) string {
+	t.Helper()
 	root := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", root)
 	t.Setenv("HOME", root)
 	t.Setenv("USERPROFILE", root)
-	project := filepath.Join(root, "Synthetic Fixture")
-	if err := os.MkdirAll(project, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gitRun := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", project}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
-	gitRun("init", "-q")
-	gitRun("config", "user.email", "fixture@example.com")
-	gitRun("config", "user.name", "fixture")
-	gitRun("config", "core.autocrlf", "false")
-	if err := os.WriteFile(filepath.Join(project, "README.md"), []byte("fixture\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	gitRun("add", ".")
-	gitRun("commit", "-qm", "init")
+	return root
+}
+
+func testStore(t *testing.T, project string) *store.Store {
+	t.Helper()
 	if _, err := config.EnsureSeed(project); err != nil {
 		t.Fatal(err)
 	}
-
-	ctx := t.Context()
 	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tests close the database before reopening the project. Also close it
+	// on setup failures so Windows can remove the temporary directory.
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func testBoard(t *testing.T, project string) (*store.Store, *tracker.Service) {
+	t.Helper()
+	st := testStore(t, project)
 	tr, err := tracker.New(st.DB(), project)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return st, tr
+}
+
+func moveTestTask(t *testing.T, tr *tracker.Service, id string, statuses ...tracker.TaskStatus) {
+	t.Helper()
+	for _, status := range statuses {
+		if _, err := tr.Transition(t.Context(), id, status, "test"); err != nil {
+			t.Fatalf("transition %s -> %s: %v", id, status, err)
+		}
+	}
+}
+
+func finishTestTask(t *testing.T, tr *tracker.Service, id string) {
+	t.Helper()
+	moveTestTask(t, tr, id, tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
+}
+
+func closeTestServer(s *Server) {
+	for _, ws := range s.workspaces {
+		_ = ws.App.Close()
+	}
+	s.global.Close()
+}
+
+func openTestProject(t *testing.T, s *Server, project string) (*workspace, []byte) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"path": project})
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("open workspace: %d %s", w.Code, w.Body)
+	}
+	var opened struct{ Workspace struct{ ID string } }
+	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
+		t.Fatal(err)
+	}
+	ws := s.get(opened.Workspace.ID)
+	if ws == nil {
+		t.Fatal("opened workspace is missing")
+	}
+	return ws, w.Body.Bytes()
+}
+
+func openTestWorkspace(t *testing.T) (*Server, *workspace) {
+	t.Helper()
+	testHome(t)
+	project := t.TempDir()
+	s := NewServer()
+	t.Cleanup(func() { closeTestServer(s) })
+	ws, _ := openTestProject(t, s, project)
+	return s, ws
+}
+
+// Exercise the delivery fixture across a database reopen: historical blockers,
+// a rejected attempt, a long transcript, finish_run and an old checkpoint.
+func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
+	project := filepath.Join(testHome(t), "Synthetic Fixture")
+	initTestRepo(t, project)
+	writeTestModels(t, "http://127.0.0.1:1")
+	ctx := t.Context()
+	st, tr := testBoard(t, project)
 	now := time.Now()
 	sess := &domain.Session{
 		ID: "ses_fixture", Title: "Synthetic P0 fixture", Cwd: project, Mode: domain.ModeConclave,
@@ -76,52 +124,27 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	createTask := func(in tracker.CreateInput) tracker.Task {
+	createTask := func(title string, deps ...string) *tracker.Task {
 		t.Helper()
-		if in.Status == "" {
-			in.Status = tracker.StatusReady
-		}
-		if in.Complexity == 0 {
-			in.Complexity = 2
-		}
-		if in.Priority == 0 {
-			in.Priority = 3
-		}
-		if in.CreatedBy == "" {
-			in.CreatedBy = "user"
-		}
-		task, err := tr.Create(ctx, in, "user")
+		task, err := tr.Create(ctx, tracker.CreateInput{
+			Title: title, DependsOn: deps, RunID: "run_fixture", BatchID: "run_fixture",
+			Status: tracker.StatusReady, Complexity: 2, Priority: 3, CreatedBy: "user",
+		}, "user")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return *task
-	}
-	moveTo := func(id string, statuses ...tracker.TaskStatus) tracker.Task {
-		t.Helper()
-		var task *tracker.Task
-		for _, status := range statuses {
-			updated, err := tr.Transition(ctx, id, status, "fixture")
-			if err != nil {
-				t.Fatalf("transition %s -> %s: %v", id, status, err)
-			}
-			task = updated
-		}
-		if task == nil {
-			task, _ = tr.Get(ctx, id)
-		}
-		return *task
+		return task
 	}
 
 	// Resolved blocker: the child was blocked by its dependency, then unblocked
 	// and completed when the dependency became Done.
-	dep := createTask(tracker.CreateInput{Title: "Dependency task", RunID: "run_fixture", BatchID: "run_fixture"})
-	child := createTask(tracker.CreateInput{Title: "Child with resolved blocker", DependsOn: []string{dep.ID}, RunID: "run_fixture", BatchID: "run_fixture"})
-	moveTo(dep.ID, tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
-	childRef, err := tr.Get(ctx, child.ID)
+	dep := createTask("Dependency task")
+	child := createTask("Child with resolved blocker", dep.ID)
+	finishTestTask(t, tr, dep.ID)
+	child, err := tr.Get(ctx, child.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	child = *childRef
 	resolved := false
 	for _, blocker := range child.Blockers {
 		if blocker.RefID == dep.ID && blocker.ResolvedAt != nil {
@@ -131,24 +154,24 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 	if !resolved {
 		t.Fatalf("fixture lost resolved dependency blocker: %+v", child.Blockers)
 	}
-	moveTo(child.ID, tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
+	finishTestTask(t, tr, child.ID)
 
 	// Rejected result with a retry: the first attempt is rejected into Ready,
 	// the second attempt completes.
-	retry := createTask(tracker.CreateInput{Title: "Rejected then retried", RunID: "run_fixture", BatchID: "run_fixture"})
+	retry := createTask("Rejected then retried")
 	claimed, err := tr.ClaimNextIn(ctx, tracker.ProjectScope, "coder", nil, time.Minute)
 	if err != nil || claimed == nil || claimed.ID != retry.ID {
 		t.Fatalf("claim retry task: %#v %v", claimed, err)
 	}
-	moveTo(retry.ID, tracker.StatusInProgress)
+	moveTestTask(t, tr, retry.ID, tracker.StatusInProgress)
 	if _, err := tr.SaveResult(ctx, retry.ID, "att_1", 1, "first attempt"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tr.TransitionAt(ctx, retry.ID, 0, tracker.StatusReview, "coder", ""); err != nil {
 		t.Fatal(err)
 	}
-	reviewed := moveTo(retry.ID, tracker.StatusReady)
-	results, err := tr.Results(ctx, reviewed.ID)
+	moveTestTask(t, tr, retry.ID, tracker.StatusReady)
+	results, err := tr.Results(ctx, retry.ID)
 	if err != nil || len(results) == 0 || results[0].Verdict != "rejected" {
 		t.Fatalf("rejected retry result = %+v %v", results, err)
 	}
@@ -156,15 +179,13 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 	if err != nil || claimed == nil || claimed.ID != retry.ID {
 		t.Fatalf("second claim: %#v %v", claimed, err)
 	}
-	moveTo(retry.ID, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
+	moveTestTask(t, tr, retry.ID, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
 
-	done := 3 // dependency, child, retried task
-	for done < 7 {
-		task := createTask(tracker.CreateInput{Title: fmt.Sprintf("Completed task %d", done+1), RunID: "run_fixture", BatchID: "run_fixture"})
-		moveTo(task.ID, tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone)
-		done++
+	for i := 4; i <= 7; i++ {
+		task := createTask(fmt.Sprintf("Completed task %d", i))
+		finishTestTask(t, tr, task.ID)
 	}
-	cancelled := createTask(tracker.CreateInput{Title: "Cancelled task", RunID: "run_fixture", BatchID: "run_fixture"})
+	cancelled := createTask("Cancelled task")
 	if _, err := tr.TransitionAt(ctx, cancelled.ID, 0, tracker.StatusCancelled, "user", "superseded"); err != nil {
 		t.Fatal(err)
 	}
@@ -189,40 +210,26 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 	}
 
 	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	}()
-	handler := s.Handler()
-	openBody, _ := json.Marshal(map[string]any{"path": project})
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("open fixture: %d %s", w.Code, w.Body)
-	}
+	defer closeTestServer(s)
+	ws, summary := openTestProject(t, s, project)
 	var opened struct {
-		Workspace struct {
-			ID string `json:"id"`
-		} `json:"workspace"`
 		State struct {
 			Session struct {
 				MessageCount int `json:"message_count"`
 			} `json:"session"`
 		} `json:"state"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
+	if err := json.Unmarshal(summary, &opened); err != nil {
 		t.Fatal(err)
 	}
-	if len(w.Body.Bytes()) > 30*1024 {
-		t.Fatalf("fixture summary is %d bytes", len(w.Body.Bytes()))
+	if len(summary) > 30*1024 {
+		t.Fatalf("fixture summary is %d bytes", len(summary))
 	}
 	if opened.State.Session.MessageCount != 3 {
 		t.Fatalf("fixture session message_count = %d", opened.State.Session.MessageCount)
 	}
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/board?id="+opened.Workspace.ID, nil))
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/board?id="+ws.ID, nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("board fixture: %d %s", w.Code, w.Body)
 	}
@@ -232,7 +239,7 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &board); err != nil {
 		t.Fatal(err)
 	}
-	var doneCount, cancelledCount, resolvedBlockers int
+	var doneCount, cancelledCount int
 	for _, task := range board.Tasks {
 		switch task.Status {
 		case tracker.StatusDone:
@@ -240,19 +247,12 @@ func TestSyntheticFixtureCoversDeliveryScenarios(t *testing.T) {
 		case tracker.StatusCancelled:
 			cancelledCount++
 		}
-		for _, blocker := range task.Blockers {
-			returned, err := tr.Get(ctx, task.ID)
-			if err == nil {
-				for _, full := range returned.Blockers {
-					if full.Kind == blocker.Kind && full.RefID == blocker.RefID && full.ResolvedAt != nil {
-						resolvedBlockers++
-					}
-				}
-			}
+		if len(task.Blockers) != 0 {
+			t.Fatalf("terminal task %s exposes blockers: %+v", task.ID, task.Blockers)
 		}
 	}
-	if doneCount != 7 || cancelledCount != 1 || resolvedBlockers != 0 {
-		t.Fatalf("fixture counts: done=%d cancelled=%d active-blockers=%d", doneCount, cancelledCount, resolvedBlockers)
+	if doneCount != 7 || cancelledCount != 1 || len(board.Tasks) != 8 {
+		t.Fatalf("fixture counts: done=%d cancelled=%d total=%d", doneCount, cancelledCount, len(board.Tasks))
 	}
 	if _, err := os.Stat(oldCheckpoint); err != nil {
 		t.Fatal(err)

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/questions"
-	"github.com/texhik/conclave/internal/store"
 	"github.com/texhik/conclave/internal/tracker"
 	"github.com/texhik/conclave/internal/usage"
 )
@@ -32,12 +30,8 @@ func browserRoot(t *testing.T) (string, []string) {
 	if !*browser {
 		t.Skip("run npm run test:browser in web")
 	}
-	root := t.TempDir()
 	browserEnv := os.Environ()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
-	return root, browserEnv
+	return testHome(t), browserEnv
 }
 
 func TestWorkspaceBrowser(t *testing.T) {
@@ -73,13 +67,7 @@ func TestWorkspaceBrowser(t *testing.T) {
 func TestTeamBrowser(t *testing.T) {
 	root, env := browserRoot(t)
 	project := filepath.Join(root, "Team Project")
-	if _, err := config.EnsureSeed(project); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := testStore(t, project)
 	ctx := t.Context()
 	now := time.Now()
 	for _, phase := range []domain.RunPhase{domain.RunCompleted, domain.RunCancelled, domain.RunFailed, domain.RunPaused, domain.RunPlanning, domain.RunApproval} {
@@ -150,11 +138,11 @@ func TestChatBrowser(t *testing.T) {
 		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Answer %d\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", n)
 	}))
 	defer provider.Close()
-	writeBrowserModels(t, provider.URL)
+	writeTestModels(t, provider.URL)
 	runBrowser(t, env, "chat", root)
 }
 
-func writeBrowserModels(t *testing.T, url string) {
+func writeTestModels(t *testing.T, url string) {
 	t.Helper()
 	path := config.GlobalPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -187,20 +175,14 @@ profiles:
 func offlineBrowserRoot(t *testing.T) (string, []string) {
 	t.Helper()
 	root, env := browserRoot(t)
-	writeBrowserModels(t, "http://127.0.0.1:1")
+	writeTestModels(t, "http://127.0.0.1:1")
 	return root, env
 }
 
 func TestW2Browser(t *testing.T) {
 	root, env := browserRoot(t)
 	project := filepath.Join(root, "W2 Project")
-	if _, err := config.EnsureSeed(project); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := testStore(t, project)
 	ctx := t.Context()
 	now := time.Now()
 	messages := make([]domain.Message, 0, 120)
@@ -227,13 +209,7 @@ func TestW2Browser(t *testing.T) {
 func TestW4Browser(t *testing.T) {
 	root, env := browserRoot(t)
 	project := filepath.Join(root, "W4 Project")
-	if _, err := config.EnsureSeed(project); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := testStore(t, project)
 	ctx := t.Context()
 	now := time.Now()
 	session := &domain.Session{
@@ -323,10 +299,7 @@ server:
 func TestUsageBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Usage Project")
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, tr := testBoard(t, project)
 	ctx := t.Context()
 	base := time.Now().UTC().Add(-3 * time.Hour)
 	for _, session := range []*domain.Session{
@@ -341,10 +314,6 @@ func TestUsageBrowser(t *testing.T) {
 	start := base.Add(2 * time.Hour).Truncate(time.Second)
 	if _, err := st.DB().ExecContext(ctx, `INSERT INTO runs(id,session_id,phase,data,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
 		"run_browser", "ses_alpha", "completed", "{}", start.Format(time.RFC3339Nano), start.Add(time.Minute).Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
-	tr, err := tracker.New(st.DB(), project)
-	if err != nil {
 		t.Fatal(err)
 	}
 	task, err := tr.Create(ctx, tracker.CreateInput{Title: "Metric task", Complexity: 1, Status: tracker.StatusReview, CreatedBy: "user"}, "user")
@@ -395,15 +364,8 @@ func TestAgentsBrowser(t *testing.T) {
 func TestQuestionsBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Questions Project")
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, tr := testBoard(t, project)
 	ctx := t.Context()
-	tr, err := tracker.New(st.DB(), project)
-	if err != nil {
-		t.Fatal(err)
-	}
 	task, err := tr.Create(ctx, tracker.CreateInput{Title: "Implement feature", Complexity: 2, Status: tracker.StatusReady, CreatedBy: "worker"}, "worker")
 	if err != nil {
 		t.Fatal(err)
@@ -452,15 +414,8 @@ func TestQuestionsBrowser(t *testing.T) {
 func TestBoardBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Board Project")
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, tr := testBoard(t, project)
 	ctx := t.Context()
-	tr, err := tracker.New(st.DB(), project)
-	if err != nil {
-		t.Fatal(err)
-	}
 	task, err := tr.Create(ctx, tracker.CreateInput{
 		Title: "Implement API", Description: "Build endpoints", Context: "Backend context",
 		Complexity: 3, Priority: 5, Status: tracker.StatusReady, Component: "backend",
@@ -515,24 +470,9 @@ func TestBoardBrowser(t *testing.T) {
 func TestBoardHistoryBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "History Project")
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st, tr := testBoard(t, project)
 	ctx := t.Context()
-	tr, err := tracker.New(st.DB(), project)
-	if err != nil {
-		t.Fatal(err)
-	}
-	moveDone := func(id string) {
-		t.Helper()
-		for _, status := range []tracker.TaskStatus{tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone} {
-			if _, err := tr.Transition(ctx, id, status, "test"); err != nil {
-				t.Fatalf("transition %s: %v", id, err)
-			}
-		}
-	}
-	doneIDs := map[string]string{}
+	var secondID string
 	for i := 1; i <= 5; i++ {
 		title := fmt.Sprintf("Completed task %d", i)
 		task, err := tr.Create(ctx, tracker.CreateInput{
@@ -542,8 +482,10 @@ func TestBoardHistoryBrowser(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		moveDone(task.ID)
-		doneIDs[title] = task.ID
+		finishTestTask(t, tr, task.ID)
+		if i == 2 {
+			secondID = task.ID
+		}
 	}
 	old, err := tr.Create(ctx, tracker.CreateInput{
 		Title: "Old replaced task", Description: "Superseded requirement", Complexity: 1, Priority: 3,
@@ -563,11 +505,7 @@ func TestBoardHistoryBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, status := range []tracker.TaskStatus{tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview} {
-		if _, err := tr.Transition(ctx, replacement.ID, status, "test"); err != nil {
-			t.Fatal(err)
-		}
-	}
+	moveTestTask(t, tr, replacement.ID, tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview)
 	if _, err := tr.SaveResult(ctx, replacement.ID, "att_done", 1, "Implemented and verified"); err != nil {
 		t.Fatal(err)
 	}
@@ -577,10 +515,7 @@ func TestBoardHistoryBrowser(t *testing.T) {
 	if err := tr.SetExecution(ctx, replacement.ID, "feature/replacement", "abc123def456", "run_alpha"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.Transition(ctx, replacement.ID, tracker.StatusDone, "test"); err != nil {
-		t.Fatal(err)
-	}
-	doneIDs["Replacement task"] = replacement.ID
+	moveTestTask(t, tr, replacement.ID, tracker.StatusDone)
 	beta, err := tr.Create(ctx, tracker.CreateInput{
 		Title: "Run beta task", Description: "Second run", Complexity: 1, Priority: 3,
 		Status: tracker.StatusReady, CreatedBy: "master", RunID: "run_beta", BatchID: "run_beta",
@@ -588,12 +523,11 @@ func TestBoardHistoryBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	moveDone(beta.ID)
-	doneIDs["Run beta task"] = beta.ID
+	finishTestTask(t, tr, beta.ID)
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runBrowser(t, env, "board-history", project, old.ID, replacement.ID, doneIDs["Completed task 2"])
+	runBrowser(t, env, "board-history", project, old.ID, replacement.ID, secondID)
 }
 
 func runGitTest(t *testing.T, dir string, args ...string) string {
@@ -606,44 +540,10 @@ func runGitTest(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-func copyBrowserTree(t *testing.T, src, dst string) {
-	t.Helper()
-	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if info.IsDir() {
-			return os.MkdirAll(target, info.Mode().Perm())
-		}
-		in, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
-			return err
-		}
-		return out.Close()
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestProjectBindingBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	oldProject := filepath.Join(root, "old", "Moved App")
-	initBrowserRepo(t, oldProject)
+	initTestRepo(t, oldProject)
 	runGitTest(t, oldProject, "remote", "add", "origin", "https://example.com/team/moved.git")
 	a, err := app.New(t.Context(), oldProject, "")
 	if err != nil {
@@ -658,12 +558,14 @@ func TestProjectBindingBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved := filepath.Join(root, "new", "Moved App")
-	copyBrowserTree(t, oldProject, moved)
+	if err := os.CopyFS(moved, os.DirFS(oldProject)); err != nil {
+		t.Fatal(err)
+	}
 	runGitTest(t, moved, "remote", "remove", "origin")
 	runBrowser(t, env, "binding", moved, project.ID, task.ID)
 }
 
-func initBrowserRepo(t *testing.T, project string) {
+func initTestRepo(t *testing.T, project string) {
 	t.Helper()
 	if err := os.MkdirAll(project, 0o755); err != nil {
 		t.Fatal(err)
@@ -685,7 +587,7 @@ func initBrowserRepo(t *testing.T, project string) {
 func TestTeamApplyBrowser(t *testing.T) {
 	root, env := offlineBrowserRoot(t)
 	project := filepath.Join(root, "Apply Project")
-	initBrowserRepo(t, project)
+	initTestRepo(t, project)
 	branch := strings.TrimSpace(runGitTest(t, project, "rev-parse", "--abbrev-ref", "HEAD"))
 	runGitTest(t, project, "checkout", "-qb", "integration")
 	if err := os.WriteFile(filepath.Join(project, "result.txt"), []byte("applied result\n"), 0o600); err != nil {
@@ -695,10 +597,7 @@ func TestTeamApplyBrowser(t *testing.T) {
 	runGitTest(t, project, "commit", "-qm", "integration result")
 	runGitTest(t, project, "checkout", "-q", branch)
 	ctx := t.Context()
-	st, err := store.Open(filepath.Join(project, ".conclave", "conclave.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	st := testStore(t, project)
 	now := time.Now()
 	sess := &domain.Session{
 		ID: "ses_apply", Title: "Apply demo", Cwd: project, Mode: domain.ModeConclave,
@@ -726,12 +625,7 @@ func TestTeamApplyBrowser(t *testing.T) {
 func runBrowser(t *testing.T, browserEnv []string, script string, args ...string) {
 	t.Helper()
 	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	}()
+	defer closeTestServer(s)
 	srv := httptest.NewServer(s.Handler())
 	defer srv.Close()
 	cmd := exec.CommandContext(t.Context(), "node", append([]string{"../../web/e2e/" + script + ".mjs", srv.URL}, args...)...)

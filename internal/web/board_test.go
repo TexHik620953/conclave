@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/texhik/conclave/internal/questions"
@@ -13,38 +12,9 @@ import (
 )
 
 func TestBoardHandlers(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", root)
-	t.Setenv("HOME", root)
-	t.Setenv("USERPROFILE", root)
-	s := NewServer()
-	defer func() {
-		for _, ws := range s.workspaces {
-			_ = ws.App.Close()
-		}
-		s.global.Close()
-	}()
-
-	path := filepath.Join(root, "board")
-	openBody, _ := json.Marshal(map[string]any{"path": path, "create": true})
-	w := httptest.NewRecorder()
-	s.openWorkspace(w, httptest.NewRequest(http.MethodPost, "/api/workspace/open", bytes.NewReader(openBody)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("open workspace: %d %s", w.Code, w.Body)
-	}
-	var opened struct {
-		Workspace struct {
-			ID string `json:"id"`
-		} `json:"workspace"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &opened); err != nil {
-		t.Fatal(err)
-	}
-	ws := s.get(opened.Workspace.ID)
-	if ws == nil {
-		t.Fatal("opened workspace is missing")
-	}
-	task, err := ws.App.Tracker().Create(t.Context(), tracker.CreateInput{
+	s, ws := openTestWorkspace(t)
+	tr := ws.App.Tracker()
+	task, err := tr.Create(t.Context(), tracker.CreateInput{
 		Title: "Empty arrays", Complexity: 2, Priority: 3, Status: tracker.StatusBacklog, CreatedBy: "user",
 	}, "user")
 	if err != nil {
@@ -53,7 +23,6 @@ func TestBoardHandlers(t *testing.T) {
 	if len(task.AllowedTransitions) != 2 || task.AllowedTransitions[0] != tracker.StatusReady || task.AllowedTransitions[1] != tracker.StatusCancelled {
 		t.Fatalf("allowed transitions = %v", task.AllowedTransitions)
 	}
-	tr := ws.App.Tracker()
 	if _, err := tr.Transition(t.Context(), task.ID, tracker.StatusReady, "user"); err != nil {
 		t.Fatal(err)
 	}
@@ -65,11 +34,7 @@ func TestBoardHandlers(t *testing.T) {
 	if err := tr.SetDependencies(t.Context(), task.ID, []string{dep.ID}, "user"); err != nil {
 		t.Fatal(err)
 	}
-	for _, status := range []tracker.TaskStatus{tracker.StatusClaimed, tracker.StatusInProgress, tracker.StatusReview, tracker.StatusDone} {
-		if _, err := tr.Transition(t.Context(), dep.ID, status, "test"); err != nil {
-			t.Fatal(err)
-		}
-	}
+	finishTestTask(t, tr, dep.ID)
 	if err := tr.RefreshDependencyBlockers(t.Context(), task.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +45,7 @@ func TestBoardHandlers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w = httptest.NewRecorder()
+	w := httptest.NewRecorder()
 	s.boardTaskDetail(w, httptest.NewRequest(http.MethodGet, "/api/board/task/detail?id="+ws.ID+"&task="+task.ID, nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("detail: %d %s", w.Code, w.Body)

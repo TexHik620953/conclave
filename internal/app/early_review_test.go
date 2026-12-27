@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/texhik/conclave/internal/config"
 	"github.com/texhik/conclave/internal/domain"
 	"github.com/texhik/conclave/internal/llm"
 	"github.com/texhik/conclave/internal/tracker"
@@ -196,68 +195,10 @@ func firstLine(s string) string {
 }
 
 func TestEarlyBranchReviewKeepsUnrelatedWorkerRunning(t *testing.T) {
-	ctx := t.Context()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	global := config.GlobalPath()
-	if err := os.MkdirAll(filepath.Dir(global), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	const yaml = `version: 1
-default_profile: default
-providers:
-  fake:
-    base_url: http://127.0.0.1:1/v1
-    max_parallel: 2
-    models:
-      model:
-        context: 8192
-        max_output: 1024
-        capabilities: {tools: true, reasoning: false, effort: false}
-profiles:
-  default:
-    agent: {model: fake/model, effort: medium}
-    master: {model: fake/model, effort: high}
-    workers:
-      - id: coder
-        model: fake/model
-        complexity: [1]
-        instances: 2
-    limits: {max_parallel: 2, max_iterations: 3}
-`
-	if err := os.WriteFile(global, []byte(yaml), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	b7Git(t, dir, "init", "-q")
-	b7Git(t, dir, "config", "user.email", "early@example.com")
-	b7Git(t, dir, "config", "user.name", "early")
-	b7Git(t, dir, "config", "core.autocrlf", "false")
-	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("base\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b7Git(t, dir, "add", ".")
-	b7Git(t, dir, "commit", "-qm", "init")
-
+	writeTeamConfig(t, 2)
 	client := newEarlyReviewClient()
-	a, err := New(ctx, dir, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = a.Close() })
-	a.mu.Lock()
-	a.clients = map[string]llm.Client{"fake": client}
-	a.mu.Unlock()
-
+	a := startTestTeam(t, client, "create two independent files")
 	svc := a.Conclave()
-	if err := svc.Send(ctx, "create two independent files"); err != nil {
-		t.Fatal(err)
-	}
-	if svc.Snapshot().Run.Phase != domain.RunApproval {
-		t.Fatalf("phase after plan = %s", svc.Snapshot().Run.Phase)
-	}
-	if err := svc.Approve(ctx); err != nil {
-		t.Fatal(err)
-	}
 	select {
 	case <-client.bStarted:
 	case <-time.After(10 * time.Second):
