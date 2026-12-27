@@ -225,5 +225,11 @@ func (s *Service) finalize(ctx context.Context, o Outcome, recovery bool) (strin
 	}
 	s.refreshDependents(ctx, o.TaskID)
 	s.publishBoard("task " + o.TaskID + ": " + string(o.To))
+	if s.bus != nil {
+		s.bus.Publish(domain.Event{
+			Type: "task.finished", TaskID: o.TaskID, RunID: o.RunID,
+			Payload: map[string]any{"outcome": status, "status": string(o.To)},
+		})
+	}
 	return id, nil
 }

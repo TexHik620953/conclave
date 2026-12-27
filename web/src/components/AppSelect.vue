@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { Check, ChevronDown } from '@lucide/vue'
+import { placeMenu as position } from '../placeMenu'
 
 const props = defineProps({
   modelValue: { default: '' },
@@ -32,15 +33,7 @@ function toggle() {
 function placeMenu() {
   const list = menu.value
   if (!list || !trigger.value) return
-  const rect = trigger.value.getBoundingClientRect()
-  const above = Math.floor(rect.top) - 16
-  const below = innerHeight - Math.ceil(rect.bottom) - 16
-  const up = below < Math.min(list.scrollHeight + 2, 280) && above > below
-  list.style.minWidth = `${Math.min(Math.ceil(rect.width), innerWidth - 24)}px`
-  list.style.maxHeight = `${Math.max(0, Math.min(280, up ? above : below))}px`
-  list.style.left = `${Math.max(12, Math.min(Math.round(rect.left), innerWidth - list.offsetWidth - 12))}px`
-  list.style.top = up ? 'auto' : `${Math.ceil(rect.bottom) + 4}px`
-  list.style.bottom = up ? `${innerHeight - Math.floor(rect.top) + 4}px` : 'auto'
+  position(list, trigger.value)
 }
 watch(open, (shown, _, onCleanup) => {
   if (!shown || !menu.value) return

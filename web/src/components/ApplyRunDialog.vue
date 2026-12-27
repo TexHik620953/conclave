@@ -93,7 +93,7 @@ async function confirm() {
     })
     if (request !== revision) return
     applyPayload(data, false)
-    toast('Changes applied to ' + (current.target_branch || 'target branch'))
+    toast('Changes applied to ' + (current.target_branch || 'target branch'), 'success')
     close()
   } catch (e) {
     if (request !== revision) return

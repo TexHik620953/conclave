@@ -217,7 +217,10 @@ func TestW4Browser(t *testing.T) {
 		Model: "fake/model", Effort: "medium", CreatedAt: now, UpdatedAt: now,
 		Messages: []domain.Message{
 			{ID: "u1", Role: domain.RoleUser, Content: "Explain this Go block", CreatedAt: now},
-			{ID: "a1", Role: domain.RoleAssistant, Content: "```go\npackage main\n\nfunc main() {\n\tprintln(\"hello\")\n}\n```\n", CreatedAt: now},
+			{ID: "a1", Role: domain.RoleAssistant, Content: "```go\npackage main\n\nfunc main() {\n\tprintln(\"hello\")\n}\n```\n\n" +
+				"| File | Status |\n| --- | --- |\n| main.go | OK |\n\n" +
+				"<button>literal</button>\n\n![image](/external.png)\n\n[bad](javascript:alert(1))\n\n" +
+				"```text\n" + strings.Repeat("long line\n", 30) + "```\n", CreatedAt: now},
 		},
 	}
 	if err := st.SaveSession(ctx, session); err != nil {

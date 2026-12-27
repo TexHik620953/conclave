@@ -25,7 +25,6 @@
 .settings-feedback { display: flex; align-items: center; gap: 6px; min-width: 0; margin-left: auto; font: var(--caption); color: var(--green); }
 .settings-feedback span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .config-tabs button { flex: none; }
-.app-shell:has(.config-shell) ~ .toasts, .global-config-page ~ .toasts { pointer-events: none; }
 .config-error { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; padding: 8px 12px; border: 1px solid #77494d; background: #312123; border-radius: 8px; color: #ffd1d1; font: var(--label); }
 .config-error span { max-height: 120px; overflow-y: auto; }
 .config-error button { background: transparent; flex: none; }

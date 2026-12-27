@@ -14,6 +14,7 @@ beforeEach(t => {
 afterEach(() => {
   closeWorkspace()
   store.toasts = []
+  store.notifications = []
   chatDrafts.clear()
 })
 
@@ -47,6 +48,14 @@ test('other workspaces refresh counts without a notification for every board cha
   assert.equal(store.toasts.length, 0)
   handleGlobalEvent({ workspace_id: 'ws_2', type: 'task.finished', text: 'Task accepted' })
   assert.deepEqual(store.toasts.map(t => t.message), ['Task accepted'])
+  const event = { workspace_id: 'ws_2', type: 'task.finished', task_id: 'T-1', payload: { outcome: 'failed', status: 'blocked' } }
+  handleGlobalEvent(event)
+  handleGlobalEvent(event)
+  assert.equal(store.toasts[0].count, 2)
+  assert.equal(store.toasts[0].kind, 'error')
+  for (let i = 0; i < 32; i++) handleGlobalEvent({ ...event, task_id: `T-${i + 2}` })
+  assert.equal(store.toasts.length, 3)
+  assert.equal(store.notifications.length, 30)
 })
 
 test('Team and Board share an action lock and ignore replies for another run', async t => {

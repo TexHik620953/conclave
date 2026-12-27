@@ -35,6 +35,7 @@ export const store = reactive({
   compacting: false,
   pendingQuestion: null,
   toasts: [],
+  notifications: [],
   connected: false,
   logsOpen: false,
   globalDisconnect: null,
@@ -78,10 +79,24 @@ export function chatSignal() { return runtime.workspaceAbort?.signal }
 
 export const chatDrafts = reactive(new Map())
 
-export function toast(message, kind = 'info', source = '') {
-  const id = Math.random().toString(36).slice(2)
-  store.toasts.push({ id, message, kind, source })
-  setTimeout(() => { store.toasts = store.toasts.filter(t => t.id !== id) }, 4500)
+let noticeId = 0
+export function toast(message, kind = 'info', source = store.workspace?.project?.name || '') {
+  if (!message) return
+  const duplicate = store.toasts.find(n => n.kind === kind && n.message === message && n.source === source)
+  const notice = { id: duplicate?.id ?? ++noticeId, count: (duplicate?.count || 0) + 1, time: Date.now(), message, kind, source }
+  const recent = items => [notice, ...items.filter(n => n.id !== notice.id)]
+  store.notifications = recent(store.notifications).slice(0, 30)
+  store.toasts = recent(store.toasts).slice(0, 3)
+}
+
+export function notifyAttempt(ev, source) {
+  const { outcome, status } = ev.payload || {}
+  if (outcome === 'cancelled' || status === 'ready') return
+  if (outcome === 'failed') {
+    toast(`${ev.task_id} · ${status === 'blocked' ? 'Blocked' : 'Returned to backlog'}. Check the execution logs.`, 'error', source)
+  } else {
+    toast(ev.text || `${ev.task_id} is ready for review`, 'success', source)
+  }
 }
 
 export function clearWatchdog() {

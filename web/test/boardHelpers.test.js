@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { detectLanguage, groupLogs, splitTool } from '../src/boardLogs.js'
-import { attemptLabel, canDrop, primaryTarget, shortBranch, statusLabel, transitionLabel } from '../src/boardFormat.js'
+import { attemptLabel, canDrop, primaryTarget, statusLabel, transitionLabel } from '../src/boardFormat.js'
 
 test('groupLogs pairs tool_call with its tool_result or error and detects language', () => {
   const logs = groupLogs([
@@ -39,7 +39,7 @@ test('board transitions and labels follow allowed transitions', () => {
   assert.equal(primaryTarget({ status: 'backlog' }, 'ready'), true)
   assert.equal(primaryTarget({ status: 'blocked' }, 'done'), false)
   assert.equal(statusLabel('needs_planning'), 'needs planning')
-  assert.equal(shortBranch('conclave/run-1/tasks/T-1'), 'T-1')
+  assert.equal(primaryTarget(task, 'ready'), false)
   assert.equal(attemptLabel(0), 'No attempts yet')
   assert.equal(attemptLabel(1), '1 attempt')
   assert.equal(attemptLabel(3), '3 attempts')

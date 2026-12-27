@@ -1,4 +1,4 @@
-import { store, toast, armWatchdog, clearWatchdog } from './core.js'
+import { store, toast, notifyAttempt, armWatchdog, clearWatchdog } from './core.js'
 
 export function modelErrorMessage(text = '') {
   if (/(?:127\.0\.0\.1|localhost|\[::1\]):11434\b/i.test(text) && /connection refused|actively refused|ECONNREFUSED/i.test(text)) {
@@ -132,7 +132,7 @@ export function createEventHandler({ scheduleStateRefresh, scheduleBoardRefresh,
         // The Board and Team panel already display live task state. One
         // operation can publish dozens of intermediate board.changed events.
         if (ev.type === 'task.finished' && store.view !== 'board' && store.state?.session?.mode !== 'conclave') {
-          toast(ev.text || 'Task finished')
+          notifyAttempt(ev)
         }
         if (store.view === 'board') scheduleBoardRefresh()
         scheduleStateRefresh()

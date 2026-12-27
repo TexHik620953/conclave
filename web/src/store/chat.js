@@ -143,7 +143,7 @@ export const switchModel = model => updateChatSetting(api.setModel, model)
 export const switchEffort = effort => updateChatSetting(api.setEffort, effort)
 export const switchPlanOnly = value => updateChatSetting(api.setPlanOnly, value)
 export async function switchProfile(profile) {
-  try { applyPayload(await api.setProfile(store.workspace.id, profile), false); toast('profile: ' + profile); return true } catch (e) { toast(e.message, 'error'); return false }
+  try { applyPayload(await api.setProfile(store.workspace.id, profile), false); toast(`Activated profile: ${profile}`, 'success'); return true } catch (e) { toast(e.message, 'error'); return false }
 }
 export async function newSession(mode = store.state?.session?.mode) {
   const session = store.state?.session

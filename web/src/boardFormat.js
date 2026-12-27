@@ -3,8 +3,6 @@
 
 export function statusLabel(status = '') { return status.replaceAll('_', ' ') }
 
-export function shortBranch(branch = '') { return branch.split('/').pop() || branch }
-
 export function attemptLabel(count = 0) {
   if (!count) return 'No attempts yet'
   return count === 1 ? '1 attempt' : `${count} attempts`
@@ -47,7 +45,6 @@ export function transitionLabel(task, target) {
 
 export function primaryTarget(task, target) {
   if (!task) return false
-  if (task.status === 'backlog' || task.status === 'blocked' || task.status === 'needs_planning') return target === 'ready'
   if (task.status === 'review') return target === 'done'
-  return false
+  return target === 'ready'
 }

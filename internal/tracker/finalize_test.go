@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/texhik/conclave/internal/event"
 	"github.com/texhik/conclave/internal/store"
 )
 
@@ -154,6 +155,9 @@ func TestFinalizeAtomicReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	bus := event.New()
+	s.SetBus(bus)
+	events, unsubscribe := bus.Subscribe()
 	ids := make(chan string, 2)
 	for range 2 {
 		go func() {
@@ -167,6 +171,16 @@ func TestFinalizeAtomicReplay(t *testing.T) {
 	id, other := <-ids, <-ids
 	if id == "" || id != other {
 		t.Fatalf("duplicate ids: %q %q", id, other)
+	}
+	unsubscribe()
+	finished := 0
+	for ev := range events {
+		if ev.Type == "task.finished" && ev.TaskID == o.TaskID {
+			finished++
+		}
+	}
+	if finished != 1 {
+		t.Fatalf("duplicate finalization produced %d completion events", finished)
 	}
 	task, _ := s.Get(ctx, o.TaskID)
 	results, _ := s.Results(ctx, o.TaskID)

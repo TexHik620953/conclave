@@ -1,11 +1,12 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, GitBranch, Info, Kanban, List, MoreHorizontal, Pause, Play, Plus, Search, SearchX, TriangleAlert, UserRound, Users, X } from '@lucide/vue'
+import { ChevronLeft, ChevronRight, FileCheck, Info, Kanban, List, Pause, Play, Plus, Search, SearchX, SquareTerminal, TriangleAlert, UserRound, Users, X } from '@lucide/vue'
 import { api } from '../api'
 import { store, toast, refreshBoard, refreshState, conclaveAction, openSession, readSignal } from '../store'
 import { useTaskLogs } from '../useTaskLogs'
 import { useBoardDrag } from '../composables/useBoardDrag'
-import { attemptLabel, canDrop, shortBranch, statusLabel, taskTransitions, transitionLabel } from '../boardFormat'
+import { attemptLabel, canDrop, statusLabel } from '../boardFormat'
+import BoardTaskMenu from './BoardTaskMenu.vue'
 import AppSelect from './AppSelect.vue'
 import BoardTaskFormDialog from './BoardTaskFormDialog.vue'
 import BoardDeleteTaskDialog from './BoardDeleteTaskDialog.vue'
@@ -46,7 +47,6 @@ watch(lanes, (el, previous) => {
   if (el) { laneObserver.observe(el); measureLanes() }
 })
 function onDocumentPointerDown(event) {
-  if (openCardMenu.value && !event.target.closest?.('.card-actions-wrap')) openCardMenu.value = ''
   if (detailMoreOpen.value && !event.target.closest?.('.task-more')) detailMoreOpen.value = false
   if (!infoPinned.value) return
   if (event.target.closest?.('.status-help') || event.target.closest?.('.info-btn')) return
@@ -68,8 +68,11 @@ onBeforeUnmount(() => {
 function shiftLanes(direction) {
   const el = lanes.value
   if (!el || el.children.length < 2) return
-  const step = el.children[1].offsetLeft - el.children[0].offsetLeft
-  el.scrollBy({ left: direction * step })
+  const starts = Array.from(el.children, lane => lane.offsetLeft - el.children[0].offsetLeft)
+  const left = direction > 0
+    ? starts.find(x => x > el.scrollLeft + 1) ?? el.scrollWidth
+    : starts.reverse().find(x => x < el.scrollLeft - 1) ?? 0
+  el.scrollTo({ left })
 }
 const infoPinned = ref(false)
 const detail = ref(null)
@@ -97,7 +100,6 @@ watch([() => detailTab.value === 'logs' ? selectedAttempt.value : '', liveLogs],
   }
 })
 const layout = ref(window.matchMedia('(max-width: 740px)').matches ? 'list' : 'kanban')
-const openCardMenu = ref('')
 const detailMoreOpen = ref(false)
 const deleteConfirmOpen = ref(false)
 const queueBusy = ref(false)
@@ -146,7 +148,6 @@ const filterChips = computed(() => [
 ])
 function setFilter(key) {
   store.boardFilter = key
-  openCardMenu.value = ''
 }
 const runFilter = computed({
   get: () => store.boardRun || '',
@@ -180,6 +181,10 @@ const filteredTasks = computed(() => {
   })
 })
 const visibleColumns = computed(() => filterColumns[effectiveFilter.value] || columns)
+const emptyWidths = { in_progress: 148, needs_planning: 168 }
+const laneWidths = computed(() => visibleColumns.value.map(([key]) =>
+  tasksFor(key).length ? 'minmax(256px, 1fr)' : `minmax(${emptyWidths[key] || 120}px, 0.5fr)`
+).join(' '))
 const listTasks = computed(() => [...filteredTasks.value].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '') || b.priority - a.priority))
 watch([filteredTasks, () => store.board.tasks, visibleColumns, layout], () => nextTick(measureLanes))
 function tasksFor(status) {
@@ -189,9 +194,11 @@ function tasksFor(status) {
   return filteredTasks.value.filter(t => t.status === status)
 }
 let detailVersion = 0
+let initialTab = 'overview'
 watch(() => store.openTaskId, id => {
   detail.value = null
-  detailTab.value = 'overview'
+  detailTab.value = initialTab
+  initialTab = 'overview'
   selectedAttempt.value = ''
   comment.value = ''
   detailMoreOpen.value = false
@@ -215,12 +222,11 @@ async function move(task, status) {
     toast('Use Start queue to let a worker claim this task', 'error')
     return
   }
-  openCardMenu.value = ''
   try {
     await api.transition(store.workspace.id, task.id, status, task.revision)
     await refreshBoard()
     if (store.openTaskId === task.id) await loadDetail(task.id, true)
-    toast(`${task.id} → ${statusLabel(status)}`)
+    toast(`${task.id} → ${statusLabel(status)}`, 'success')
   } catch (e) {
     if (e.status === 409) {
       await refreshBoard().catch(() => {})
@@ -230,10 +236,6 @@ async function move(task, status) {
       toast(e.message, 'error')
     }
   }
-}
-function toggleCardMenu(task, event) {
-  event?.stopPropagation?.()
-  openCardMenu.value = openCardMenu.value === task.id ? '' : task.id
 }
 const drag = useBoardDrag({ move })
 const { draggedTask, dragOverStatus, suppressClick, dragStart, dragEnd, dragOver, drop } = drag
@@ -259,7 +261,7 @@ async function confirmDelete() {
   deleteConfirmOpen.value = false
   try {
     await api.deleteTask(store.workspace.id, task.id)
-    toast(`${task.id} deleted`)
+    toast(`${task.id} deleted`, 'success')
     closeDetail()
     await refreshBoard()
   } catch (e) { toast(e.message, 'error') }
@@ -282,10 +284,10 @@ function openRelatedTask(taskId) {
   }
   store.openTaskId = taskId
 }
-function openDetail(task) {
+function openDetail(task, tab = 'overview') {
   if (suppressClick.value) return
-  openCardMenu.value = ''
   if (store.openTaskId === task.id) return loadDetail(task.id, true)
+  initialTab = tab
   store.openTaskId = task.id
 }
 async function loadDetail(id, keepTab = false) {
@@ -295,7 +297,6 @@ async function loadDetail(id, keepTab = false) {
     if (version !== detailVersion || store.openTaskId !== id) return
     detail.value = data
     const attempts = data.attempts || []
-    if (!keepTab) detailTab.value = 'overview'
     if (!keepTab || !attempts.some(a => a.id === selectedAttempt.value)) {
       selectedAttempt.value = attempts.at(-1)?.id || ''
     }
@@ -317,7 +318,6 @@ function closeDetail() {
 }
 function onEscape(event) {
   if (event.key !== 'Escape') return
-  if (openCardMenu.value) { openCardMenu.value = ''; event.stopPropagation(); return }
   if (infoPinned.value) { infoPinned.value = false; event.stopPropagation() }
 }
 onBeforeUnmount(() => {
@@ -348,7 +348,7 @@ async function queue(action) {
     await api.queue(store.workspace.id, action)
     await refreshBoard()
     await refreshState(false)
-    toast(action === 'start' ? 'Queue started' : 'Queue paused')
+    toast(action === 'start' ? 'Queue started' : 'Queue paused', 'success')
   } catch (e) { toast(e.message, 'error') }
   finally { queueBusy.value = false }
 }
@@ -506,7 +506,7 @@ const stats = computed(() => ({
     </div>
 
     <template v-else>
-      <div v-if="layout === 'kanban'" ref="lanes" class="board-columns" :style="{ '--column-count': visibleColumns.length }" :class="{ dragging: !!draggedTask }" @scroll="measureLanes" @pointerdown="suppressClick = false">
+      <div v-if="layout === 'kanban'" ref="lanes" class="board-columns" :style="{ '--column-count': visibleColumns.length, '--lanes': laneWidths }" :class="{ dragging: !!draggedTask }" @scroll="measureLanes" @pointerdown="suppressClick = false">
         <div v-for="[key, label, hint] in visibleColumns" :key="key" :class="['board-column', key, { 'drag-over': dragOverStatus === key, 'drop-target': draggedTask && canDrop(draggedTask, key), 'drop-blocked': draggedTask && !canDrop(draggedTask, key) }]" @dragover="dragOver(key, $event)" @dragleave.self="dragOverStatus = ''" @drop="drop(key, $event)">
           <div class="column-head" :title="hint">
             <span>{{ label }}</span>
@@ -514,37 +514,36 @@ const stats = computed(() => ({
             <span class="count">{{ tasksFor(key).length }}</span>
           </div>
           <div class="column-body">
-            <article v-for="task in tasksFor(key)" :key="task.id" :data-task-id="task.id" tabindex="0" role="button" :aria-label="task.id + ': ' + task.title" @keydown.enter.self="openDetail(task)" @keydown.space.self.prevent="openDetail(task)" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
+            <article v-for="task in tasksFor(key)" :key="task.id" :data-task-id="task.id" :class="['task-card', 'p' + task.priority, { dragging: draggedTask?.id === task.id }]" draggable="true" @dragstart="dragStart(task, $event)" @dragend="dragEnd" @click="openDetail(task)">
               <div class="task-top">
                 <span class="task-id">{{ task.id }}</span>
                 <span class="chip p" :title="'Priority ' + task.priority">P{{ task.priority }}</span>
                 <span class="chip c" :title="'Complexity ' + task.complexity">C{{ task.complexity }}</span>
-                <span v-if="task.kind === 'research'" class="chip research">research</span>
-                <span v-if="task.status === 'claimed'" class="chip claimed">claimed</span>
-                <span v-if="task.failure_at || task.failure_reason" class="task-failed-badge">FAILED</span>
-                <div class="card-actions-wrap" @click.stop>
-                  <button type="button" class="card-actions-btn" :aria-label="`Actions for ${task.id}`" aria-haspopup="menu" :aria-expanded="openCardMenu === task.id" @click="toggleCardMenu(task, $event)"><MoreHorizontal/></button>
-                  <div v-if="openCardMenu === task.id" class="card-actions-menu" role="menu" :aria-label="`Move ${task.id}`" @click.stop>
-                    <button v-for="target in taskTransitions(task)" :key="target" type="button" role="menuitem" @click="move(task, target)">{{ transitionLabel(task, target) }}</button>
-                    <button v-if="!taskTransitions(task).length" type="button" role="menuitem" disabled>No transitions</button>
-                  </div>
-                </div>
+                <BoardTaskMenu :task="task" @move="move"/>
               </div>
-              <h3>{{ task.title }}</h3>
+              <h3><button :aria-label="task.id + ': ' + task.title" class="task-open">{{ task.title }}</button></h3>
+              <p v-if="task.failure_at || task.failure_reason" class="card-failure">{{ task.failure_reason || 'Last attempt failed' }}</p>
+              <p v-else-if="task.description && task.description !== task.title" class="card-summary">{{ task.description }}</p>
               <div v-if="task.cancel_reason || task.replaces_task_id || replacedByFor(task).length" class="task-links-note">
                 <span v-if="task.replaces_task_id">Replaces <button class="link-btn" @click.stop="openRelatedTask(task.replaces_task_id)">{{ task.replaces_task_id }}</button></span>
                 <span v-for="next in replacedByFor(task)" :key="next.id">Replaced by <button class="link-btn" @click.stop="openRelatedTask(next.id)">{{ next.id }}</button></span>
                 <span v-if="task.status === 'cancelled' && task.cancel_reason" class="cancel-note">Cancelled: {{ task.cancel_reason }}</span>
               </div>
-              <div v-if="task.component || task.labels?.length" class="task-meta">
+              <div v-if="task.component || task.labels?.length || task.kind === 'research' || task.status === 'claimed'" class="task-meta">
+                <span v-if="task.kind === 'research'" class="chip research">Research</span>
+                <span v-if="task.status === 'claimed'" class="chip claimed">Claimed</span>
                 <span v-if="task.component" class="tag">{{ task.component }}</span>
-                <span v-for="l in task.labels" :key="l" class="tag">{{ l }}</span>
+                <span v-for="l in task.labels?.slice(0, 3)" :key="l" class="tag">{{ l }}</span>
+                <span v-if="task.labels?.length > 3" class="tag" :title="task.labels.slice(3).join(', ')">+{{ task.labels.length - 3 }}</span>
               </div>
               <div class="task-bottom">
-                <span class="task-owner" :title="task.assignee ? 'Assigned to ' + task.assignee : 'Created by ' + task.created_by"><UserRound/><span>{{ task.assignee || task.created_by }}</span></span>
-                <span v-if="task.attempts" class="attempt-chip">{{ attemptLabel(task.attempts) }}</span>
-                <span v-if="task.branch" class="branch" :title="task.branch"><GitBranch/><span>{{ shortBranch(task.branch) }}</span></span>
+                <span class="task-owner" :title="task.assignee || task.worker_id || 'Unassigned'"><UserRound/><span>{{ task.assignee || task.worker_id || 'Unassigned' }}</span></span>
+                <button v-if="task.attempts" class="attempt-chip" :aria-label="`Execution logs for ${task.id}`" @click.stop="openDetail(task, 'logs')"><SquareTerminal/>{{ attemptLabel(task.attempts) }}</button>
               </div>
+              <button v-if="['review', 'done'].includes(task.status) && (task.commit || task.attempts)" class="card-result" @click.stop="openDetail(task, 'result')">
+                <FileCheck/>{{ task.status === 'review' ? 'Review result' : 'View result' }}
+                <span v-if="['passed', 'failed'].includes(task.verify_status)" :class="['verify-state', task.verify_status]">Checks {{ task.verify_status }}</span>
+              </button>
               <div v-if="cardBlockers(task).length" class="task-blockers">
                 <button v-for="b in cardBlockers(task)" :key="b.kind + b.ref_id" :title="b.reason" @click.stop="openBlocker(b)">
                   {{ b.kind === 'question' ? 'Open question' : `Blocked by ${b.ref_id}` }}<ChevronRight/>
@@ -563,7 +562,8 @@ const stats = computed(() => ({
           <span class="task-id">{{ task.id }}</span>
           <span class="list-title">{{ task.title }}</span>
           <span :class="['status-pill', task.status]">{{ statusLabel(task.status) }}</span>
-          <span class="list-meta"><template v-if="task.worker_id || task.assignee">{{ task.worker_id || task.assignee }} · </template>{{ attemptLabel(task.attempts) }}<template v-if="task.branch"> · {{ shortBranch(task.branch) }}</template></span>
+          <span class="list-meta">{{ task.assignee || task.worker_id || 'Unassigned' }} · P{{ task.priority }} · C{{ task.complexity }}<br/>{{ attemptLabel(task.attempts) }}<template v-if="task.verify_status"> · {{ statusLabel(task.verify_status) }}</template></span>
+          <span v-if="task.failure_reason" class="list-blockers card-failure">{{ task.failure_reason }}</span>
           <span v-if="cardBlockers(task).length" class="list-blockers">Waiting for {{ cardBlockers(task).map(b => b.ref_id).join(', ') }}</span>
         </button>
         <div v-if="!listTasks.length" class="column-placeholder">No tasks in this filter</div>

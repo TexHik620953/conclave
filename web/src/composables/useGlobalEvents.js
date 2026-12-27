@@ -1,5 +1,6 @@
 import { connectGlobalEvents } from '../api.js'
 import { store, toast } from '../store.js'
+import { notifyAttempt } from '../store/core.js'
 
 // Cross-workspace notifications for other workspaces' questions, board
 // updates and run phase changes, without duplicating the open workspace's
@@ -9,10 +10,12 @@ export function useGlobalEvents({ globalConfigOpen, isNavigating, scheduleRecent
     if (!ev || !ev.workspace_id) return
     if (store.workspace && ev.workspace_id === store.workspace.id) return
     const source = store.workspaceNames[ev.workspace_id] || ev.workspace_id
-    const notify = (msg) => toast(msg, 'info', source)
-    if (ev.type === 'question.created' || ev.type === 'question.escalated') notify('new question: ' + (ev.text || 'agent needs input'))
-    else if (ev.type === 'task.finished') notify(ev.text || 'Task finished')
-    else if (ev.type === 'run.phase_changed') { const p = ev.payload?.phase; if (p === 'completed' || p === 'failed') notify('run ' + p) }
+    if (ev.type === 'question.created' || ev.type === 'question.escalated') toast('New question: ' + (ev.text || 'An agent needs input.'), 'question', source)
+    else if (ev.type === 'task.finished') notifyAttempt(ev, source)
+    else if (ev.type === 'run.phase_changed') {
+      if (ev.payload?.phase === 'completed') toast('Team run completed', 'success', source)
+      if (ev.payload?.phase === 'failed') toast('Team run failed', 'error', source)
+    }
     scheduleRecentReload(() => !store.workspace && !globalConfigOpen.value && !isNavigating())
   }
 

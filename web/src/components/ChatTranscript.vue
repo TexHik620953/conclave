@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ArrowUpRight, Check, ChevronDown, CircleHelp, Copy, FileText, FolderOpen, GitBranch, GitFork, Globe,
+  ArrowUpRight, Check, ChevronDown, CircleHelp, CodeXml, Copy, FileText, FolderOpen, GitBranch, GitFork, Globe,
   RefreshCw, RotateCcw, Search, Sparkles, Terminal, Users, Wrench,
 } from '@lucide/vue'
 import Mark from './Mark.vue'
@@ -57,6 +57,10 @@ const liveInAssistant = computed(() => {
 })
 
 const copied = ref(-1)
+const sources = ref(new WeakSet())
+function toggleSource(item) {
+  if (!sources.value.delete(item)) sources.value.add(item)
+}
 let copyTimer
 async function copyText(text, i) {
   try {
@@ -235,7 +239,7 @@ defineExpose({ jumpBottom, scroller })
               <span class="elapsed">{{ elapsed }}s</span>
               <button v-if="waitingLong" class="cancel-request" @click="cancelRequest">Cancel</button>
             </div>
-            <MarkdownMessage v-else-if="m.content" :text="m.content" :streaming="m.streaming"/>
+            <MarkdownMessage v-else-if="m.content" :text="m.content" :streaming="m.streaming" :source="sources.has(m)"/>
             <span v-if="m.streaming && m.content" class="caret" aria-hidden="true"></span>
           </div>
           <details v-else-if="m.kind === 'tool'" :class="['tool-card', m.status, { 'ask-tool': m.name === 'ask_user' }]" :open="m.status === 'running' && m.name !== 'ask_user'">
@@ -272,6 +276,9 @@ defineExpose({ jumpBottom, scroller })
         <div v-if="turn.answer" class="msg-actions assistant-actions">
           <button @click="copyText(turn.answer.item.content, turn.answer.index)">
             <Check v-if="copied === turn.answer.index"/><Copy v-else/>{{ copied === turn.answer.index ? 'Copied' : 'Copy' }}
+          </button>
+          <button v-if="!turn.answer.item.streaming" :aria-pressed="sources.has(turn.answer.item)" @click="toggleSource(turn.answer.item)">
+            <CodeXml/>{{ sources.has(turn.answer.item) ? 'Preview' : 'Source' }}
           </button>
           <button :disabled="store.busy || store.compacting || turn.answer.item.messageIndex === undefined" title="Start a new chat from this answer" @click.stop="forkAt(turn.answer.item.messageIndex)"><GitFork/>Fork</button>
           <button v-if="!team" :disabled="store.busy" title="Copy this answer into an editable team draft" @click.stop="sendToTeam(turn.answer.item.content)"><Users/>Send to Team</button>

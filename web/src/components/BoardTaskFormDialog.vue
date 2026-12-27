@@ -89,7 +89,7 @@ async function save() {
     formOpen.value = false
     await refreshBoard()
     emit('refresh-detail')
-    toast(updated ? (editing.value ? 'Task updated' : 'Task created') : 'Task saved')
+    toast(updated ? (editing.value ? 'Task updated' : 'Task created') : 'Task saved', 'success')
   } catch (e) {
     if (e.status === 409) {
       await refreshBoard().catch(() => {})

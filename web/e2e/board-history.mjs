@@ -99,6 +99,12 @@ await runBrowser(async (page, host, project, oldId, replacementId, conflictTaskI
   await detail.waitFor({ state: 'hidden' })
 
   // List layout remains available next to Kanban on a narrow screen.
+  await page.getByRole('button', { name: 'Dismiss notification' }).first().click()
+  await page.getByRole('button', { name: 'Recent notifications' }).click()
+  await page.locator('.notice-list').getByText(/Task changed on the server/).waitFor()
+  await page.getByRole('button', { name: 'Clear notifications' }).click()
+  await page.getByText('No recent notifications.').waitFor()
+  await page.keyboard.press('Escape')
   await page.setViewportSize({ width: 390, height: 820 })
   await page.getByRole('button', { name: /^Done/ }).click()
   await page.getByRole('button', { name: 'List view' }).click()

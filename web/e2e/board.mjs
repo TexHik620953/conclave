@@ -94,9 +94,9 @@ await runBrowser(async (page, host, project) => {
   assert.equal(taskApi.task.title, 'Implement API v2')
   assert.equal(taskApi.task.assignee, 'coder')
 
-  await updatedCard.click()
+  await updatedCard.getByRole('button', { name: 'Review result', exact: true }).click()
   await detail.waitFor()
-  await detail.getByRole('tab', { name: /Result/ }).click()
+  await detail.getByRole('tab', { name: /Result/, selected: true }).waitFor()
   await detail.locator('.result-actions').getByRole('button', { name: 'Approve', exact: true }).click()
   await detail.locator('.status-pill').filter({ hasText: /done/i }).first().waitFor()
   await detail.locator('.modal-close').click()

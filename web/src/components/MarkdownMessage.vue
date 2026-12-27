@@ -1,98 +1,143 @@
 <script>
 import { Marked } from 'marked'
 
-// Task reports may contain literal HTML from a project. Show it as text
-// and keep image references inert when opening a task.
+// Replies and task reports can contain project markup. Keep it literal,
+// including while a streaming response is still incomplete.
 const escapeText = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-const taskMarkdown = new Marked({
+const markdown = new Marked({
+  breaks: true,
   renderer: {
     html: token => escapeText(token.raw),
     image: token => escapeText(token.raw),
   },
 })
+
+function standaloneLanguage(text) {
+  if (text.startsWith('diff --git ') || /^--- [^\n]+\n\+\+\+ /.test(text)) return 'diff'
+  if (/^\s*[\[{]/.test(text) && /[}\]]\s*$/.test(text)) {
+    try { JSON.parse(text); return 'json' } catch { /* ordinary Markdown */ }
+  }
+  return ''
+}
+
+function action(label, name = label) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.textContent = label
+  button.setAttribute('aria-label', name)
+  return button
+}
+
+function copyButton(name, read) {
+  const button = action('Copy', name)
+  button.className = 'code-copy'
+  let timer
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(read())
+      button.textContent = 'Copied'
+    } catch { button.textContent = 'Copy failed' }
+    button.setAttribute('aria-label', button.textContent)
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      button.textContent = 'Copy'
+      button.setAttribute('aria-label', name)
+    }, 1800)
+  }
+  return button
+}
+
+function frame(el, title) {
+  const wrap = document.createElement('div')
+  wrap.className = 'code-block'
+  const head = document.createElement('div')
+  head.className = 'code-head'
+  const label = document.createElement('span')
+  label.className = 'code-lang'
+  label.textContent = title
+  head.append(label)
+  el.replaceWith(wrap)
+  wrap.append(head, el)
+  return head
+}
 </script>
 
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { marked } from 'marked'
+import { ref, watchPostEffect } from 'vue'
 import DOMPurify from 'dompurify'
-import { highlight, highlightReady } from '../highlight'
+import { highlightElement } from '../highlight'
 
-const props = defineProps({ text: String, streaming: Boolean, task: Boolean })
+const props = defineProps({ text: String, streaming: Boolean, source: Boolean })
 const root = ref(null)
-const html = computed(() => {
-  void highlightReady.value
-  const renderer = props.task ? taskMarkdown : marked
-  const dom = DOMPurify.sanitize(renderer.parse(props.text || ''), { RETURN_DOM: true })
+
+function decorateCode(code) {
+  const pre = code.parentElement
+  const text = code.textContent
+  const lang = [...code.classList].find(name => name.startsWith('language-'))?.slice(9) || (!props.streaming && standaloneLanguage(text))
+  const head = frame(pre, lang || 'text')
+  if (props.streaming) return
+  const wrap = action('Wrap', 'Wrap code')
+  wrap.setAttribute('aria-pressed', 'false')
+  wrap.onclick = () => wrap.setAttribute('aria-pressed', pre.classList.toggle('wrapped'))
+  if (text.split('\n', 25).length > 24) {
+    const collapse = action('Collapse', 'Collapse code')
+    collapse.setAttribute('aria-expanded', 'true')
+    collapse.onclick = () => {
+      pre.hidden = !pre.hidden
+      wrap.disabled = pre.hidden
+      collapse.textContent = pre.hidden ? 'Expand' : 'Collapse'
+      collapse.setAttribute('aria-label', collapse.textContent + ' code')
+      collapse.setAttribute('aria-expanded', !pre.hidden)
+    }
+    head.append(collapse)
+  }
+  head.append(wrap, copyButton('Copy code', () => text))
+  if (lang) void highlightElement(code, lang)
+}
+
+watchPostEffect(() => {
+  const el = root.value
+  if (!el) return
+  const text = props.text || ''
+  if (props.source) {
+    el.textContent = text
+    return
+  }
+  const lang = !props.streaming && standaloneLanguage(text)
+  if (lang) {
+    const code = document.createElement('code')
+    code.className = 'language-' + lang
+    code.textContent = text
+    const pre = document.createElement('pre')
+    pre.append(code)
+    el.replaceChildren(pre)
+  } else {
+    let fragment
+    try {
+      fragment = DOMPurify.sanitize(markdown.parse(text), { RETURN_DOM_FRAGMENT: true })
+    } catch {
+      el.textContent = text
+      return
+    }
+    for (const link of fragment.querySelectorAll('a')) {
+      if (/^https?:\/\//i.test(link.getAttribute('href'))) {
+        link.target = '_blank'
+        link.rel = 'noopener noreferrer'
+      } else link.removeAttribute('href')
+    }
+    el.replaceChildren(fragment)
+  }
+  for (const code of el.querySelectorAll('pre > code')) decorateCode(code)
   if (!props.streaming) {
-    for (const el of dom.querySelectorAll('pre code')) {
-      const lang = [...el.classList].find(name => name.startsWith('language-'))
-      el.innerHTML = highlight(el.textContent, lang?.slice(9))
-      el.classList.add('hljs')
+    for (const table of el.querySelectorAll('table')) {
+      const head = frame(table, 'Table')
+      head.append(copyButton('Copy table', () => Array.from(table.rows, row =>
+        Array.from(row.cells, cell => cell.textContent.trim().replace(/\s+/g, ' ')).join('\t')).join('\n')))
     }
   }
-  return DOMPurify.sanitize(dom.innerHTML)
 })
-
-function decorate() {
-  const container = root.value
-  if (!container) return
-  for (const pre of container.querySelectorAll('pre')) {
-    if (pre.parentElement?.classList.contains('code-block')) continue
-    const code = pre.querySelector('code')
-    const langClass = code ? [...code.classList].find(name => name.startsWith('language-')) : ''
-    const wrap = document.createElement('div')
-    wrap.className = 'code-block'
-    const head = document.createElement('div')
-    head.className = 'code-head'
-    const label = document.createElement('span')
-    label.className = 'code-lang'
-    label.textContent = langClass ? langClass.slice(9) : 'code'
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'code-copy'
-    button.setAttribute('aria-label', 'Copy code')
-    button.textContent = 'Copy'
-    head.append(label, button)
-    pre.replaceWith(wrap)
-    wrap.append(head, pre)
-  }
-  for (const link of container.querySelectorAll('a[href]')) {
-    const href = link.getAttribute('href') || ''
-    if (/^https?:\/\//i.test(href)) {
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-    }
-  }
-}
-
-watch(html, async () => {
-  await nextTick()
-  decorate()
-})
-onMounted(decorate)
-
-async function onClick(event) {
-  const button = event.target.closest('.code-copy')
-  if (!button) return
-  const code = button.closest('.code-block')?.querySelector('pre code')
-  if (!code) return
-  try {
-    await navigator.clipboard.writeText(code.textContent || '')
-    button.textContent = 'Copied'
-    button.classList.add('copied')
-    setTimeout(() => {
-      if (!button.isConnected) return
-      button.textContent = 'Copy'
-      button.classList.remove('copied')
-    }, 1600)
-  } catch {
-    button.textContent = 'Copy failed'
-    setTimeout(() => { if (button.isConnected) button.textContent = 'Copy' }, 1600)
-  }
-}
 </script>
 
 <template>
-  <div ref="root" class="markdown" @click="onClick" v-html="html"></div>
+  <div ref="root" class="markdown" :class="{ 'message-source': source }"></div>
 </template>

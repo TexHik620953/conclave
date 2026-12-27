@@ -1,9 +1,10 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, History, Kanban, Menu, MessageSquare, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
+import { Bell, Bot, ChartNoAxesColumn, ChevronDown, ChevronRight, CircleHelp, Cpu, History, Kanban, Menu, MessageSquare, Plus, Settings2, SquareTerminal, TriangleAlert, Users, X } from '@lucide/vue'
 import { modeLabel, newLabel, titleOf } from './conversations'
 import ChatHistory from './components/ChatHistory.vue'
 import AppDialog from './components/AppDialog.vue'
+import Notifications from './components/Notifications.vue'
 import WorkspaceHome from './components/WorkspaceHome.vue'
 import Mark from './components/Mark.vue'
 import ModelStatus from './components/ModelStatus.vue'
@@ -30,6 +31,7 @@ const UsageView = defineAsyncComponent(() => import('./components/UsageView.vue'
 const historyPanel = ref(null)
 const modelPicker = ref(null)
 const settings = ref(null)
+const notifications = ref(null)
 const canLeaveSettings = () => settings.value?.canLeave() ?? true
 const globalConfigOpen = ref(false)
 const { workspaceRecords, recentError, recentLoading, loadRecent, scheduleReload, dispose: disposeRecents } = useRecentWorkspaces()
@@ -228,7 +230,11 @@ function openModels() {
       <div class="side-bottom">
         <button class="settings-link" :class="{ active: store.view === 'config' }" :aria-current="store.view === 'config' ? 'page' : undefined" @click="closeMenu(); store.view = 'config'"><Settings2/> Settings</button>
         <button class="logs-link" @click="closeMenu(); openLogs()"><SquareTerminal/> Server logs</button>
-        <div class="connection" role="status" aria-live="polite"><span :class="{ dot: true, on: store.connected }"></span>{{ store.connected ? 'Server connected' : 'Server offline' }}</div>
+        <div class="connection">
+          <span :class="{ dot: true, on: store.connected }"></span>
+          <span role="status">{{ store.connected ? 'Server connected' : 'Server offline' }}</span>
+          <button class="notice-history" title="Recent notifications" aria-label="Recent notifications" @click="closeMenu(); notifications.show()"><Bell/></button>
+        </div>
       </div>
     </aside>
 
@@ -297,7 +303,5 @@ function openModels() {
     <ModelPickerDialog ref="modelPicker" :current-model="effectiveModel"/>
   </div>
   </template>
-  <div class="toasts" aria-live="polite">
-    <div v-for="t in store.toasts" :key="t.id" :class="['toast', t.kind]"><small v-if="t.source">{{ t.source }}</small><span>{{ t.message }}</span></div>
-  </div>
+  <Notifications ref="notifications"/>
 </template>

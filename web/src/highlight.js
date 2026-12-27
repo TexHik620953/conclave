@@ -1,9 +1,5 @@
-import { ref } from 'vue'
 import DOMPurify from 'dompurify'
 import hljs from 'highlight.js/lib/core'
-
-// Bumped whenever a grammar finishes loading so MarkdownMessage recomputes.
-export const highlightReady = ref(0)
 
 const loaders = {
   go: () => import('highlight.js/lib/languages/go'),
@@ -34,20 +30,14 @@ const aliases = {
   golang: 'go', js: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript',
   sh: 'bash', shell: 'bash', zsh: 'bash', console: 'bash', py: 'python', md: 'markdown',
   yml: 'yaml', html: 'xml', svg: 'xml', rs: 'rust', postgres: 'sql', psql: 'sql',
-  ps1: 'powershell', pwsh: 'powershell', docker: 'dockerfile', toml: 'ini',
+  ps1: 'powershell', pwsh: 'powershell', docker: 'dockerfile', toml: 'ini', patch: 'diff', vue: 'xml',
 }
 
 const pending = new Map()
 
 function normalize(language = '') {
   const key = String(language || '').trim().toLowerCase().split(/\s+/)[0]
-  return aliases[key] || key
-}
-
-function escapeCode(code = '') {
-  const el = document.createElement('code')
-  el.textContent = code
-  return el.innerHTML
+  return Object.hasOwn(aliases, key) ? aliases[key] : key
 }
 
 function safeSpan(html) {
@@ -62,7 +52,6 @@ export function ensureLanguage(language = '') {
     const promise = loaders[name]()
       .then(module => {
         hljs.registerLanguage(name, module.default)
-        highlightReady.value++
         pending.delete(name)
         return true
       })
@@ -75,29 +64,22 @@ export function ensureLanguage(language = '') {
   return pending.get(name)
 }
 
-export function highlight(code = '', language = '') {
-  if (!code) return ''
+// Update only the block that requested a grammar. A log refresh can reuse
+// the same element for another entry while the import is in flight.
+export async function highlightElement(el, language) {
   const name = normalize(language)
-  if (name && hljs.getLanguage(name)) {
-    try {
-      return safeSpan(hljs.highlight(code, { language: name }).value)
-    } catch {
-      return escapeCode(code)
-    }
-  }
-  if (name && Object.hasOwn(loaders, name)) {
-    // Render readable escaped code immediately; recompute once the grammar arrives.
-    void ensureLanguage(name)
-    return escapeCode(code)
-  }
-  if (!name) {
-    const registered = hljs.listLanguages()
-    // Keep auto-detection limited to short blocks and grammars already loaded.
-    if (registered.length && code.length <= 4000) {
-      try {
-        return safeSpan(hljs.highlightAuto(code, registered).value)
-      } catch { /* fall through to readable plain text */ }
-    }
-  }
-  return escapeCode(code)
+  el.dataset.language = name
+  const text = el.textContent
+  if (!text || !await ensureLanguage(name)) return
+  if (!el.isConnected || el.dataset.language !== name || el.textContent !== text) return
+  try {
+    el.innerHTML = safeSpan(hljs.highlight(text, { language: name }).value)
+  } catch { /* The original text remains readable. */ }
+}
+
+export function vHighlight(el, { value, oldValue }) {
+  const [text, lang] = value
+  if (oldValue && text === oldValue[0] && lang === oldValue[1]) return
+  el.textContent = text
+  void highlightElement(el, lang)
 }

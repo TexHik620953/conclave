@@ -165,6 +165,15 @@ func (j *serverJournal) event(ev domain.Event) {
 		entry.Level, entry.Message = "error", "Merge conflict"
 	case "task.finished":
 		entry.Area, entry.Message = "Board", "Task attempt finished"
+		payload, _ := ev.Payload.(map[string]any)
+		switch payload["outcome"] {
+		case "review":
+			entry.Message = "Task ready for review"
+		case "cancelled":
+			entry.Message = "Task attempt cancelled"
+		case "failed":
+			entry.Level, entry.Message = "warning", "Task attempt failed"
+		}
 	case "tool.failed":
 		entry.Level, entry.Area, entry.Message = "warning", "Agent", "Tool call failed"
 	default:

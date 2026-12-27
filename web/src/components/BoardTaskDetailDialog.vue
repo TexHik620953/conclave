@@ -1,8 +1,8 @@
 <script setup>
 import { computed, defineAsyncComponent, ref } from 'vue'
-import { MessageSquare, MoreHorizontal, TriangleAlert } from '@lucide/vue'
-import { highlight } from '../highlight'
-import { openSession, store } from '../store'
+import { Check, Link2, MessageSquare, MoreHorizontal, TriangleAlert } from '@lucide/vue'
+import { vHighlight } from '../highlight'
+import { openSession, store, toast } from '../store'
 import { modeLabel, titleOf } from '../conversations'
 import { attemptLabel, formatClock, formatTime, primaryTarget, statusLabel, taskTransitions, transitionLabel } from '../boardFormat'
 import { detectLanguage, groupLogs } from '../boardLogs'
@@ -25,6 +25,14 @@ const emit = defineEmits(['close', 'tab', 'update:selectedAttempt', 'update:comm
 const detailTask = computed(() => props.detail?.task)
 const moreButton = ref(null)
 const detailBody = ref(null)
+const copied = ref('')
+async function copyLink(id) {
+  try {
+    await navigator.clipboard.writeText(window.location.href)
+    copied.value = id
+    setTimeout(() => { if (copied.value === id) copied.value = '' }, 2000)
+  } catch { toast('Clipboard unavailable. Copy the address from the browser.', 'error') }
+}
 function dismissMenu(event) {
   if (!props.detailMoreOpen) return
   event.preventDefault()
@@ -48,12 +56,14 @@ const isActiveStatus = computed(() => ['claimed', 'in_progress'].includes(detail
 const originSession = computed(() => detailTask.value?.origin_session_id ? store.sessions.find(s => s.id === detailTask.value.origin_session_id) : null)
 const originMode = computed(() => detailTask.value?.created_by === 'master' ? 'conclave' : originSession.value?.mode)
 const results = computed(() => props.detail?.results || [])
+const sourceResults = ref(new Set())
 const pendingResult = computed(() => results.value.find(r => r.verdict === 'pending') || null)
 const latestResult = computed(() => results.value[0] || null)
 const statusActions = computed(() => {
   const task = detailTask.value
   if (!task) return []
   return taskTransitions(task)
+    .filter(target => !(task.status === 'review' && pendingResult.value && ['done', 'ready'].includes(target)))
     .map(target => ({ target, label: transitionLabel(task, target), primary: primaryTarget(task, target) }))
     .sort((a, b) => Number(b.primary) - Number(a.primary))
 })
@@ -74,7 +84,10 @@ function setTab(tab) {
   detailBody.value?.querySelector('.task-main')?.scrollTo(0, 0)
   emit('tab', tab)
 }
-function move(task, target) { emit('move', task, target) }
+function move(task, target) {
+  emit('update:detailMoreOpen', false)
+  emit('move', task, target)
+}
 function openBlocker(blocker) { emit('blocker', blocker) }
 function openRelatedTask(taskId) { if (taskId) emit('related', taskId) }
 async function openOrigin() {
@@ -92,7 +105,9 @@ async function openOrigin() {
         <header class="task-detail-head">
           <div class="task-title-wrap">
             <div class="task-title-top">
-              <span class="task-id">{{ detailTask.id }}</span>
+              <button class="task-id copy-task-link" title="Copy task link" aria-label="Copy task link" @click="copyLink(detailTask.id)">
+                {{ detailTask.id }}<Check v-if="copied === detailTask.id"/><Link2 v-else/>
+              </button>
               <span class="chip p" :title="'Priority ' + detailTask.priority">P{{ detailTask.priority }}</span>
               <span class="chip c" :title="'Complexity ' + detailTask.complexity">C{{ detailTask.complexity }}</span>
               <span :class="['status-pill', detailTask.status]">{{ statusLabel(detailTask.status) }}</span>
@@ -108,7 +123,8 @@ async function openOrigin() {
             <div class="task-more" @keydown.esc="dismissMenu" @focusout="!$event.currentTarget.contains($event.relatedTarget) && emit('update:detailMoreOpen', false)">
               <button ref="moreButton" type="button" class="icon-btn more-btn" aria-label="More task actions" aria-haspopup="menu" :aria-expanded="detailMoreOpen" @click="emit('update:detailMoreOpen', !detailMoreOpen)"><MoreHorizontal/></button>
               <div v-if="detailMoreOpen" class="task-more-menu" role="menu" aria-label="Task actions">
-                <button type="button" role="menuitem" :disabled="isActiveStatus" :title="isActiveStatus ? 'Pause or stop running work before deleting' : ''" @click="emit('delete')">Delete task</button>
+                <button v-for="action in statusActions.filter(a => !a.primary)" :key="action.target" role="menuitem" @click="move(detailTask, action.target)">{{ action.label }}</button>
+                <button type="button" role="menuitem" class="delete-task" :disabled="isActiveStatus" :title="isActiveStatus ? 'Pause or stop running work before deleting' : ''" @click="emit('delete')">Delete task</button>
               </div>
             </div>
             <button class="modal-close" aria-label="Close task details" @click="emit('close')">×</button>
@@ -126,16 +142,10 @@ async function openOrigin() {
           <aside class="task-side">
             <div class="side-block">
               <span class="side-label">Worker</span>
-              <b>{{ detailTask.assignee || 'Unassigned' }}</b>
-              <small>Created by {{ detailTask.created_by }} · {{ attemptLabel(detailTask.attempts) }}</small>
-            </div>
-            <div v-if="activeBlockers.length" class="side-block">
-              <span class="side-label">Blocked by</span>
-              <div class="blocker-list">
-                <button v-for="b in activeBlockers" :key="b.kind + b.ref_id" :title="b.reason" @click="openBlocker(b)">
-                  {{ b.kind === 'question' ? 'Question: ' + b.ref_id : b.ref_id }}
-                </button>
-              </div>
+              <b>{{ detailTask.assignee || detailTask.worker_id || 'Unassigned' }}</b>
+              <small>Created by {{ detailTask.created_by }}</small>
+              <small>Updated {{ formatTime(detailTask.updated_at) }}</small>
+              <button v-if="detailTask.attempts" class="link-btn" @click="setTab('logs')">{{ attemptLabel(detailTask.attempts) }} · View logs</button>
             </div>
             <div v-if="originSession" class="side-block">
               <span class="side-label">Origin</span>
@@ -169,19 +179,29 @@ async function openOrigin() {
               <div class="task-meta"><span v-for="l in detailTask.labels" :key="l" class="tag">{{ l }}</span></div>
             </div>
             <div class="side-actions">
+              <button v-if="detailTask.status === 'review' && pendingResult && detailTab !== 'result'" class="btn primary" @click="setTab('result')">Review result</button>
+              <template v-if="detailTask.status !== 'review' || !pendingResult">
+                <button v-for="action in statusActions.filter(a => a.primary)" :key="action.target" class="btn primary" @click="move(detailTask, action.target)">{{ action.label }}</button>
+              </template>
               <button class="btn ghost" @click="emit('edit', detailTask)">Edit task</button>
-              <button v-for="action in statusActions" :key="action.target" :class="['btn', action.primary ? 'primary' : 'ghost']" @click="move(detailTask, action.target)">{{ action.label }}</button>
             </div>
           </aside>
 
           <main class="task-main">
             <div v-if="detailTab === 'overview'" class="overview-pane">
+              <section v-if="activeBlockers.length" class="blocker-list">
+                <h4>Blocked by</h4>
+                <button v-for="b in activeBlockers" :key="b.kind + b.ref_id" @click="openBlocker(b)">
+                  <b>{{ b.kind === 'question' ? 'Open question' : b.ref_id }}</b>
+                  <span>{{ b.kind === 'dependency' ? taskFromBoard(b.ref_id)?.title || b.reason : b.reason }}</span>
+                </button>
+              </section>
               <div v-if="latestResult || detailTask.commit || detailTask.verify_status || detailTask.verify_output" class="detail-outcome" aria-label="Task result summary">
                 <div class="outcome-cell"><span>Outcome</span><b :class="['result-verdict', latestResult?.verdict || detailTask.status]">{{ latestResult ? latestResult.verdict : statusLabel(detailTask.status) }}</b></div>
                 <div class="outcome-cell"><span>Attempts</span><b>{{ attemptLabel(detailTask.attempts) }}</b></div>
-                <div class="outcome-cell"><span>Verification</span><b :class="['verify-state', detailTask.verify_status || 'none']">{{ detailTask.verify_status || 'not recorded' }}</b></div>
+                <div class="outcome-cell"><span>Verification</span><b :class="['verify-state', detailTask.verify_status || 'none']">{{ statusLabel(detailTask.verify_status || 'not recorded') }}</b></div>
                 <div class="outcome-cell"><span>Result</span><button v-if="detailTask.commit || results.length" type="button" class="link-btn" @click="setTab('result')">{{ detailTask.commit ? detailTask.commit.slice(0, 8) + ' · View result' : 'View result' }}</button><b v-else>Not recorded</b></div>
-                <MarkdownMessage v-if="latestResult?.content" task class="outcome-text" :text="latestResult.content.slice(0, 420)"/>
+                <MarkdownMessage v-if="latestResult?.content" class="outcome-text" :text="latestResult.content.slice(0, 420)"/>
                 <pre v-if="detailTask.verify_output" class="verify-preview">{{ detailTask.verify_output.slice(0, 400) }}</pre>
               </div>
               <div v-if="detailTask.failure_reason" class="task-alert">
@@ -190,12 +210,12 @@ async function openOrigin() {
               </div>
               <section>
                 <h4>Description</h4>
-                <p class="task-description">{{ detailTask.description || 'No description.' }}</p>
+                <MarkdownMessage class="task-description" :text="detailTask.description || 'No description.'"/>
               </section>
-              <section v-if="detailTask.context">
-                <h4>Background / context</h4>
-                <p class="pre">{{ detailTask.context }}</p>
-              </section>
+              <details v-if="detailTask.context" class="task-context">
+                <summary>Background / context</summary>
+                <MarkdownMessage :text="detailTask.context"/>
+              </details>
               <section v-if="detailTask.requirements?.length">
                 <h4>Requirements</h4><ul class="acceptance-list"><li v-for="a in detailTask.requirements" :key="a">{{ a }}</li></ul>
               </section>
@@ -223,9 +243,9 @@ async function openOrigin() {
                 </div>
                 <div v-if="detailTask.depends_on?.length" class="kv">
                   <span>Depends on</span>
-                  <div class="task-links"><button v-for="dep in detailTask.depends_on" :key="dep" class="task-link" @click="openRelatedTask(dep)">{{ dep }}</button></div>
+                  <div class="task-links"><button v-for="dep in detailTask.depends_on" :key="dep" class="task-link" :title="taskFromBoard(dep)?.title" @click="openRelatedTask(dep)">{{ dep }}<template v-if="taskFromBoard(dep)?.status"> · {{ statusLabel(taskFromBoard(dep).status) }}</template></button></div>
                 </div>
-                <div v-if="detailTask.write_scope?.length" class="kv"><span>Write scope</span><b>{{ detailTask.write_scope.join(', ') }}</b></div>
+                <div v-if="detailTask.write_scope?.length" class="kv"><span>Write scope</span><div class="task-links"><code v-for="path in detailTask.write_scope" :key="path">{{ path }}</code></div></div>
               </section>
               <details v-if="blockerHistory.length" class="blocker-history">
                 <summary>Earlier blockers ({{ blockerHistory.length }})</summary>
@@ -241,7 +261,7 @@ async function openOrigin() {
             <div v-else-if="detailTab === 'result'" class="result-pane">
               <div v-if="pendingResult && detailTask.status === 'review'" class="result-actions">
                 <div><b>Review result</b><p>Approve the latest result or reject it and return the task to Ready.</p></div>
-                <div><button class="btn primary" @click="move(detailTask, 'done')">Approve</button><button class="btn ghost danger" @click="move(detailTask, 'ready')">Reject</button></div>
+                <div><button v-if="taskTransitions(detailTask).includes('done')" class="btn primary" @click="move(detailTask, 'done')">Approve</button><button v-if="taskTransitions(detailTask).includes('ready')" class="btn ghost danger" @click="move(detailTask, 'ready')">Reject</button></div>
               </div>
               <div v-if="!results.length" class="empty-log">No result recorded yet.</div>
               <div v-else class="result-list">
@@ -251,8 +271,9 @@ async function openOrigin() {
                     <span>Attempt #{{ r.attempt_no }}</span>
                     <span :class="['result-verdict', r.verdict]">{{ r.verdict }}</span>
                     <time>{{ formatTime(r.created_at) }}</time>
+                    <button class="link-btn" :aria-pressed="sourceResults.has(r.id)" @click="sourceResults.delete(r.id) || sourceResults.add(r.id)">{{ sourceResults.has(r.id) ? 'Preview' : 'Source' }}</button>
                   </header>
-                  <MarkdownMessage task :text="r.content"/>
+                  <MarkdownMessage :source="sourceResults.has(r.id)" :text="r.content"/>
                   <div v-if="r.feedback" :class="['result-feedback', r.verdict]">
                     <b>Review feedback</b>
                     <p>{{ r.feedback }}</p>
@@ -282,12 +303,12 @@ async function openOrigin() {
                       <span class="log-tool-time">{{ formatClock(g.call.created_at) }}</span>
                     </div>
                     <div v-if="g.result" class="log-tool-result">
-                      <pre><code class="hljs" v-html="highlight(g.result.content, g.lang)"></code></pre>
+                      <pre><code class="hljs" v-highlight="[g.result.content, g.lang]"></code></pre>
                     </div>
                   </div>
                   <div v-else :class="['log-entry', g.log.level, g.log.kind]">
                     <div class="log-head"><span>{{ formatClock(g.log.created_at) }}</span><b>{{ g.log.kind.replace('_',' ') }}</b></div>
-                    <pre><code class="hljs" v-html="highlight(g.log.content, detectLanguage('', '', g.log.content))"></code></pre>
+                    <pre><code class="hljs" v-highlight="[g.log.content, detectLanguage('', '', g.log.content)]"></code></pre>
                   </div>
                 </template>
               </div>
@@ -299,7 +320,7 @@ async function openOrigin() {
                 <div class="comments">
                   <div v-for="c in detail.comments || []" :key="c.id" class="comment">
                     <div class="comment-head"><b>{{ c.author }}</b><time>{{ formatTime(c.created_at) }}</time></div>
-                    <MarkdownMessage task :text="c.body"/>
+                    <MarkdownMessage :text="c.body"/>
                   </div>
                   <div v-if="!detail.comments?.length" class="muted">No comments yet.</div>
                 </div>
